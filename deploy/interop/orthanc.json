@@ -1,0 +1,16 @@
+{
+  "Name": "JoyConnectInteropOrthanc",
+  "DicomAet": "ORTHANC",
+  "DicomPort": 4242,
+  "HttpPort": 8042,
+  "DicomCheckCalledAet": false,
+  "AuthenticationEnabled": false,
+  "RemoteAccessAllowed": true,
+  "DicomWeb": {
+    "Enable": true,
+    "Root": "/dicom-web/",
+    "EnableWado": true,
+    "WadoRoot": "/wado",
+    "Ssl": false
+  }
+}

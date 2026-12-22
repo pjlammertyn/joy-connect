@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  verify:
+    name: Verify Go + Web (${{ forgejo.ref_name }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci --ignore-scripts
+      - run: npm --prefix web run check
+      - run: go mod verify
+      - run: go run -mod=readonly ./internal/tools/checkdeps -gomod go.mod -deps docs/dependencies.md
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+      - run: "$(go env GOPATH)/bin/govulncheck" ./...
+      - run: CGO_ENABLED=0 go test -mod=readonly ./...
+
+  package:
+    name: Package ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Build static binaries (CGO_ENABLED=0)
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME}"
+          COMMIT="${GITHUB_SHA}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          MOD=$(go list -m)
+          LDFLAGS="-s -w -X ${MOD}/internal/version.Version=${VERSION} -X ${MOD}/internal/version.Commit=${COMMIT} -X ${MOD}/internal/version.BuildDate=${DATE}"
+          EXT=""
+          if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
+          for cmd in joy-connect-engine joy-connect-designer joy-connect-viewer joy-connect-mllp-proxy; do
+            GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 \
+              go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" \
+              -o "dist/${cmd}-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" "./cmd/${cmd}"
+          done
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 \
+            go build -mod=readonly -trimpath -tags slim -ldflags "${LDFLAGS}" \
+            -o "dist/joy-connect-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" ./cmd/joy-connect-engine
+      - name: Checksums & CycloneDX 1.5 SBOM
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          EXT=""
+          if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
+          go run -mod=readonly ./internal/tools/sbom \
+            -gomod go.mod -gosum go.sum -deps docs/dependencies.md -web-lock web/package-lock.json \
+            -binary "dist/joy-connect-engine-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" \
+            -name joy-connect-engine -version "${VERSION}" \
+            -out "dist/sbom-engine-${{ matrix.goos }}-${{ matrix.goarch }}.cdx.json"
+          go run -mod=readonly ./internal/tools/sbom \
+            -gomod go.mod -gosum go.sum -deps docs/dependencies.md \
+            -binary "dist/joy-connect-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" \
+            -name joy-connect-engine-slim -version "${VERSION}" \
+            -out "dist/sbom-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}.cdx.json"
+          (cd dist && sha256sum * > "checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt")
+          if [ -n "${COSIGN_PRIVATE_KEY:-}" ] && command -v cosign >/dev/null 2>&1; then
+            cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY \
+              --output-signature "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt.sig" \
+              "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joy-connect-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+
+  publish:
+    name: Publish Forgejo Release
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create release and upload assets
+        env:
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || github.token }}
+          TAG: ${{ forgejo.ref_name }}
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          RELEASE_ID=$(curl -sS --fail -X POST "${API_URL}/repos/${REPO}/releases" \
+            -H "Authorization: token ${FORGEJO_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"body\":\"Joy Connect ${TAG} static binaries, SHA-256 checksums, and CycloneDX 1.5 SBOMs.\"}" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+          for f in artifacts/*; do
+            fname=$(basename "$f")
+            curl -sS --fail -X POST "${API_URL}/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${fname}" \
+              -H "Authorization: token ${FORGEJO_TOKEN}" \
+              -F "attachment=@${f}" > /dev/null
+          done
+
+  containers:
+    name: Build & Push OCI Images
+    needs: verify
+    if: ${{ vars.OCI_REGISTRY != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push Containerfile targets
+        env:
+          REGISTRY: ${{ vars.OCI_REGISTRY }}
+          REG_USER: ${{ secrets.OCI_USER }}
+          REG_PASS: ${{ secrets.OCI_PASSWORD }}
+          TAG: ${{ forgejo.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "${REG_PASS}" | buildah login -u "${REG_USER}" --password-stdin "${REGISTRY}"
+          for tgt in engine engine-slim designer viewer mllp-proxy; do
+            IMG="${REGISTRY}/${REPO}/joy-connect-${tgt}:${TAG}"
+            buildah bud --layers --target "${tgt}" \
+              --build-arg "VERSION=${TAG}" \
+              --build-arg "COMMIT=${GITHUB_SHA}" \
+              -f Containerfile -t "${IMG}" .
+            buildah push "${IMG}"
+          done

@@ -1,0 +1,25 @@
+dn: ou=users,dc=joytest,dc=local
+objectClass: organizationalUnit
+ou: users
+
+dn: ou=groups,dc=joytest,dc=local
+objectClass: organizationalUnit
+ou: groups
+
+dn: uid=alice,ou=users,dc=joytest,dc=local
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: Alice Integrator
+sn: Integrator
+uid: alice
+uidNumber: 10001
+gidNumber: 10001
+homeDirectory: /home/alice
+mail: alice@joytest.local
+userPassword: alicepass
+
+dn: cn=integrators,ou=groups,dc=joytest,dc=local
+objectClass: groupOfNames
+cn: integrators
+member: uid=alice,ou=users,dc=joytest,dc=local

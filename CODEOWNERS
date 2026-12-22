@@ -1,0 +1,11 @@
+# Security-critical paths requiring second-person review (docs/plan/m0-g0.md §2.5)
+/internal/store/sqlite/ @pjlammertyn
+/internal/secrets/      @pjlammertyn
+/internal/auth/         @pjlammertyn
+/internal/authz/        @pjlammertyn
+/internal/audit/        @pjlammertyn
+/internal/api/          @pjlammertyn
+/internal/guibff/       @pjlammertyn
+/docs/dependencies.md   @pjlammertyn
+/go.mod                 @pjlammertyn
+/go.sum                 @pjlammertyn

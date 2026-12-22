@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MPL-2.0
+# Joy Connect Designer BFF configuration example (designer.toml).
+# Env override prefix: JOY_CONNECT_DESIGNER_*
+# Validate with:
+#   joy-connect-designer check --config configs/designer.example.toml
+
+app = "designer"
+
+[server]
+listen = ":8444"
+allow_plaintext_loopback = false
+read_header_timeout = "10s"
+idle_timeout = "120s"
+max_header_bytes = "64KiB"
+
+[server.tls]
+cert_file = "/etc/joy-connect/tls/designer-web.crt"
+key_file = "/etc/joy-connect/tls/designer-web.key"
+client_ca_file = ""
+
+[engine]
+url = "https://127.0.0.1:8443"
+server_name = "engine.internal"
+
+[engine.tls]
+cert_file = "/etc/joy-connect/tls/designer-client.crt"
+key_file = "/etc/joy-connect/tls/designer-client.key"
+client_ca_file = "/etc/joy-connect/tls/engine-ca.crt"
+
+[logging]
+level = "info"
+format = "json"

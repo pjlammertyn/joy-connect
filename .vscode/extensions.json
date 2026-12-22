@@ -1,0 +1,14 @@
+{
+  "recommendations": [
+    "golang.go",
+    "runem.lit-plugin",
+    "tamasfe.even-better-toml",
+    "varlock.env-spec-language",
+    "redhat.vscode-yaml",
+    "sumneko.lua",
+    "ms-playwright.playwright",
+    "bierner.markdown-mermaid",
+    "davidanson.vscode-markdownlint",
+    "ms-azuretools.vscode-docker"
+  ]
+}

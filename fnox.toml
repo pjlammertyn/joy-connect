@@ -1,0 +1,32 @@
+#:schema https://fnox.jdx.dev/schema.json
+# SPDX-License-Identifier: MPL-2.0
+# Template fnox configuration for local Joy Connect development.
+# Service settings live in gitignored configs/*.dev.toml (copy from configs/*.example.toml
+# on a fresh clone). Store your personal `age` recipient and encrypted secrets in
+# gitignored `fnox.local.toml` (or uncomment [providers.age] below to share team `recipients`):
+#
+# default_provider = "age"
+#
+# [providers.age]
+# type = "age"
+# recipients = ["age1..."]
+
+if_missing = "warn"
+
+[secrets]
+# Go runtime & build
+CGO_ENABLED = { default = "0", description = "Disable CGO for static pure-Go builds" }
+GOTRACEBACK = { default = "all", description = "Keep panic stack traces visible during local debugging" }
+
+# TOML config file paths (configs/*.dev.toml are authoritative for service settings)
+JOY_CONNECT_CONFIG = { default = "./configs/joy-connect.dev.toml", description = "Path to joy-connect.toml" }
+JOY_CONNECT_DESIGNER_CONFIG = { default = "./configs/designer.dev.toml", description = "Path to designer.toml" }
+JOY_CONNECT_VIEWER_CONFIG = { default = "./configs/viewer.dev.toml", description = "Path to viewer.toml" }
+JOY_CONNECT_PROXY_CONFIG = { default = "./configs/mllp-proxy.dev.toml", description = "Path to mllp-proxy.toml" }
+
+# Required secret: set encrypted in gitignored fnox.local.toml via:
+#   fnox set JOY_CONNECT_DEV_MASTER_KEY --provider age
+JOY_CONNECT_DEV_MASTER_KEY = { if_missing = "error", description = "32-byte AES-256-GCM master key (64 hex chars or base64); store encrypted in fnox.local.toml or via age/vault provider" }
+
+# Web Dev Servers (web/scripts/dev.mjs, which does not read TOML)
+JOY_CONNECT_ENGINE_URL = { default = "http://127.0.0.1:8443", description = "Upstream engine URL for esbuild web dev servers" }

@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    name: Fast checks (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -s -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify module checksums
+        run: go mod verify
+
+      - name: Build static binaries (CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 go build -mod=readonly -trimpath ./...
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -tags slim -o /dev/null ./cmd/joy-connect-engine
+
+      - name: Go vet
+        run: go vet -mod=readonly ./...
+
+      - name: Check dependency budget and allow-list
+        run: go run -mod=readonly ./internal/tools/checkdeps -gomod go.mod -deps docs/dependencies.md
+
+      - name: Unit tests with race detector and coverage
+        run: go test -mod=readonly -race -coverprofile=coverage.out ./...
+
+      - name: Coverage gates
+        run: |
+          go tool cover -func=coverage.out
+          check_cov() {
+            pkg="$1"
+            min="$2"
+            pct=$(go test -mod=readonly -cover "./$pkg" | sed -n 's/.*coverage: \([0-9.]*\)%.*/\1/p')
+            awk -v p="$pct" -v m="$min" -v pkg="$pkg" 'BEGIN { if (p+0 < m+0) { printf "FAIL: %s coverage %.1f%% < %.1f%%\n", pkg, p, m; exit 1 } printf "OK: %s coverage %.1f%% >= %.1f%%\n", pkg, p, m }'
+          }
+          check_cov "internal/config" 85
+          check_cov "internal/store/sqlite" 90
+          check_cov "internal/secrets" 90
+          check_cov "internal/auth" 90
+          check_cov "internal/authz" 90
+          check_cov "internal/audit" 90
+          check_cov "internal/flows" 85
+          check_cov "internal/api" 85
+          check_cov "internal/guibff" 85
+          check_cov "cmd/joy-connect-engine" 80
+          check_cov "cmd/joy-connect-designer" 80
+          check_cov "cmd/joy-connect-viewer" 80
+          check_cov "internal/clock" 80
+          check_cov "internal/rnd" 80
+          check_cov "internal/ids" 80
+          check_cov "internal/errs" 80
+          check_cov "internal/logging" 80
+          check_cov "internal/message" 80
+          check_cov "internal/metrics" 80
+          check_cov "internal/tools/checkdeps" 80
+          check_cov "internal/tools/sbom" 80
+          check_cov "internal/datatype/hl7v2" 85
+          check_cov "internal/datatype/json" 85
+          check_cov "internal/datatype/xml" 85
+          check_cov "internal/connector/mllp" 85
+          check_cov "internal/mllpproxy" 85
+          check_cov "cmd/joy-connect-mllp-proxy" 80
+          check_cov "internal/script" 85
+          check_cov "internal/livestore" 85
+          check_cov "internal/msglog" 85
+          check_cov "internal/search" 85
+          check_cov "internal/vfs" 85
+          check_cov "internal/connector/file" 85
+          check_cov "internal/ops" 85
+          check_cov "internal/engine" 85
+          check_cov "internal/blob" 85
+          check_cov "internal/connections" 85
+          check_cov "internal/library" 85
+          check_cov "internal/httpx" 85
+          check_cov "internal/script/modules" 85
+          check_cov "internal/connector/http" 85
+          check_cov "internal/connector/script" 85
+          check_cov "internal/connector/flow" 85
+          check_cov "internal/datatype/fhir" 85
+          check_cov "internal/connector/fhir" 85
+          check_cov "internal/datatype/dicom" 85
+          check_cov "internal/dicom" 85
+          check_cov "internal/connector/dicom" 85
+          check_cov "cmd/joy-connect-bench" 80
+
+      - name: Slim variant tests
+        run: CGO_ENABLED=0 go test -mod=readonly -tags slim ./internal/script/modules ./internal/version ./cmd/joy-connect-engine
+
+      - name: Scale benchmark smoke & interop compile gate
+        run: |
+          go run -mod=readonly ./cmd/joy-connect-bench all --quick --json --check-targets
+          go test -mod=readonly -tags=interop -c -o /dev/null ./test/interop
+
+      - name: Install staticcheck
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: go install honnef.co/go/tools/cmd/staticcheck@2025.1.1
+
+      - name: Staticcheck
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: "$(go env GOPATH)/bin/staticcheck" ./...
+
+  web:
+    name: Frontend checks (Lit / esbuild)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci --ignore-scripts
+      - run: npm --prefix web run lint
+      - run: npm --prefix web run typecheck
+      - run: npm --prefix web run build
+      - run: npm --prefix web run test
+
+  nightly:
+    name: Nightly matrix & fuzz (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - name: Build and test
+        shell: bash
+        run: |
+          go mod verify
+          CGO_ENABLED=0 go build -mod=readonly -trimpath ./...
+          CGO_ENABLED=0 go test -mod=readonly ./...
+      - name: Short fuzz smoke (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          go test -mod=readonly -run='^$' -fuzz=FuzzParseByteSize -fuzztime=30s ./internal/config
+          go test -mod=readonly -run='^$' -fuzz=FuzzParseDuration -fuzztime=30s ./internal/config
+          go test -mod=readonly -run='^$' -fuzz=FuzzParseRef -fuzztime=30s ./internal/secrets
+          go test -mod=readonly -run='^$' -fuzz=FuzzAuthHeader -fuzztime=30s ./internal/auth
+          go test -mod=readonly -run='^$' -fuzz=FuzzJSONBody -fuzztime=30s ./internal/api
+          go test -mod=readonly -run='^$' -fuzz=FuzzCursor -fuzztime=30s ./internal/api
+          go test -mod=readonly -run='^$' -fuzz=FuzzImportYAML -fuzztime=30s ./internal/flows
+      - name: Govulncheck (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          "$(go env GOPATH)/bin/govulncheck" ./...

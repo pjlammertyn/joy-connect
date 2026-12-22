@@ -1,0 +1,124 @@
+# Dev/Test Interop Compose Stack for Joy Connect (SPEC.md §15, §16)
+# Start:
+#   podman compose -f deploy/interop/compose.yml up -d
+#   docker compose -f deploy/interop/compose.yml up -d
+# Include SQL Server:
+#   docker compose -f deploy/interop/compose.yml --profile mssql up -d
+#
+# All ports bind strictly to 127.0.0.1 and use throwaway loopback test credentials.
+
+services:
+  sftp:
+    image: docker.io/atmoz/sftp:alpine
+    command: "joytest:joypass:1001:100:upload"
+    ports:
+      - "127.0.0.1:2222:22"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  smb:
+    image: docker.io/dockurr/samba:4.21.4
+    environment:
+      NAME: "share"
+      USER: "joytest"
+      PASS: "joypass"
+      UID: "1000"
+      GID: "1000"
+    ports:
+      - "127.0.0.1:4445:445"
+    healthcheck:
+      test: ["CMD-SHELL", "smbclient -L //127.0.0.1 -U joytest%joypass >/dev/null 2>&1 || nc -z 127.0.0.1 445"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  postgres:
+    image: docker.io/library/postgres:16.8-alpine
+    environment:
+      POSTGRES_DB: "joytest"
+      POSTGRES_USER: "joytest"
+      POSTGRES_PASSWORD: "joypass"
+    ports:
+      - "127.0.0.1:15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U joytest -d joytest"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  mariadb:
+    image: docker.io/library/mariadb:11.4.5
+    environment:
+      MARIADB_DATABASE: "joytest"
+      MARIADB_USER: "joytest"
+      MARIADB_PASSWORD: "joypass"
+      MARIADB_ROOT_PASSWORD: "joyrootpass"
+    ports:
+      - "127.0.0.1:13306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "healthcheck.sh --connect --innodb_initialized"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04
+    profiles: ["mssql"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: "Express"
+      MSSQL_SA_PASSWORD: "JoyTest!Pass123"
+    ports:
+      - "127.0.0.1:11433:1433"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -P 'JoyTest!Pass123' -No -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  hapi-fhir:
+    image: docker.io/hapiproject/hapi:v7.6.0
+    environment:
+      hapi.fhir.fhir_version: "R4"
+      hapi.fhir.allow_external_references: "true"
+    ports:
+      - "127.0.0.1:18080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/fhir/metadata || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  orthanc:
+    image: docker.io/orthancteam/orthanc:25.2.0
+    volumes:
+      - ./orthanc.json:/etc/orthanc/orthanc.json:ro
+    ports:
+      - "127.0.0.1:14242:4242"
+      - "127.0.0.1:18042:8042"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8042/system >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  openldap:
+    image: docker.io/osixia/openldap:1.5.0
+    environment:
+      LDAP_ORGANISATION: "JoyTest"
+      LDAP_DOMAIN: "joytest.local"
+      LDAP_ADMIN_PASSWORD: "joyadmin"
+      LDAP_TLS: "false"
+    volumes:
+      - ./ldap-seed.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-seed.ldif:ro
+    ports:
+      - "127.0.0.1:1389:389"
+      - "127.0.0.1:1636:636"
+    healthcheck:
+      test: ["CMD-SHELL", "ldapsearch -x -H ldap://127.0.0.1:389 -b dc=joytest,dc=local -s base >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 15

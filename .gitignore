@@ -1,0 +1,88 @@
+.agents
+.gemini
+AGENTS.md
+
+cmd/joy-connect-designer/dist/
+cmd/joy-connect-viewer/dist/
+debug.log
+
+# ==============================================================================
+# Go
+# ==============================================================================
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+coverage.txt
+coverage.html
+
+# Go workspace file (uncomment if local-only)
+# go.work
+# go.work.sum
+
+# Dependency directories
+vendor/
+
+# ==============================================================================
+# LitJS / Node.js / Frontend
+# ==============================================================================
+node_modules/
+web/*/dist/
+build/
+.vite/
+.rollup.cache/
+.wireit/
+storybook-static/
+*.tsbuildinfo
+
+# Coverage & test output
+coverage/
+.nyc_output/
+
+# Logs & caches
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+.npm
+.eslintcache
+.stylelintcache
+.pnpm-store/
+
+# ==============================================================================
+# Environment & Local Config
+# ==============================================================================
+.env
+.env.local
+.env.*.local
+.devdata/
+configs/*.dev.toml
+configs/*.local.toml
+fnox.local.toml
+.fnox.local.toml
+
+# ==============================================================================
+# OS & Editors
+# ==============================================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+.idea/
+*.swp
+*.swo
+*~
+

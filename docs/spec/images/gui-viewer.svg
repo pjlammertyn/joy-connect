@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <pattern id="dots-v" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#cbd5e1"/>
+    </pattern>
+    <marker id="arr-v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#16a34a"/>
+    </marker>
+    <style>
+      .panel { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; }
+      .surface-2 { fill: #f1f5f9; stroke: #cbd5e1; stroke-width: 1; }
+      .node { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.2; }
+      .node-sel { fill: #ffffff; stroke: #0284c7; stroke-width: 2; }
+      .text { fill: #0f172a; font-size: 12px; }
+      .text-bold { fill: #0f172a; font-size: 12.5px; font-weight: 600; }
+      .muted { fill: #64748b; font-size: 11px; }
+      .badge-ro { fill: #e0f2fe; stroke: #7dd3fc; }
+      .badge-ok { fill: #dcfce7; stroke: #86efac; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1278" height="718" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+
+  <!-- Top Toolbar (Viewer — READ-ONLY, no Save/Edit/Palette) -->
+  <rect x="1" y="1" width="1278" height="48" rx="8" class="panel"/>
+  <rect x="1" y="38" width="1278" height="11" fill="#ffffff"/>
+  <line x1="1" y1="49" x2="1279" y2="49" stroke="#cbd5e1"/>
+
+  <text x="16" y="30" class="text-bold" font-size="13">👁 Joy Connect Viewer  ·  ‹ Flows / adt-flow</text>
+  <rect x="310" y="13" width="96" height="24" rx="12" class="badge-ro"/>
+  <text x="324" y="29" fill="#0369a1" font-size="11" font-weight="600">🔒 READ-ONLY</text>
+
+  <rect x="418" y="13" width="88" height="24" rx="12" class="badge-ok"/>
+  <circle cx="432" cy="25" r="4" fill="#16a34a"/>
+  <text x="442" y="29" fill="#166534" font-size="11" font-weight="600">STARTED</text>
+
+  <rect x="860" y="11" width="144" height="28" rx="5" class="badge-ok"/>
+  <text x="876" y="29" fill="#166534" font-size="11.5" font-weight="600">⟳ Live SSE: 14/s</text>
+  <rect x="1014" y="11" width="134" height="28" rx="5" class="panel"/>
+  <text x="1028" y="29" class="text">✉ Browse Messages</text>
+  <rect x="1158" y="11" width="104" height="28" rx="5" class="panel"/>
+  <text x="1172" y="29" class="text">📊 Statistics</text>
+
+  <!-- Full-width Read-Only DAG Canvas (no left connector palette!) -->
+  <rect x="1" y="49" width="919" height="420" fill="url(#dots-v)"/>
+  <text x="24" y="80" class="muted" font-weight="600">SUBGRAPH 1 · Live MLLP ADT (read-only DAG + live SSE counters)</text>
+
+  <!-- Animated Live Edges -->
+  <path d="M 244 158 C 340 158, 520 140, 624 140" fill="none" stroke="#16a34a" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-v)"/>
+  <path d="M 244 158 C 296 158, 296 268, 356 268" fill="none" stroke="#16a34a" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-v)"/>
+  <path d="M 556 268 C 590 268, 590 268, 624 268" fill="none" stroke="#16a34a" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-v)"/>
+
+  <!-- Node: MLLP Listener -->
+  <rect x="24" y="98" width="220" height="118" rx="8" class="node"/>
+  <text x="38" y="122" class="text-bold" fill="#1e3a8a">⛁ MLLP Listener</text>
+  <text x="38" y="144" class="muted">:6661 · TLS 1.3 · hl7v2</text>
+  <line x1="24" y1="162" x2="244" y2="162" stroke="#e2e8f0"/>
+  <text x="38" y="182" fill="#15803d" font-size="11.5" font-weight="600">rx 142,810 · 14/s · 0 err</text>
+  <text x="38" y="202" class="muted">p99 ACK: 4.2 ms</text>
+
+  <!-- Node: hl7-to-xml (Selected for read-only inspection) -->
+  <rect x="356" y="216" width="200" height="104" rx="8" class="node-sel"/>
+  <text x="370" y="240" class="text-bold" fill="#5b21b6">⇄ hl7-to-xml</text>
+  <text x="370" y="262" class="muted">internal · hl7v2 → xml</text>
+  <line x1="356" y1="278" x2="556" y2="278" stroke="#e2e8f0"/>
+  <text x="370" y="298" fill="#15803d" font-size="11.5" font-weight="600">ok 142,810 · p99 0.8 ms</text>
+
+  <!-- Node: MLLP Sender -->
+  <rect x="624" y="92" width="268" height="96" rx="8" class="node"/>
+  <text x="638" y="116" class="text-bold" fill="#166534">⇢ MLLP Sender (to-ehr)</text>
+  <text x="638" y="138" class="muted">ehr.example:6662 · queue_always</text>
+  <text x="638" y="168" fill="#15803d" font-size="11.5" font-weight="600">sent 142,808 · queued 2 · 0 err</text>
+
+  <!-- Node: SFTP Writer -->
+  <rect x="624" y="220" width="268" height="96" rx="8" class="node"/>
+  <text x="638" y="244" class="text-bold" fill="#166534">⇢ File Writer (archive-sftp)</text>
+  <text x="638" y="266" class="muted">sftp.example /inbound/adt · xml</text>
+  <text x="638" y="296" fill="#15803d" font-size="11.5" font-weight="600">sent 142,810 · queued 0 · 0 err</text>
+
+  <!-- Subgraph 2 -->
+  <line x1="24" y1="346" x2="892" y2="346" stroke="#cbd5e1" stroke-dasharray="4 4"/>
+  <text x="24" y="368" class="muted" font-weight="600">SUBGRAPH 2 · SMB Batch</text>
+  <path d="M 244 414 L 624 414" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr-v)"/>
+  <rect x="24" y="382" width="220" height="64" rx="8" class="node"/>
+  <text x="38" y="406" class="text-bold" fill="#1e3a8a">⛁ File Reader (SMB)</text>
+  <text x="38" y="428" class="muted">rx 1,240 · idle</text>
+  <rect x="624" y="382" width="268" height="64" rx="8" class="node"/>
+  <text x="638" y="406" class="text-bold" fill="#166534">⇢ File Writer (archive-smb)</text>
+  <text x="638" y="428" class="muted">sent 1,240 · queued 0</text>
+
+  <!-- Bottom Message Browser & Trigram Search Panel -->
+  <rect x="1" y="469" width="919" height="250" class="panel"/>
+  <rect x="1" y="469" width="919" height="40" class="surface-2"/>
+  <text x="16" y="494" class="text-bold">✉ Messages (adt-flow)</text>
+  <rect x="180" y="476" width="160" height="26" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="190" y="493" class="muted">mrn = 987654</text>
+  <rect x="350" y="476" width="210" height="26" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="360" y="493" class="muted">payload contains: PENICILLIN</text>
+  <text x="580" y="493" class="muted">pruned 49,997 / 50,000 files (Bloom+trigram) · 180 ms</text>
+
+  <text x="16" y="532" class="text-bold" font-size="11.5">ID</text>
+  <text x="104" y="532" class="text-bold" font-size="11.5">Timestamp</text>
+  <text x="270" y="532" class="text-bold" font-size="11.5">Node</text>
+  <text x="410" y="532" class="text-bold" font-size="11.5">Type</text>
+  <text x="500" y="532" class="text-bold" font-size="11.5">Status</text>
+  <text x="600" y="532" class="text-bold" font-size="11.5">patient_mrn</text>
+  <text x="720" y="532" class="text-bold" font-size="11.5">ward</text>
+  <line x1="1" y1="542" x2="920" y2="542" stroke="#e2e8f0"/>
+
+  <text x="16" y="566" class="text">#142810</text>
+  <text x="104" y="566" class="muted">2026-12-11 20:54:12Z</text>
+  <text x="270" y="566" class="text">to-ehr</text>
+  <text x="410" y="566" class="text">ADT^A01</text>
+  <text x="500" y="566" fill="#15803d" font-weight="600">SENT</text>
+  <text x="600" y="566" class="text">987654</text>
+  <text x="720" y="566" class="text">CARD-2</text>
+  <line x1="1" y1="580" x2="920" y2="580" stroke="#e2e8f0"/>
+
+  <text x="16" y="604" class="text">#142810</text>
+  <text x="104" y="604" class="muted">2026-12-11 20:54:12Z</text>
+  <text x="270" y="604" class="text">hl7-to-xml</text>
+  <text x="410" y="604" class="text">ADT^A01</text>
+  <text x="500" y="604" fill="#15803d" font-weight="600">TRANSFORMED</text>
+  <text x="600" y="604" class="text">987654</text>
+  <text x="720" y="604" class="text">CARD-2</text>
+  <line x1="1" y1="618" x2="920" y2="618" stroke="#e2e8f0"/>
+
+  <text x="16" y="642" class="text">#142810</text>
+  <text x="104" y="642" class="muted">2026-12-11 20:54:12Z</text>
+  <text x="270" y="642" class="text">archive-sftp</text>
+  <text x="410" y="642" class="text">ADT^A01</text>
+  <text x="500" y="642" fill="#15803d" font-weight="600">SENT</text>
+  <text x="600" y="642" class="text">987654</text>
+  <text x="720" y="642" class="text">CARD-2</text>
+
+  <!-- Right Read-Only Inspector & Statistics -->
+  <rect x="920" y="49" width="359" height="670" class="panel"/>
+  <text x="936" y="76" class="text-bold" font-size="11" fill="#475569">READ-ONLY NODE STATS &amp; DETAIL</text>
+  <text x="936" y="100" class="text-bold" font-size="14">⇄ hl7-to-xml (internal)</text>
+  <text x="936" y="120" class="muted">Editing disabled in Viewer (requires gui:designer)</text>
+
+  <rect x="936" y="140" width="156" height="66" rx="6" class="surface-2"/>
+  <text x="948" y="160" class="muted">Processed (24h)</text>
+  <text x="948" y="190" class="text-bold" font-size="18">142,810</text>
+
+  <rect x="1106" y="140" width="156" height="66" rx="6" class="surface-2"/>
+  <text x="1118" y="160" class="muted">Errors (24h)</text>
+  <text x="1118" y="190" fill="#15803d" font-size="18" font-weight="700">0</text>
+
+  <rect x="936" y="220" width="326" height="86" rx="6" class="surface-2"/>
+  <text x="948" y="242" class="muted">Throughput Sparkline (last 60m)</text>
+  <polyline points="948,290 980,282 1012,286 1044,272 1076,278 1108,266 1140,270 1172,262 1204,268 1246,260" fill="none" stroke="#0284c7" stroke-width="2.2"/>
+
+  <text x="936" y="338" class="text-bold">Message #142810 Stages (PHI gated)</text>
+  <text x="936" y="358" class="muted">RAW | TRANSFORMED | ENCODED | RESPONSE</text>
+  <rect x="936" y="370" width="326" height="220" rx="6" fill="#0f172a"/>
+  <text x="948" y="394" fill="#94a3b8" font-family="monospace" font-size="11">MSH|^~\&amp;|HIS|MAIN|EHR|MAIN|20261211||ADT^A01|</text>
+  <text x="948" y="414" fill="#94a3b8" font-family="monospace" font-size="11">EVN|A01|20261211205412</text>
+  <text x="948" y="434" fill="#38bdf8" font-family="monospace" font-size="11">PID|1||987654^^^MAIN^MR||DOE^JANE||19800101|F</text>
+  <text x="948" y="454" fill="#94a3b8" font-family="monospace" font-size="11">PV1|1|I|CARD-2^201^A</text>
+  <text x="948" y="474" fill="#fbbf24" font-family="monospace" font-size="11">AL1|1|DA|^PENICILLIN|SV|ANAPHYLAXIS</text>
+
+  <text x="936" y="618" class="muted">Access audited · role: phi-reader + viewer</text>
+  <text x="936" y="638" class="muted">BFF blocks all DAG/script mutations</text>
+</svg>

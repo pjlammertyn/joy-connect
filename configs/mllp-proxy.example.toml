@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MPL-2.0
+# Joy Connect Edge MLLP Proxy configuration example (mllp-proxy.toml).
+# Env override prefix: JOY_CONNECT_PROXY_* (non-tunnel fields)
+# Validate with:
+#   joy-connect-mllp-proxy check --config configs/mllp-proxy.example.toml
+
+[logging]
+level = "info"
+format = "json"
+
+[admin]
+# Must bind to a loopback address when configured.
+listen = "127.0.0.1:9091"
+
+[[tunnels]]
+name = "ehr-adt-out"
+listen = "127.0.0.1:6661"
+target = "mllp.partner-hospital.org:6662"
+mode = "mllp" # "mllp" | "tcp"
+allow_non_loopback = false
+max_connections = 100
+max_message_size = "16MiB"
+connect_timeout = "10s"
+idle_timeout = "5m"
+receive_timeout = "60s"
+write_timeout = "30s"
+response_timeout = "30s"
+expect_ack = true
+
+[tunnels.framing]
+start = 11   # 0x0B (VT)
+end1 = 28    # 0x1C (FS)
+end2 = 13    # 0x0D (CR)
+lenient_end = true
+
+[tunnels.tls]
+min_version = "1.3" # "1.2" | "1.3"
+server_name = "mllp.partner-hospital.org"
+insecure_skip_verify = false
+# Uncomment for private CA / mutual TLS / SHA-256 SPKI pinning:
+# ca_file = "/etc/joy-connect/tls/partner-ca.crt"
+# cert_file = "/etc/joy-connect/tls/mllp-client.crt"
+# key_file = "/etc/joy-connect/tls/mllp-client.key"
+# pin_sha256 = ["<base64-or-hex-sha256-spki-pin>"]

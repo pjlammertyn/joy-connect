@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: MPL-2.0
+# Joy Connect Engine reference configuration (joy-connect.toml).
+# Copy to /etc/joy-connect/joy-connect.toml (or local path) and validate with:
+#   joy-connect-engine check --config joy-connect.toml
+# See docs/configuration.md for full parameter descriptions and env overrides (JOY_CONNECT_*).
+
+[server]
+id = "prod-node-1"
+
+[server.http]
+listen = ":8443"
+allow_plaintext_loopback = false
+read_header_timeout = "10s"
+idle_timeout = "120s"
+max_header_bytes = "64KiB"
+trusted_proxies = []
+trusted_bff_certs = ["joy-connect-designer", "joy-connect-viewer"]
+
+[server.http.tls]
+cert_file = "/etc/joy-connect/tls/engine.crt"
+key_file = "/etc/joy-connect/tls/engine.key"
+client_ca_file = "/etc/joy-connect/tls/bff-ca.crt"
+
+[storage]
+backend = "sqlite" # "sqlite" | "postgres"
+data_dir = "/var/lib/joy-connect"
+error_hold = "168h"
+
+[storage.sqlite]
+path = "/var/lib/joy-connect/joy-connect.db"
+durability = "full" # "full" | "normal"
+reader_pool = 8
+
+[storage.postgres]
+# Required when storage.backend = "postgres" (and for [cluster] HA mode).
+# dsn = "${secret:postgres_dsn}"
+max_open_conns = 16
+max_idle_conns = 4
+conn_max_lifetime = "30m"
+ssl_mode = "verify-full"
+schema = "public"
+
+[storage.message_log]
+flush_interval = "10s"
+flush_max_bytes = "64MiB"
+row_group_rows = 16384
+compression = "zstd" # "zstd" | "none"
+
+[storage.message_log.compaction]
+enabled = true
+target_bytes = "256MiB"
+window = "01:00-05:00"
+
+[storage.message_log.bloom]
+false_positive_rate = 0.01
+max_bytes_per_field = "256KiB"
+trigram_false_positive_rate = 0.05
+trigram_max_bytes_per_stage = "256KiB"
+
+[storage.search]
+max_concurrent = 4
+timeout = "30s"
+max_payload_bytes = "2GiB"
+
+[secrets]
+provider = "file" # "file" | "env"
+master_key_file = "/etc/joy-connect/master.key"
+# master_key_env = "JOY_CONNECT_MASTER_KEY"
+
+[logging]
+level = "info"  # "debug" | "info" | "warn" | "error"
+format = "json" # "json" | "text"
+
+[retention]
+default_days = 30
+default_content_days = 7
+
+[engine]
+script_timeout = "5s"
+max_script_memory_mb = 64
+lua_pool_size_per_script = 8
+script_sandbox = "wasm" # "inprocess" | "wasm" | "subprocess"
+allow_global_map = false
+max_inflight_bytes = "1GiB"
+stop_grace = "30s"
+processing_grace = "30s"
+send_grace = "30s"
+operation_timeout = "60s"
+auto_restart = true
+unit_slow_ms = 200
+lease_reaper_interval = "10s"
+
+[api]
+max_body = "10MiB"
+idempotency_ttl = "24h"
+
+[api.rate_limit]
+per_principal_per_min = 600
+burst = 100
+login_per_ip_per_min = 5
+login_per_user_per_min = 10
+
+[api.cors]
+allowed_origins = []
+
+[api.sse]
+max_per_principal = 5
+max_total = 500
+buffer_events = 1000
+ring_events = 10000
+ring_age = "5m"
+
+[operations]
+retention = "168h"
+
+[auth]
+local = true
+mfa = "optional" # "off" | "optional" | "required_for_roles" | "required"
+breakglass_admin = ""
+
+[auth.password]
+min_length = 12
+
+[auth.password.argon2]
+memory_kib = 65536
+iterations = 3
+parallelism = 1
+
+[auth.lockout]
+threshold = 5
+max_delay = "15m"
+
+[auth.session]
+idle = "30m"
+absolute = "12h"
+max_per_user = 10
+
+[auth.token]
+default_days = 90
+max_days = 365
+
+[auth.oidc]
+enabled = false
+issuer = ""
+client_id = ""
+# client_secret_ref = "${secret:oidc_client_secret}"
+role_claim = "roles"
+jit = false
+default_roles = ["viewer"]
+required_acr = ""
+# [auth.oidc.role_map]
+# "joy-admins" = ["admin"]
+# "joy-ops" = ["operator"]
+
+[auth.ldap]
+enabled = false
+url = ""
+start_tls = true
+insecure_allow_plaintext = false
+i_understand = false
+ca_file = ""
+timeout = "10s"
+bind_dn = ""
+# bind_password_ref = "${secret:ldap_bind_password}"
+user_base_dn = ""
+user_filter = "(&(objectClass=person)(sAMAccountName=%s))"
+group_base_dn = ""
+group_filter = "(member=%s)"
+group_attr = "memberOf"
+nested_groups = false
+jit = false
+default_roles = []
+# [auth.ldap.group_map]
+# "CN=JoyOperators,OU=Groups,DC=example,DC=org" = ["operator"]
+
+[auth.webauthn]
+enabled = false
+rp_display_name = "Joy Connect"
+rp_id = "localhost"
+# rp_origins = ["https://designer.example.org", "https://viewer.example.org"]
+user_verification = "preferred" # "preferred" | "required" | "discouraged"
+step_up_required = []           # e.g. ["message:read_content", "secrets:write", "approvals"]
+step_up_ttl = "5m"
+
+[security]
+separate_phi_duty = true
+require_access_reason = true
+four_eyes = ["grant:approve", "library:publish", "message:erase"]
+
+[audit]
+# Set an explicit path on SQLite (do not leave the literal "${data_dir}" placeholder).
+db = "/var/lib/joy-connect/audit.db"
+retention_days = 2555
+
+[audit.anchor]
+syslog = ""
+daily = true
+
+[metrics]
+listen = ""
+
+[cluster]
+enabled = false # Requires storage.backend = "postgres"
+lease_ttl = "15s"
+renew_interval = "5s"
+heartbeat_interval = "5s"
+node_ttl = "30s"
+event_poll_interval = "500ms"
+shared_data_dir = ""
+advertise_url = ""
+
+[telemetry.otel]
+enabled = false
+protocol = "http" # "http" | "grpc"
+endpoint = ""
+service_name = "joy-connect-engine"
+sample_ratio = 1.0
+export_interval = "10s"
+insecure = false
+propagate_hl7 = false
+# [telemetry.otel.headers]
+# authorization = "${secret:otel_token}"
+# [telemetry.otel.tls]
+# cert_file = "/etc/joy-connect/tls/otel-client.crt"
+# key_file = "/etc/joy-connect/tls/otel-client.key"
+# client_ca_file = "/etc/joy-connect/tls/otel-ca.crt"

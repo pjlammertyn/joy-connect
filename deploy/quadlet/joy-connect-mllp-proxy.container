@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MPL-2.0
+[Unit]
+Description=Joy Connect Edge MLLP Proxy (Podman Quadlet)
+Documentation=https://github.com/pjlammertyn/joy-connect
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=ghcr.io/pjlammertyn/joy-connect-mllp-proxy:latest
+ContainerName=joy-connect-mllp-proxy
+Network=joy-connect.network
+PublishPort=6662:6662
+Volume=/etc/joy-connect/mllp-proxy.toml:/etc/joy-connect/mllp-proxy.toml:ro,Z
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=16m
+DropCapability=ALL
+NoNewPrivileges=true
+AutoUpdate=registry
+Exec=serve --config /etc/joy-connect/mllp-proxy.toml
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target default.target

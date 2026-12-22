@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MPL-2.0
+# Minimal local-development configuration for joy-connect-engine.
+# Validate with:
+#   joy-connect-engine check --config configs/joy-connect.dev.example.toml
+# Note: ensure ./.devdata exists with strict permissions (0700 on Unix, icacls on Windows)
+# and set JOY_CONNECT_DEV_MASTER_KEY (e.g. via Varlock `.env.local`) before `serve`.
+
+[server]
+id = "dev-node-1"
+
+[server.http]
+listen = "127.0.0.1:8443"
+allow_plaintext_loopback = true
+
+[storage]
+backend = "sqlite"
+data_dir = "./.devdata"
+
+[storage.sqlite]
+path = "./.devdata/joy-connect.db"
+durability = "full"
+reader_pool = 4
+
+[audit]
+db = "./.devdata/audit.db"
+retention_days = 365
+
+[secrets]
+provider = "env"
+master_key_env = "JOY_CONNECT_DEV_MASTER_KEY"
+
+[engine]
+script_sandbox = "inprocess"
+allow_global_map = false
+
+[logging]
+level = "debug"
+format = "text"

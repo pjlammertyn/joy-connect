@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MPL-2.0
+[Unit]
+Description=Joy Connect Engine (Podman Quadlet)
+Documentation=https://github.com/pjlammertyn/joy-connect
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=ghcr.io/pjlammertyn/joy-connect-engine:latest
+ContainerName=joy-connect-engine
+Network=joy-connect.network
+PublishPort=127.0.0.1:8442:8442
+PublishPort=6661:6661
+PublishPort=11112:11112
+Volume=joy-connect-data.volume:/var/lib/joy-connect:Z
+Volume=/etc/joy-connect/joy-connect.toml:/etc/joy-connect/joy-connect.toml:ro,Z
+Secret=joy_connect_master_key,type=mount,target=/run/secrets/master.key,mode=0400
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
+DropCapability=ALL
+SecurityLabelType=container_runtime_t
+NoNewPrivileges=true
+AutoUpdate=registry
+HealthCmd=["/usr/local/bin/joy-connect-engine", "healthcheck", "--url", "https://127.0.0.1:8442/readyz"]
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+Exec=serve --config /etc/joy-connect/joy-connect.toml
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target default.target

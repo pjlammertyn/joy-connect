@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MPL-2.0
+[Unit]
+Description=Joy Connect Designer Web UI & BFF
+After=network-online.target joy-connect-engine.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=joy-connect
+Group=joy-connect
+ExecStart=/usr/local/bin/joy-connect-designer serve --config /etc/joy-connect/designer.toml
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/joy-connect
+
+[Install]
+WantedBy=multi-user.target

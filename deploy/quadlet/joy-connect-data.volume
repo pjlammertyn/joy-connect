@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+[Volume]
+VolumeName=joy-connect-data
+Label=app=joy-connect
+Label=component=engine-data

@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci --ignore-scripts
+      - run: npm --prefix web run check
+      - run: go mod verify
+      - run: go run -mod=readonly ./internal/tools/checkdeps -gomod go.mod -deps docs/dependencies.md
+      - run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - run: "$(go env GOPATH)/bin/govulncheck" ./...
+      - run: CGO_ENABLED=0 go test -mod=readonly ./...
+
+  package:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Build static binaries (CGO_ENABLED=0)
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME}"
+          COMMIT="${GITHUB_SHA}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          MOD=$(go list -m)
+          LDFLAGS="-s -w -X ${MOD}/internal/version.Version=${VERSION} -X ${MOD}/internal/version.Commit=${COMMIT} -X ${MOD}/internal/version.BuildDate=${DATE}"
+          EXT=""
+          if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
+          for cmd in joy-connect-engine joy-connect-designer joy-connect-viewer joy-connect-mllp-proxy; do
+            GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 \
+              go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" \
+              -o "dist/${cmd}-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" "./cmd/${cmd}"
+          done
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 \
+            go build -mod=readonly -trimpath -tags slim -ldflags "${LDFLAGS}" \
+            -o "dist/joy-connect-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" ./cmd/joy-connect-engine
+      - uses: sigstore/cosign-installer@v3
+      - name: Checksums, CycloneDX SBOM & Cosign signature
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          EXT=""
+          if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
+          go run -mod=readonly ./internal/tools/sbom \
+            -gomod go.mod -gosum go.sum -deps docs/dependencies.md -web-lock web/package-lock.json \
+            -binary "dist/joy-connect-engine-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" \
+            -name joy-connect-engine -version "${VERSION}" \
+            -out "dist/sbom-engine-${{ matrix.goos }}-${{ matrix.goarch }}.cdx.json"
+          go run -mod=readonly ./internal/tools/sbom \
+            -gomod go.mod -gosum go.sum -deps docs/dependencies.md \
+            -binary "dist/joy-connect-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" \
+            -name joy-connect-engine-slim -version "${VERSION}" \
+            -out "dist/sbom-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}.cdx.json"
+          (cd dist && sha256sum * > "checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt")
+          cosign sign-blob --yes \
+            --output-signature "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt.sig" \
+            --output-certificate "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt.pem" \
+            "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joy-connect-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

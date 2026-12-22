@@ -1,0 +1,350 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "dev: prepare data dir",
+      "type": "shell",
+      "command": "mkdir -p .devdata && chmod 700 .devdata",
+      "windows": {
+        "command": "$ErrorActionPreference = 'Stop'; $dir = (New-Item -ItemType Directory -Force -Path .devdata).FullName; $acl = New-Object System.Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true, $false); $allow = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544'); foreach ($s in $allow) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]$s), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))) }; [System.IO.Directory]::SetAccessControl($dir, $acl); $bad = [System.IO.Directory]::GetAccessControl($dir, 'Access').GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $allow -notcontains $_.IdentityReference.Value }; if ($bad) { throw ('Disallowed ACL SIDs remain on .devdata: ' + (($bad | ForEach-Object { $_.IdentityReference.Value }) -join ', ')) }",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "varlock: resolve .env",
+      "type": "shell",
+      "command": "umask 077 && tmp=\".env.$$.tmp\" && varlock load --format env --compact > \"$tmp\" && mv -f \"$tmp\" .env",
+      "windows": {
+        "command": "$out = varlock load --format env --compact; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $tmp = Join-Path $PWD ('.env.' + $PID + '.tmp'); $dst = Join-Path $PWD '.env'; [System.IO.File]::WriteAllLines($tmp, $out, (New-Object System.Text.UTF8Encoding $false)); $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetAccessRuleProtection($true, $false); $sids = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User, [System.Security.Principal.SecurityIdentifier]'S-1-5-18', [System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'); foreach ($s in $sids) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($s, 'FullControl', 'None', 'None', 'Allow'))) }; [System.IO.File]::SetAccessControl($tmp, $acl); Move-Item -Force -Path $tmp -Destination $dst",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "varlock: check",
+      "type": "shell",
+      "command": "varlock load",
+      "problemMatcher": []
+    },
+    {
+      "label": "varlock: encrypt local",
+      "type": "shell",
+      "command": "varlock encrypt --file .env.local",
+      "problemMatcher": []
+    },
+    {
+      "label": "varlock: clean .env",
+      "type": "shell",
+      "command": "rm -f .env",
+      "windows": {
+        "command": "Remove-Item -Force -ErrorAction SilentlyContinue .env",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "fnox: resolve .env",
+      "type": "shell",
+      "command": "umask 077 && tmp=\".env.$$.tmp\" && fnox export --format env > \"$tmp\" && mv -f \"$tmp\" .env",
+      "windows": {
+        "command": "$out = fnox export --format env; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $tmp = Join-Path $PWD ('.env.' + $PID + '.tmp'); $dst = Join-Path $PWD '.env'; [System.IO.File]::WriteAllLines($tmp, $out, (New-Object System.Text.UTF8Encoding $false)); $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetAccessRuleProtection($true, $false); $sids = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User, [System.Security.Principal.SecurityIdentifier]'S-1-5-18', [System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'); foreach ($s in $sids) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($s, 'FullControl', 'None', 'None', 'Allow'))) }; [System.IO.File]::SetAccessControl($tmp, $acl); Move-Item -Force -Path $tmp -Destination $dst",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "fnox: check",
+      "type": "shell",
+      "command": "fnox check --all",
+      "problemMatcher": []
+    },
+    {
+      "label": "fnox: list",
+      "type": "shell",
+      "command": "fnox list",
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: prepare engine",
+      "dependsOn": ["dev: prepare data dir", "varlock: resolve .env"],
+      "dependsOrder": "sequence",
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: prepare bff",
+      "dependsOn": ["web: build", "varlock: resolve .env"],
+      "dependsOrder": "sequence",
+      "problemMatcher": []
+    },
+    {
+      "label": "web: install",
+      "type": "shell",
+      "command": "npm --prefix web ci --ignore-scripts",
+      "problemMatcher": []
+    },
+    {
+      "label": "web: build",
+      "type": "shell",
+      "command": "npm --prefix web run build",
+      "problemMatcher": []
+    },
+    {
+      "label": "web: check",
+      "type": "shell",
+      "command": "npm --prefix web run check",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "web: dev designer",
+      "type": "shell",
+      "command": "node scripts/dev.mjs --app=designer",
+      "options": {
+        "cwd": "${workspaceFolder}/web",
+        "env": {
+          "PORT": "5173",
+          "JOY_CONNECT_ENGINE_URL": "http://127.0.0.1:8443"
+        }
+      },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "joy-connect-web",
+        "pattern": {
+          "regexp": "^$"
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "^.*$",
+          "endsPattern": "listening on http://127\\.0\\.0\\.1:5173"
+        }
+      }
+    },
+    {
+      "label": "web: dev viewer",
+      "type": "shell",
+      "command": "node scripts/dev.mjs --app=viewer",
+      "options": {
+        "cwd": "${workspaceFolder}/web",
+        "env": {
+          "PORT": "5174",
+          "JOY_CONNECT_ENGINE_URL": "http://127.0.0.1:8443"
+        }
+      },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "joy-connect-web",
+        "pattern": {
+          "regexp": "^$"
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "^.*$",
+          "endsPattern": "listening on http://127\\.0\\.0\\.1:5174"
+        }
+      }
+    },
+    {
+      "label": "web: e2e",
+      "type": "shell",
+      "command": "npm --prefix web run test:e2e",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "go: build all",
+      "type": "shell",
+      "dependsOn": ["web: build"],
+      "command": "mkdir -p dist && go build -mod=readonly -trimpath -o dist/ ./cmd/joy-connect-engine ./cmd/joy-connect-designer ./cmd/joy-connect-viewer ./cmd/joy-connect-mllp-proxy",
+      "windows": {
+        "command": "New-Item -ItemType Directory -Force -Path dist | Out-Null; go build -mod=readonly -trimpath -o dist/ ./cmd/joy-connect-engine ./cmd/joy-connect-designer ./cmd/joy-connect-viewer ./cmd/joy-connect-mllp-proxy",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          },
+          "env": {
+            "CGO_ENABLED": "0"
+          }
+        }
+      },
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: build engine (slim)",
+      "type": "shell",
+      "command": "mkdir -p dist && go build -mod=readonly -trimpath -tags slim -o dist/joy-connect-engine-slim ./cmd/joy-connect-engine",
+      "windows": {
+        "command": "New-Item -ItemType Directory -Force -Path dist | Out-Null; go build -mod=readonly -trimpath -tags slim -o dist/joy-connect-engine-slim.exe ./cmd/joy-connect-engine",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          },
+          "env": {
+            "CGO_ENABLED": "0"
+          }
+        }
+      },
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "group": "build",
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: build wasm guests",
+      "type": "shell",
+      "command": "go build -mod=readonly -tags slim -buildmode=c-shared -trimpath -ldflags=\"-s -w\" -o internal/script/wasmguest/guest.wasm ./internal/script/wasmguest && go build -mod=readonly -buildmode=c-shared -trimpath -ldflags=\"-s -w\" -o internal/script/wasmguestjs/guest_js.wasm ./internal/script/wasmguestjs",
+      "windows": {
+        "command": "go build -mod=readonly -tags slim -buildmode=c-shared -trimpath -ldflags='-s -w' -o internal/script/wasmguest/guest.wasm ./internal/script/wasmguest; if ($LASTEXITCODE -eq 0) { go build -mod=readonly -buildmode=c-shared -trimpath -ldflags='-s -w' -o internal/script/wasmguestjs/guest_js.wasm ./internal/script/wasmguestjs }",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          },
+          "env": {
+            "GOOS": "wasip1",
+            "GOARCH": "wasm",
+            "CGO_ENABLED": "0"
+          }
+        }
+      },
+      "options": {
+        "env": {
+          "GOOS": "wasip1",
+          "GOARCH": "wasm",
+          "CGO_ENABLED": "0"
+        }
+      },
+      "group": "build",
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: test all",
+      "type": "shell",
+      "command": "go test -mod=readonly -count=1 ./...",
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: test race",
+      "type": "shell",
+      "command": "go test -mod=readonly -race ./...",
+      "group": "test",
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: test slim",
+      "type": "shell",
+      "command": "go test -mod=readonly -tags slim -count=1 ./internal/script/modules ./internal/version ./cmd/joy-connect-engine",
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "group": "test",
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: test interop",
+      "type": "shell",
+      "command": "go test -mod=readonly -tags interop -count=1 -v ./test/interop",
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "group": "test",
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: vet",
+      "type": "shell",
+      "command": "go vet -mod=readonly ./...",
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: check-deps",
+      "type": "shell",
+      "command": "go mod verify && go run -mod=readonly ./internal/tools/checkdeps -gomod go.mod -deps docs/dependencies.md",
+      "windows": {
+        "command": "go mod verify; if ($LASTEXITCODE -eq 0) { go run -mod=readonly ./internal/tools/checkdeps -gomod go.mod -deps docs/dependencies.md }",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: bench quick",
+      "type": "shell",
+      "command": "go run -mod=readonly ./cmd/joy-connect-bench all --quick --json --check-targets",
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "interop: up",
+      "type": "shell",
+      "command": "docker compose -f deploy/interop/compose.yml up -d",
+      "problemMatcher": []
+    },
+    {
+      "label": "interop: down",
+      "type": "shell",
+      "command": "docker compose -f deploy/interop/compose.yml down",
+      "problemMatcher": []
+    }
+  ]
+}

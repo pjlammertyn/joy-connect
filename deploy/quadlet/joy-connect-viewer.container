@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MPL-2.0
+[Unit]
+Description=Joy Connect Viewer BFF & UI (Podman Quadlet)
+Documentation=https://github.com/pjlammertyn/joy-connect
+After=joy-connect-engine.service
+Requires=joy-connect-engine.service
+
+[Container]
+Image=ghcr.io/pjlammertyn/joy-connect-viewer:latest
+ContainerName=joy-connect-viewer
+Network=joy-connect.network
+PublishPort=8444:8444
+Volume=/etc/joy-connect/viewer.toml:/etc/joy-connect/viewer.toml:ro,Z
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=32m
+DropCapability=ALL
+NoNewPrivileges=true
+AutoUpdate=registry
+Exec=serve --config /etc/joy-connect/viewer.toml
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target default.target

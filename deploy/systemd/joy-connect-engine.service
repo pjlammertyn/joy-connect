@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MPL-2.0
+[Unit]
+Description=Joy Connect Healthcare Integration Engine
+Documentation=https://github.com/pjlammertyn/joy-connect
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=joy-connect
+Group=joy-connect
+ExecStart=/usr/local/bin/joy-connect-engine serve --config /etc/joy-connect/joy-connect.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/joy-connect
+ReadOnlyPaths=/etc/joy-connect
+
+[Install]
+WantedBy=multi-user.target

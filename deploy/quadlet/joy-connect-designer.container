@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MPL-2.0
+[Unit]
+Description=Joy Connect Designer BFF & UI (Podman Quadlet)
+Documentation=https://github.com/pjlammertyn/joy-connect
+After=joy-connect-engine.service
+Requires=joy-connect-engine.service
+
+[Container]
+Image=ghcr.io/pjlammertyn/joy-connect-designer:latest
+ContainerName=joy-connect-designer
+Network=joy-connect.network
+PublishPort=8443:8443
+Volume=/etc/joy-connect/designer.toml:/etc/joy-connect/designer.toml:ro,Z
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=32m
+DropCapability=ALL
+NoNewPrivileges=true
+AutoUpdate=registry
+Exec=serve --config /etc/joy-connect/designer.toml
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target default.target

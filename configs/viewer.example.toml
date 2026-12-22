@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MPL-2.0
+# Joy Connect Viewer BFF configuration example (viewer.toml).
+# Env override prefix: JOY_CONNECT_VIEWER_*
+# Validate with:
+#   joy-connect-viewer check --config configs/viewer.example.toml
+
+app = "viewer"
+
+[server]
+listen = ":8445"
+allow_plaintext_loopback = false
+read_header_timeout = "10s"
+idle_timeout = "120s"
+max_header_bytes = "64KiB"
+
+[server.tls]
+cert_file = "/etc/joy-connect/tls/viewer-web.crt"
+key_file = "/etc/joy-connect/tls/viewer-web.key"
+client_ca_file = ""
+
+[engine]
+url = "https://127.0.0.1:8443"
+server_name = "engine.internal"
+
+[engine.tls]
+cert_file = "/etc/joy-connect/tls/viewer-client.crt"
+key_file = "/etc/joy-connect/tls/viewer-client.key"
+client_ca_file = "/etc/joy-connect/tls/engine-ca.crt"
+
+[logging]
+level = "info"
+format = "json"

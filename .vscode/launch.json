@@ -1,0 +1,118 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Engine: Serve (Dev Loopback)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/joy-connect-engine",
+      "cwd": "${workspaceFolder}",
+      "args": ["serve"],
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "dev: prepare engine"
+    },
+    {
+      "name": "Designer BFF: Serve (Dev Loopback)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/joy-connect-designer",
+      "cwd": "${workspaceFolder}",
+      "args": ["serve"],
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "dev: prepare bff"
+    },
+    {
+      "name": "Viewer BFF: Serve (Dev Loopback)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/joy-connect-viewer",
+      "cwd": "${workspaceFolder}",
+      "args": ["serve"],
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "dev: prepare bff"
+    },
+    {
+      "name": "MLLP Proxy: Run",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/joy-connect-mllp-proxy",
+      "cwd": "${workspaceFolder}",
+      "args": ["run"],
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "varlock: resolve .env"
+    },
+    {
+      "name": "Bench: Quick All",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/joy-connect-bench",
+      "cwd": "${workspaceFolder}",
+      "args": ["all", "--quick", "--check-targets"],
+      "envFile": "${workspaceFolder}/.env"
+    },
+    {
+      "name": "Go: Debug Current Package Tests",
+      "type": "go",
+      "request": "launch",
+      "mode": "test",
+      "program": "${fileDirname}",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env"
+    },
+    {
+      "name": "Web: Designer Dev Server",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/web/scripts/dev.mjs",
+      "args": ["--app=designer"],
+      "cwd": "${workspaceFolder}/web",
+      "envFile": "${workspaceFolder}/.env",
+      "env": {
+        "PORT": "5173"
+      },
+      "preLaunchTask": "varlock: resolve .env"
+    },
+    {
+      "name": "Web: Viewer Dev Server",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/web/scripts/dev.mjs",
+      "args": ["--app=viewer"],
+      "cwd": "${workspaceFolder}/web",
+      "envFile": "${workspaceFolder}/.env",
+      "env": {
+        "PORT": "5174"
+      },
+      "preLaunchTask": "varlock: resolve .env"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Full Stack (Engine + Designer + Viewer BFFs)",
+      "configurations": [
+        "Engine: Serve (Dev Loopback)",
+        "Designer BFF: Serve (Dev Loopback)",
+        "Viewer BFF: Serve (Dev Loopback)"
+      ]
+    },
+    {
+      "name": "Engine + Designer Web Dev",
+      "configurations": [
+        "Engine: Serve (Dev Loopback)",
+        "Web: Designer Dev Server"
+      ]
+    },
+    {
+      "name": "Engine + Viewer Web Dev",
+      "configurations": [
+        "Engine: Serve (Dev Loopback)",
+        "Web: Viewer Dev Server"
+      ]
+    }
+  ]
+}

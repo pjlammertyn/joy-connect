@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MPL-2.0
+# Multi-stage static OCI Containerfile (CGO_ENABLED=0, distroless/static nonroot).
+# Targets: engine, designer, viewer, mllp-proxy
+
+FROM docker.io/library/node:22-slim AS web-builder
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY web/ ./
+COPY cmd/ /src/cmd/
+RUN npm run build
+
+FROM docker.io/library/golang:1.26 AS go-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
+COPY . .
+COPY --from=web-builder /src/cmd/joy-connect-designer/dist ./cmd/joy-connect-designer/dist
+COPY --from=web-builder /src/cmd/joy-connect-viewer/dist ./cmd/joy-connect-viewer/dist
+
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_DATE=unknown
+RUN MOD=$(go list -m) \
+    && LDFLAGS="-s -w -X ${MOD}/internal/version.Version=${VERSION} -X ${MOD}/internal/version.Commit=${COMMIT} -X ${MOD}/internal/version.BuildDate=${BUILD_DATE}" \
+    && mkdir -p /out \
+    && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-engine ./cmd/joy-connect-engine \
+    && CGO_ENABLED=0 go build -mod=readonly -trimpath -tags slim -ldflags "${LDFLAGS}" -o /out/joy-connect-engine-slim ./cmd/joy-connect-engine \
+    && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-designer ./cmd/joy-connect-designer \
+    && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-viewer ./cmd/joy-connect-viewer \
+    && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-mllp-proxy ./cmd/joy-connect-mllp-proxy
+
+FROM gcr.io/distroless/static-debian12:nonroot AS engine
+LABEL org.opencontainers.image.title="joy-connect-engine" \
+      org.opencontainers.image.licenses="MPL-2.0"
+COPY --from=go-builder /out/joy-connect-engine /usr/local/bin/joy-connect-engine
+VOLUME ["/var/lib/joy-connect"]
+EXPOSE 8442 6661 11112
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/joy-connect-engine", "healthcheck", "--url", "https://127.0.0.1:8442/readyz", "--insecure-skip-verify"]
+ENTRYPOINT ["/usr/local/bin/joy-connect-engine"]
+CMD ["serve", "--config", "/etc/joy-connect/joy-connect.toml"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS engine-slim
+LABEL org.opencontainers.image.title="joy-connect-engine-slim" \
+      org.opencontainers.image.licenses="MPL-2.0"
+COPY --from=go-builder /out/joy-connect-engine-slim /usr/local/bin/joy-connect-engine
+VOLUME ["/var/lib/joy-connect"]
+EXPOSE 8442 6661 11112
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/joy-connect-engine", "healthcheck", "--url", "https://127.0.0.1:8442/readyz", "--insecure-skip-verify"]
+ENTRYPOINT ["/usr/local/bin/joy-connect-engine"]
+CMD ["serve", "--config", "/etc/joy-connect/joy-connect.toml"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS designer
+COPY --from=go-builder /out/joy-connect-designer /usr/local/bin/joy-connect-designer
+EXPOSE 8443
+ENTRYPOINT ["/usr/local/bin/joy-connect-designer"]
+CMD ["serve", "--config", "/etc/joy-connect/designer.toml"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS viewer
+COPY --from=go-builder /out/joy-connect-viewer /usr/local/bin/joy-connect-viewer
+EXPOSE 8444
+ENTRYPOINT ["/usr/local/bin/joy-connect-viewer"]
+CMD ["serve", "--config", "/etc/joy-connect/viewer.toml"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS mllp-proxy
+COPY --from=go-builder /out/joy-connect-mllp-proxy /usr/local/bin/joy-connect-mllp-proxy
+EXPOSE 6662
+ENTRYPOINT ["/usr/local/bin/joy-connect-mllp-proxy"]
+CMD ["serve", "--config", "/etc/joy-connect/mllp-proxy.toml"]
