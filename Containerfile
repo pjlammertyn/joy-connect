@@ -18,6 +18,9 @@ COPY . .
 COPY --from=web-builder /src/cmd/joy-connect-designer/dist ./cmd/joy-connect-designer/dist
 COPY --from=web-builder /src/cmd/joy-connect-viewer/dist ./cmd/joy-connect-viewer/dist
 
+RUN GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -mod=readonly -tags slim -buildmode=c-shared -trimpath -ldflags="-s -w" -o internal/script/wasmguest/guest.wasm ./internal/script/wasmguest \
+    && GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -mod=readonly -buildmode=c-shared -trimpath -ldflags="-s -w" -o internal/script/wasmguestjs/guest_js.wasm ./internal/script/wasmguestjs
+
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown

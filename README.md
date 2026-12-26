@@ -41,7 +41,8 @@ Requires **Go 1.26+** and **Node.js 22+** (for building the embedded Lit web ass
 npm --prefix web ci --ignore-scripts
 npm --prefix web run build
 
-# 2. Verify dependencies, run static checks, tests, and build static binaries (CGO_ENABLED=0)
+# 2. Build embedded WASI script guests, verify dependencies, run static checks, tests, and build static binaries (CGO_ENABLED=0)
+#    (make vet/test/build automatically run `make build-wasm-guests` to generate the gitignored *.wasm guests)
 make check-deps vet test build
 
 # 3. Validate an engine configuration and inspect effective redacted settings

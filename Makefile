@@ -7,7 +7,7 @@ COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
 LDFLAGS    := -s -w -X $(MODULE)/internal/version.Version=$(VERSION) -X $(MODULE)/internal/version.Commit=$(COMMIT) -X $(MODULE)/internal/version.BuildDate=$(BUILD_DATE)
 
-.PHONY: all check-deps fmt vet test test-slim test-interop bench-quick build build-slim build-wasm-guest build-wasm-guest-js sbom verify-release
+.PHONY: all check-deps fmt vet test test-slim test-interop bench-quick build build-slim build-wasm-guest build-wasm-guest-js build-wasm-guests sbom verify-release
 
 all: check-deps vet test build
 
@@ -18,19 +18,19 @@ check-deps:
 	go mod verify
 	go run -mod=readonly ./internal/tools/checkdeps -gomod go.mod -deps docs/dependencies.md
 
-vet:
+vet: build-wasm-guests
 	CGO_ENABLED=0 go vet -mod=readonly ./...
 
-test:
+test: build-wasm-guests
 	CGO_ENABLED=0 go test -mod=readonly -count=1 ./...
 
-test-slim:
+test-slim: build-wasm-guest
 	CGO_ENABLED=0 go test -mod=readonly -tags slim -count=1 ./internal/script/modules ./internal/version ./cmd/joy-connect-engine
 
-test-interop:
+test-interop: build-wasm-guests
 	CGO_ENABLED=0 go test -mod=readonly -tags interop -count=1 -v ./test/interop
 
-bench-quick:
+bench-quick: build-wasm-guests
 	CGO_ENABLED=0 go run -mod=readonly ./cmd/joy-connect-bench all --quick --json --check-targets
 
 build-wasm-guest:
@@ -39,14 +39,16 @@ build-wasm-guest:
 build-wasm-guest-js:
 	GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -mod=readonly -buildmode=c-shared -trimpath -ldflags="-s -w" -o internal/script/wasmguestjs/guest_js.wasm ./internal/script/wasmguestjs
 
-build:
+build-wasm-guests: build-wasm-guest build-wasm-guest-js
+
+build: build-wasm-guests
 	mkdir -p dist
 	CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "$(LDFLAGS)" -o dist/joy-connect-engine ./cmd/joy-connect-engine
 	CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "$(LDFLAGS)" -o dist/joy-connect-designer ./cmd/joy-connect-designer
 	CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "$(LDFLAGS)" -o dist/joy-connect-viewer ./cmd/joy-connect-viewer
 	CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "$(LDFLAGS)" -o dist/joy-connect-mllp-proxy ./cmd/joy-connect-mllp-proxy
 
-build-slim:
+build-slim: build-wasm-guest
 	mkdir -p dist
 	CGO_ENABLED=0 go build -mod=readonly -trimpath -tags slim -ldflags "$(LDFLAGS)" -o dist/joy-connect-engine-slim ./cmd/joy-connect-engine
 

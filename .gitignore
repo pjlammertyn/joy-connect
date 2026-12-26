@@ -4,6 +4,8 @@ AGENTS.md
 
 cmd/joy-connect-designer/dist/
 cmd/joy-connect-viewer/dist/
+internal/script/wasmguest/guest.wasm
+internal/script/wasmguestjs/guest_js.wasm
 debug.log
 
 # ==============================================================================

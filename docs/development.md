@@ -33,9 +33,11 @@ Joy Connect compiles as a static `CGO_ENABLED=0` binary across all targets:
 | **`-tags slim`** | SQLite-only `joy-connect-engine-slim`; omits external SQL drivers and JS engine | `CGO_ENABLED=0 go build -mod=readonly -tags slim -trimpath ./cmd/joy-connect-engine` |
 | **`-tags "slim db_postgres ..."`** | Opt-in individual features on top of `slim`: `db_postgres`, `db_mysql`, `db_mssql`, `js` | `CGO_ENABLED=0 go build -mod=readonly -tags "slim db_postgres" ./cmd/joy-connect-engine` |
 | **`-tags interop`** | Enables container & loopback interoperability tests under `test/interop/` | `CGO_ENABLED=0 go test -mod=readonly -tags interop -v ./test/interop` |
-| **`GOOS=wasip1 GOARCH=wasm`** | Rebuilds embedded WASI Lua/JS sandbox guests (`guest.wasm`, `guest_js.wasm`) | `make build-wasm-guest` / `make build-wasm-guest-js` |
+| **`GOOS=wasip1 GOARCH=wasm`** | Rebuilds embedded WASI Lua/JS sandbox guests (`guest.wasm`, `guest_js.wasm`) | `make build-wasm-guests` (or `build-wasm-guest` / `build-wasm-guest-js`) |
 
 > **Important (`//go:embed all:dist`)**: `cmd/joy-connect-designer` and `cmd/joy-connect-viewer` embed compiled SPA assets from `cmd/joy-connect-designer/dist/` and `cmd/joy-connect-viewer/dist/`. Always run `npm --prefix web run build` before compiling or launching those two binaries.
+>
+> **Important (`//go:embed *.wasm`)**: `internal/script/wasmguest/guest.wasm` and `internal/script/wasmguestjs/guest_js.wasm` are gitignored build artifacts generated with pure Go (`make build-wasm-guests`). `make vet`, `make test`, `make build`, `Containerfile`, and CI run this automatically; on a fresh clone, run `make build-wasm-guests` once before invoking bare `go build` or `go test`.
 
 ---
 
@@ -305,6 +307,29 @@ staticcheck ./...
 
 > **Adding Dependencies**: `internal/tools/checkdeps` enforces a strict module allow-list and OSI license check against [`docs/dependencies.md`](dependencies.md). Any new Go dependency must be documented there with its purpose and license before CI will pass.
 
+### Updating Go Modules (`go.mod`)
+
+From the repository root:
+
+1. **Check available updates** (direct dependencies):
+   ```sh
+   go list -u -m -f '{{if and (not .Indirect) .Update}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all
+   ```
+2. **Update modules** (pick one):
+   - **Patch releases only:** `go get -u=patch ./...`
+   - **Minor & patch updates:** `go get -u ./...`
+   - **Single module:** `go get <module>@latest` *(major `v2+` bumps require updating `<module>/vN` import paths in `.go` files first)*
+3. **Sync documentation & rebuild WASI guests if needed:**
+   - Update every changed direct module version in [`docs/dependencies.md`](dependencies.md) so `make check-deps` passes with zero version drift.
+   - `guest.wasm` and `guest_js.wasm` are gitignored and automatically rebuilt by `make vet`, `make test`, and `make build` (or explicitly via `make build-wasm-guests` when `github.com/yuin/gopher-lua` or `github.com/dop251/goja` changes).
+4. **Tidy, verify, and audit before committing:**
+   ```sh
+   go mod tidy && make check-deps vet test test-slim
+   go test -mod=readonly -race ./...
+   go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+   ```
+   Always commit **`go.mod`**, **`go.sum`**, and **`docs/dependencies.md`** together.
+
 ### Coverage Thresholds
 
 CI enforces minimum package coverage gates:
@@ -344,6 +369,40 @@ Available scripts in [`web/package.json`](../web/package.json):
 | `npm --prefix web run check` | Runs `lint`, `typecheck`, `build`, `verify:bundle`, and `test:coverage` sequentially. |
 | `npm --prefix web run test:e2e` | Runs Playwright accessibility & UI specs under `web/e2e/`. |
 
+### Updating Frontend Packages (`web/package.json`)
+
+From inside `web/`:
+
+1. **Check available updates** (`web/package.json` uses exact pinned versions without `^`/`~`, so `Wanted` equals `Current` and `Latest` shows the newest release including major bumps):
+   ```sh
+   cd web
+   npm outdated
+   ```
+2. **Update packages** (pick one; always pass `--ignore-scripts` and preserve exact pins):
+   - **Single package to latest (exact pin):**
+     ```sh
+     npm install --save-exact --ignore-scripts <pkg>@latest
+     # For devDependencies:
+     npm install --save-dev --save-exact --ignore-scripts <pkg>@latest
+     ```
+   - **All packages to absolute latest (including major versions + updating `package.json`):**
+     ```sh
+     npx npm-check-updates -u && npm install --ignore-scripts
+     ```
+     *(Or approve major bumps interactively: `npx npm-check-updates -i`)*
+   - **Production `dependencies` only (keep `devDependencies` like `vite`/`typescript` pinned):**
+     ```sh
+     npx npm-check-updates -u --dep prod && npm install --ignore-scripts
+     ```
+3. **Sync documentation:**
+   - Update every changed package version in [`docs/dependencies.md`](dependencies.md) to match `web/package.json`.
+4. **Verify & audit before committing:**
+   ```sh
+   npm run check
+   npm audit --omit=dev --audit-level=high
+   ```
+   `npm run check` executes `lint`, `typecheck`, `build`, `verify:bundle`, and `test:coverage`. After any major version bump (especially `esbuild`, `typescript`, `lit`, or `vite`/`vitest`), also smoke-test the embedded Go BFF builds (`make build`). Always commit **`web/package.json`**, **`web/package-lock.json`**, and **`docs/dependencies.md`** together because CI runs `npm ci --ignore-scripts`.
+
 ---
 
 ## 7. VS Code Setup (Varlock / fnox `.env` Secrets)
@@ -357,7 +416,7 @@ Shared workspace files live under `.vscode/` alongside [`.env.schema`](../.env.s
   - **`dev: prepare data dir`**, **`dev: prepare engine`**, **`dev: prepare bff`**: Ensures `.devdata` permissions, builds `web/` when needed, and refreshes `.env`.
   - Building Go binaries (`go: build all`, `go: build engine (slim)`, `go: build wasm guests`), running tests/vet/`checkdeps`/benchmarks, building/checking/serving `web/`, and managing the `interop` Compose stack.
 - [`.vscode/launch.json`](../.vscode/launch.json): Every configuration loads `${workspaceFolder}/.env` via `"envFile"` (no hardcoded secrets in `launch.json`) and sets `"cwd": "${workspaceFolder}"` (or `${workspaceFolder}/web` for Node dev servers):
-  - **`Engine: Serve (Dev Loopback)`**: Runs `dev: prepare engine` (`dev: prepare data dir` + `varlock: resolve .env`) and launches the engine on `http://127.0.0.1:8443` backed by `.devdata/`.
+  - **`Engine: Serve (Dev Loopback)`**: Runs `dev: prepare engine` (`dev: prepare data dir` + `go: build wasm guests` + `varlock: resolve .env`) and launches the engine on `http://127.0.0.1:8443` backed by `.devdata/`.
   - **`Designer BFF: Serve (Dev Loopback)`** & **`Viewer BFF: Serve (Dev Loopback)`**: Run `dev: prepare bff` (`web: build` + `varlock: resolve .env`) and launch on `:8444` and `:8445`.
   - **`MLLP Proxy: Run`**, **`Bench: Quick All`**, **`Go: Debug Current Package Tests`**, **`Web: Designer Dev Server`**, **`Web: Viewer Dev Server`**.
   - **Compound configs**: `Full Stack (Engine + Designer + Viewer BFFs)`, `Engine + Designer Web Dev`, and `Engine + Viewer Web Dev`.
@@ -377,4 +436,4 @@ Shared workspace files live under `.vscode/` alongside [`.env.schema`](../.env.s
 - Include SPDX license headers (`// SPDX-License-Identifier: MPL-2.0` for Go/TS/JS; `<!-- SPDX-License-Identifier: MPL-2.0 -->` for Markdown).
 - Run `gofmt -s -w .`, `go vet -mod=readonly ./...`, and `go test -mod=readonly -count=1 ./...`.
 - If you modified `go.mod`, update [`docs/dependencies.md`](dependencies.md) and pass `checkdeps`.
-- If you modified `web/`, run `npm --prefix web run check` and ensure `cmd/joy-connect-{designer,viewer}/dist/` remain untracked (`.gitignore` ignores built `dist/` outputs).
+- If you modified `web/`, run `npm --prefix web run check`, update [`docs/dependencies.md`](dependencies.md) if `web/package.json` changed, and ensure `cmd/joy-connect-{designer,viewer}/dist/` as well as `internal/script/wasmguest/guest.wasm` and `internal/script/wasmguestjs/guest_js.wasm` remain untracked (`.gitignore` ignores generated outputs).

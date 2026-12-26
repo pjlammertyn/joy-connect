@@ -87,7 +87,7 @@
     },
     {
       "label": "dev: prepare engine",
-      "dependsOn": ["dev: prepare data dir", "varlock: resolve .env"],
+      "dependsOn": ["dev: prepare data dir", "go: build wasm guests", "varlock: resolve .env"],
       "dependsOrder": "sequence",
       "problemMatcher": []
     },
@@ -174,7 +174,7 @@
     {
       "label": "go: build all",
       "type": "shell",
-      "dependsOn": ["web: build"],
+      "dependsOn": ["web: build", "go: build wasm guests"],
       "command": "mkdir -p dist && go build -mod=readonly -trimpath -o dist/ ./cmd/joy-connect-engine ./cmd/joy-connect-designer ./cmd/joy-connect-viewer ./cmd/joy-connect-mllp-proxy",
       "windows": {
         "command": "New-Item -ItemType Directory -Force -Path dist | Out-Null; go build -mod=readonly -trimpath -o dist/ ./cmd/joy-connect-engine ./cmd/joy-connect-designer ./cmd/joy-connect-viewer ./cmd/joy-connect-mllp-proxy",
@@ -202,6 +202,7 @@
     {
       "label": "go: build engine (slim)",
       "type": "shell",
+      "dependsOn": ["go: build wasm guests"],
       "command": "mkdir -p dist && go build -mod=readonly -trimpath -tags slim -o dist/joy-connect-engine-slim ./cmd/joy-connect-engine",
       "windows": {
         "command": "New-Item -ItemType Directory -Force -Path dist | Out-Null; go build -mod=readonly -trimpath -tags slim -o dist/joy-connect-engine-slim.exe ./cmd/joy-connect-engine",
