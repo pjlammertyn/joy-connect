@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import assert from "node:assert/strict";
-import test from "node:test";
+import { expect, test } from "vitest";
 import { findMissingKeys } from "../i18n/i18n.js";
 import { ApiClient, ApiError } from "./client.js";
 
@@ -50,22 +49,23 @@ test("ApiClient sends CSRF, Idempotency-Key, caches ETag for If-Match, and maps 
 
   await client.getMe();
   await client.createFlow({ name: "lab", enabled: false, spec: { storage: {} } }, "idem-1");
-  assert.equal(seenHeaders[1]["X-CSRF-Token"], "csrf-123");
-  assert.equal(seenHeaders[1]["Idempotency-Key"], "idem-1");
+  expect(seenHeaders[1]["X-CSRF-Token"]).toBe("csrf-123");
+  expect(seenHeaders[1]["Idempotency-Key"]).toBe("idem-1");
 
   await client.getFlow("fl_1");
-  assert.equal(client.getETag("flow:fl_1"), '"1"');
+  expect(client.getETag("flow:fl_1")).toBe('"1"');
   await client.updateFlow("fl_1", { name: "adt", enabled: true, spec: { storage: {} } });
-  assert.equal(seenHeaders[3]["If-Match"], '"1"');
-  assert.equal(client.getETag("flow:fl_1"), '"2"');
+  expect(seenHeaders[3]["If-Match"]).toBe('"1"');
+  expect(client.getETag("flow:fl_1")).toBe('"2"');
 
-  await assert.rejects(
-    () => client.updateFlow("fl_1", { name: "adt", enabled: true, spec: { storage: {} } }, '"stale"'),
+  await expect(
+    client.updateFlow("fl_1", { name: "adt", enabled: true, spec: { storage: {} } }, '"stale"'),
+  ).rejects.toSatisfy(
     (err: unknown) => err instanceof ApiError && err.status === 412 && err.detail === "etag mismatch",
   );
 
-  await assert.rejects(() => client.request("/api/v1/secret-check"));
-  assert.equal(unauthCount, 1);
+  await expect(client.request("/api/v1/secret-check")).rejects.toThrow();
+  expect(unauthCount).toBe(1);
 });
 
 test("ApiClient retries transient 503 on idempotent GET and respects AbortSignal", async () => {
@@ -81,14 +81,14 @@ test("ApiClient retries transient 503 on idempotent GET and respects AbortSignal
     },
   });
   const res = await client.getSystemHealth();
-  assert.equal(res.status, "ok");
-  assert.equal(calls, 2);
+  expect(res.status).toBe("ok");
+  expect(calls).toBe(2);
 
   const ac = new AbortController();
   ac.abort(new Error("cancelled"));
-  await assert.rejects(() =>
+  await expect(
     client.request("/api/v1/system/health", { signal: ac.signal }),
-  );
+  ).rejects.toThrow();
 });
 
 test("ApiClient supports account password, TOTP MFA, sessions, tokens, and audit export", async () => {
@@ -138,27 +138,27 @@ test("ApiClient supports account password, TOTP MFA, sessions, tokens, and audit
   client.setCSRF("csrf-init");
   await client.changePassword({ current_password: "old", new_password: "NewPassword#2026!" });
   const totp = await client.beginTOTPEnrollment();
-  assert.equal(totp.secret, "JBSWY3DPEHPK3PXP");
-  assert.equal(calls[1].headers["X-CSRF-Token"], "csrf-pw");
+  expect(totp.secret).toBe("JBSWY3DPEHPK3PXP");
+  expect(calls[1].headers["X-CSRF-Token"]).toBe("csrf-pw");
 
   const rec = await client.confirmTOTPEnrollment("123456");
-  assert.deepEqual(rec.recovery_codes, ["ABCD-1234"]);
-  assert.equal(calls[2].headers["X-CSRF-Token"], "csrf-pw");
+  expect(rec.recovery_codes).toEqual(["ABCD-1234"]);
+  expect(calls[2].headers["X-CSRF-Token"]).toBe("csrf-pw");
 
   const sess = await client.listMySessions();
-  assert.equal(sess.items?.length, 1);
+  expect(sess.items?.length).toBe(1);
   await client.revokeMySession("s1");
-  assert.equal(calls[4].headers["X-CSRF-Token"], "csrf-mfa");
+  expect(calls[4].headers["X-CSRF-Token"]).toBe("csrf-mfa");
 
   const tokList = await client.listMyTokens();
-  assert.equal(tokList.items?.length, 0);
+  expect(tokList.items?.length).toBe(0);
   const created = await client.createMyToken({ name: "ci", scopes: ["flow:read"] }, "idem-tok");
-  assert.equal(created.token_value, "jc_tok_secret");
+  expect(created.token_value).toBe("jc_tok_secret");
   await client.revokeMyToken("t1");
   await client.disableTOTP();
 
   const csv = await client.exportAudit({ format: "csv" });
-  assert.ok(csv.includes("flow.create"));
+  expect(csv).toContain("flow.create");
 });
 
 test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and EN/NL i18n parity", async () => {
@@ -252,35 +252,35 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
 
   client.setCSRF("csrf-m5");
   const sres = await client.searchFlowMessages("f1", { limit: 10 });
-  assert.equal(sres.rows[0]?.source, "archive");
+  expect(sres.rows[0]?.source).toBe("archive");
   const tomb = await client.tombstoneMessage("f1", 9, { reason: "gdpr" });
-  assert.equal(tomb.tombstoned, true);
-  assert.equal((await client.listStorageFiles("f1")).items?.length, 1);
-  assert.equal((await client.triggerStorageFlush({ flow_id: "f1" })).results[0]?.messages_flushed, 1);
-  assert.equal((await client.triggerStorageCompact({ flow_id: "f1" })).compacted_files, 1);
-  assert.equal((await client.triggerStorageRescan({ flow_id: "f1" })).rescanned_files, 1);
-  assert.equal((await client.putSecret({ name: "sftp_pw", value: "pw" })).stored, true);
-  assert.equal((await client.listSecrets()).items?.[0]?.name, "sftp_pw");
+  expect(tomb.tombstoned).toBe(true);
+  expect((await client.listStorageFiles("f1")).items?.length).toBe(1);
+  expect((await client.triggerStorageFlush({ flow_id: "f1" })).results[0]?.messages_flushed).toBe(1);
+  expect((await client.triggerStorageCompact({ flow_id: "f1" })).compacted_files).toBe(1);
+  expect((await client.triggerStorageRescan({ flow_id: "f1" })).rescanned_files).toBe(1);
+  expect((await client.putSecret({ name: "sftp_pw", value: "pw" })).stored).toBe(true);
+  expect((await client.listSecrets()).items?.[0]?.name).toBe("sftp_pw");
   await client.deleteSecret("sftp_pw");
-  assert.equal((await client.createApproval({ action: "library:publish" })).id, "ap1");
-  assert.equal((await client.listApprovals()).items?.length, 1);
-  assert.equal((await client.approveRequest("ap1", "ok")).status, "approved");
+  expect((await client.createApproval({ action: "library:publish" })).id).toBe("ap1");
+  expect((await client.listApprovals()).items?.length).toBe(1);
+  expect((await client.approveRequest("ap1", "ok")).status).toBe("approved");
   await client.rejectRequest("ap1", "no");
-  assert.equal((await client.createAlertRule({ name: "err", condition_type: "error_count", threshold: 5 })).id, "r1");
+  expect((await client.createAlertRule({ name: "err", condition_type: "error_count", threshold: 5 })).id).toBe("r1");
   await client.listAlertRules();
   await client.deleteAlertRule("r1");
-  assert.equal((await client.listAlertEvents()).items?.[0]?.status, "open");
-  assert.equal((await client.ackAlertEvent("e1")).status, "acked");
-  assert.equal((await client.listConnections()).items?.[0]?.name, "hisdb");
-  assert.equal((await client.upsertConnection({ name: "hisdb", kind: "db", enabled: true, config: {} })).name, "hisdb");
-  assert.equal((await client.testConnection("hisdb")).ok, true);
-  assert.equal((await client.listGrants()).items?.[0]?.id, "g1");
-  assert.equal((await client.approveGrant("g1")).approved_by, "admin");
-  assert.equal((await client.listLibraryVersions()).items?.[0]?.name, "std.v2tofhir");
-  assert.equal((await client.testLibraryVersion("std.v2tofhir", "1.0.0")).passed, true);
-  assert.equal((await client.getDicomConformance()).product_name, "Joy Connect DICOM");
-  assert.ok(seen.length >= 25);
-  assert.deepEqual(findMissingKeys(), []);
+  expect((await client.listAlertEvents()).items?.[0]?.status).toBe("open");
+  expect((await client.ackAlertEvent("e1")).status).toBe("acked");
+  expect((await client.listConnections()).items?.[0]?.name).toBe("hisdb");
+  expect((await client.upsertConnection({ name: "hisdb", kind: "db", enabled: true, config: {} })).name).toBe("hisdb");
+  expect((await client.testConnection("hisdb")).ok).toBe(true);
+  expect((await client.listGrants()).items?.[0]?.id).toBe("g1");
+  expect((await client.approveGrant("g1")).approved_by).toBe("admin");
+  expect((await client.listLibraryVersions()).items?.[0]?.name).toBe("std.v2tofhir");
+  expect((await client.testLibraryVersion("std.v2tofhir", "1.0.0")).passed).toBe(true);
+  expect((await client.getDicomConformance()).product_name).toBe("Joy Connect DICOM");
+  expect(seen.length).toBeGreaterThanOrEqual(25);
+  expect(findMissingKeys()).toEqual([]);
 });
 
 test("ApiClient covers G2-G4 connectors, workspaces, flow-links, trace, and client-errors", async () => {
@@ -325,21 +325,21 @@ test("ApiClient covers G2-G4 connectors, workspaces, flow-links, trace, and clie
   });
 
   client.setCSRF("csrf-g5");
-  assert.equal((await client.listConnectors("input")).items?.[0]?.type, "mllp");
-  assert.equal((await client.getConnectorSchema("fhir-sender")).kind, "output");
-  assert.equal((await client.listWorkspaces()).items?.[0]?.id, "all");
+  expect((await client.listConnectors("input")).items?.[0]?.type).toBe("mllp");
+  expect((await client.getConnectorSchema("fhir-sender")).kind).toBe("output");
+  expect((await client.listWorkspaces()).items?.[0]?.id).toBe("all");
   const created = await client.createWorkspace({ name: "Core", shared: true, layout: {} });
-  assert.equal(created.id, "ws1");
-  assert.equal((await client.updateWorkspace("ws1", { name: "Core v2", shared: true, layout: {} })).revision, 2);
+  expect(created.id).toBe("ws1");
+  expect((await client.updateWorkspace("ws1", { name: "Core v2", shared: true, layout: {} })).revision).toBe(2);
   await client.deleteWorkspace("ws1");
   const link = await client.createFlowLink({ from: "f1", to: "f2", ensure_target_reader: true });
-  assert.equal(link.link_id, "f1:to-f2");
+  expect(link.link_id).toBe("f1:to-f2");
   await client.deleteFlowLink(link.link_id);
   const trace = await client.getRelatedMessages("f1", 7);
-  assert.equal(trace.correlation_id, "c-7");
+  expect(trace.correlation_id).toBe("c-7");
   await client.reportClientError({ route: "/flows", code: "UI_ERR", message: "test" });
-  assert.equal(calls.length, 10);
-  assert.deepEqual(findMissingKeys(), []);
+  expect(calls.length).toBe(10);
+  expect(findMissingKeys()).toEqual([]);
 });
 
 test("ApiClient supports §5.7 interactive Lua debug and DAG simulation endpoints", async () => {
@@ -379,10 +379,10 @@ test("ApiClient supports §5.7 interactive Lua debug and DAG simulation endpoint
     payload: "MSH|^~\\&|A|B",
     breakpoints: [{ scope: "node", node_id: "tr1", role: "transformer", line: 3, enabled: true }],
   });
-  assert.equal(started.id, "dbg-1");
-  assert.equal(started.state, "paused");
-  assert.equal((await client.evalDebugExpression("dbg-1", "pid")).value, "DOE");
-  assert.equal((await client.updateDebugBreakpoints("dbg-1", [])).breakpoints.length, 0);
-  assert.equal((await client.sendDebugCommand("dbg-1", "continue")).state, "completed");
-  assert.equal((await client.stopDebugSession("dbg-1")).state, "stopped");
+  expect(started.id).toBe("dbg-1");
+  expect(started.state).toBe("paused");
+  expect((await client.evalDebugExpression("dbg-1", "pid")).value).toBe("DOE");
+  expect((await client.updateDebugBreakpoints("dbg-1", [])).breakpoints.length).toBe(0);
+  expect((await client.sendDebugCommand("dbg-1", "continue")).state).toBe("completed");
+  expect((await client.stopDebugSession("dbg-1")).state).toBe("stopped");
 });

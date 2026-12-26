@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import assert from "node:assert/strict";
-import test from "node:test";
+import { expect, test } from "vitest";
 import { compileFilterRulesToLua, compileTransformRulesToLua, quoteLuaString } from "./rule-compiler.js";
 
 test("compileTransformRulesToLua compiles all rule kinds safely and checks declared metadata columns", () => {
@@ -19,17 +18,17 @@ test("compileTransformRulesToLua compiles all rule kinds safely and checks decla
     ],
     ["patient_id", "ward"],
   );
-  assert.deepEqual(res.errors, []);
-  assert.ok(res.code.includes("function transform(msg, ctx)"));
-  assert.ok(res.code.includes('msg:set("OUT.1", msg:get("PID.3.1") or "UNK")'));
-  assert.ok(res.code.includes('msg:set("MSH.4.1", "FAC\\"1\\nline2")'));
-  assert.ok(res.code.includes('ctx.metadata:set("patient_id"'));
-  assert.ok(res.code.includes('lookup.get("gender_map"'));
-  assert.ok(res.code.includes('msg:delete("NTE")'));
+  expect(res.errors).toEqual([]);
+  expect(res.code).toContain("function transform(msg, ctx)");
+  expect(res.code).toContain('msg:set("OUT.1", msg:get("PID.3.1") or "UNK")');
+  expect(res.code).toContain('msg:set("MSH.4.1", "FAC\\"1\\nline2")');
+  expect(res.code).toContain('ctx.metadata:set("patient_id"');
+  expect(res.code).toContain('lookup.get("gender_map"');
+  expect(res.code).toContain('msg:delete("NTE")');
 
   const badMeta = compileTransformRulesToLua([{ kind: "metadata", srcPath: "PID.3.1", key: "undeclared" }], ["patient_id"]);
-  assert.equal(badMeta.errors.length, 1);
-  assert.match(badMeta.errors[0]!, /undeclared metadata column/);
+  expect(badMeta.errors.length).toBe(1);
+  expect(badMeta.errors[0]!).toMatch(/undeclared metadata column/);
 });
 
 test("compileFilterRulesToLua supports all/any combinators and operators", () => {
@@ -40,9 +39,9 @@ test("compileFilterRulesToLua supports all/any combinators and operators", () =>
     ],
     "all",
   );
-  assert.deepEqual(f1.errors, []);
-  assert.ok(f1.code.includes('msg:get("MSH.9.2") or "") == "A01"'));
-  assert.ok(f1.code.includes('and msg:exists("PID.3.1")'));
+  expect(f1.errors).toEqual([]);
+  expect(f1.code).toContain('msg:get("MSH.9.2") or "") == "A01"');
+  expect(f1.code).toContain('and msg:exists("PID.3.1")');
 
   const f2 = compileFilterRulesToLua(
     [
@@ -51,7 +50,7 @@ test("compileFilterRulesToLua supports all/any combinators and operators", () =>
     ],
     "any",
   );
-  assert.deepEqual(f2.errors, []);
-  assert.ok(f2.code.includes("\n    or "));
-  assert.equal(quoteLuaString('a\\b"c'), '"a\\\\b\\"c"');
+  expect(f2.errors).toEqual([]);
+  expect(f2.code).toContain("\n    or ");
+  expect(quoteLuaString('a\\b"c')).toBe('"a\\\\b\\"c"');
 });

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import assert from "node:assert/strict";
-import test from "node:test";
+import { expect, test } from "vitest";
 import { Router, matchPattern, type HistoryAdapter } from "./router.js";
 
 function memoryHistory(initial = "/"): {
@@ -39,10 +38,10 @@ function memoryHistory(initial = "/"): {
 }
 
 test("matchPattern extracts route params and decodes URI segments", () => {
-  assert.deepEqual(matchPattern("/flows/:id", "/flows/adt%201"), { id: "adt 1" });
-  assert.deepEqual(matchPattern("/flows/{id}/revisions", "/flows/fl_9/revisions"), { id: "fl_9" });
-  assert.equal(matchPattern("/flows/:id", "/flows"), null);
-  assert.deepEqual(matchPattern("*", "/anything/here"), {});
+  expect(matchPattern("/flows/:id", "/flows/adt%201")).toEqual({ id: "adt 1" });
+  expect(matchPattern("/flows/{id}/revisions", "/flows/fl_9/revisions")).toEqual({ id: "fl_9" });
+  expect(matchPattern("/flows/:id", "/flows")).toBeNull();
+  expect(matchPattern("*", "/anything/here")).toEqual({});
 });
 
 test("Router supports guards, lazy modules, beforeLeave veto, and popstate", async () => {
@@ -70,32 +69,32 @@ test("Router supports guards, lazy modules, beforeLeave veto, and popstate", asy
 
   // Guard redirects unauthenticated user to /login?return=...
   const initial = await router.start();
-  assert.equal(initial?.route.id, "login");
-  assert.equal(initial?.search, "?return=%2Fflows%2Ffl_42");
-  assert.equal(lazyLoaded, false);
+  expect(initial?.route.id).toBe("login");
+  expect(initial?.search).toBe("?return=%2Fflows%2Ffl_42");
+  expect(lazyLoaded).toBe(false);
 
   // Authenticated navigation loads lazy chunk and preserves params/query/hash
   authed = true;
   const loaded = await router.navigate("/flows/fl_42?tab=yaml#node=in");
-  assert.equal(loaded?.route.id, "flowDetail");
-  assert.equal(loaded?.params.id, "fl_42");
-  assert.equal(loaded?.hash, "#node=in");
-  assert.equal(lazyLoaded, true);
+  expect(loaded?.route.id).toBe("flowDetail");
+  expect(loaded?.params.id).toBe("fl_42");
+  expect(loaded?.hash).toBe("#node=in");
+  expect(lazyLoaded).toBe(true);
 
   // Unsaved-changes veto blocks navigation
   dirty = true;
   const removeHook = router.addBeforeLeave(() => !dirty);
   const blocked = await router.navigate("/flows");
-  assert.equal(blocked?.route.id, "flowDetail");
+  expect(blocked?.route.id).toBe("flowDetail");
 
   // Releasing veto allows navigation and popstate resolves back
   dirty = false;
   removeHook();
   const listMatch = await router.navigate("/flows");
-  assert.equal(listMatch?.route.id, "flows");
+  expect(listMatch?.route.id).toBe("flows");
 
   mem.triggerPop("/flows/fl_99");
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(router.current.get()?.params.id, "fl_99");
+  expect(router.current.get()?.params.id).toBe("fl_99");
   router.stop();
 });

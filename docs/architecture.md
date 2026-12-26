@@ -218,7 +218,7 @@ The Designer and Viewer SPAs are built with **Lit 3**, **`@lit/context`**, **`@l
 - **Bundle Isolation (`web/scripts/build.mjs`)**:
   - `viewer` builds fail if CodeMirror, `designer/src/`, `flow-editor`, `jc-code-editor`, or `jc-rule-builder` are pulled into the bundle.
   - `designer` builds fail if `viewer/src/`, `viewer-dashboard-view`, `viewer-flows-view`, `message-browser`, or `audit-view` are pulled in.
-  - Both initial shells must stay within a **150 KiB gzip** budget (`SHELL_GZIP_BUDGET_BYTES`), and `web/scripts/test.mjs` asserts deterministic SHA-256 build reproducibility across separate output directories.
+  - Both initial shells must stay within a **150 KiB gzip** budget (`SHELL_GZIP_BUDGET_BYTES`), and `web/scripts/build.test.ts` (run via Vitest) asserts deterministic SHA-256 build reproducibility across separate output directories.
 - **Static Security & CSP Linter (`web/scripts/lint.mjs`)**: Scans all `.ts` and `.html` sources and rejects `innerHTML`, `outerHTML`, `unsafeHTML`, `document.write`, `eval`, `new Function`, inline `style=`, inline `<script>` tags, and external `http(s)://` CDN links.
 - **Go Binary Embedding**: `web/scripts/build.mjs` outputs directly to `cmd/joy-connect-designer/dist/` and `cmd/joy-connect-viewer/dist/`, which are embedded via `//go:embed all:dist` into the respective Go BFF binaries.
 

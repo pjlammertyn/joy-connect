@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import assert from "node:assert/strict";
-import test from "node:test";
+import { expect, test } from "vitest";
 import type { Definition } from "../api/generated.js";
 import {
   UndoHistory,
@@ -26,25 +25,25 @@ import {
 import { addFlowEdge, addFlowNode, removeFlowEdge } from "./outline.js";
 
 test("viewport transforms, zoomAtPoint invariant, snapToGrid, fitView, LOD, and virtualization", () => {
-  assert.equal(clampZoom(5), 2.0);
-  assert.equal(clampZoom(0.01), 0.1);
+  expect(clampZoom(5)).toBe(2.0);
+  expect(clampZoom(0.01)).toBe(0.1);
 
   const vp = { x: 120, y: -40, zoom: 1.5 };
   const flowPt = screenToFlow({ x: 300, y: 200 }, vp);
   const back = flowToScreen(flowPt, vp);
-  assert.ok(Math.abs(back.x - 300) < 1e-6);
-  assert.ok(Math.abs(back.y - 200) < 1e-6);
+  expect(Math.abs(back.x - 300)).toBeLessThan(1e-6);
+  expect(Math.abs(back.y - 200)).toBeLessThan(1e-6);
 
   // Anchor screen point maps to identical flow coordinate after zoomAtPoint.
   const anchor = { x: 250, y: 180 };
   const beforeFlow = screenToFlow(anchor, vp);
   const vp2 = zoomAtPoint(vp, anchor, 0.75);
   const afterFlow = screenToFlow(anchor, vp2);
-  assert.ok(Math.abs(beforeFlow.x - afterFlow.x) < 1e-6);
-  assert.ok(Math.abs(beforeFlow.y - afterFlow.y) < 1e-6);
+  expect(Math.abs(beforeFlow.x - afterFlow.x)).toBeLessThan(1e-6);
+  expect(Math.abs(beforeFlow.y - afterFlow.y)).toBeLessThan(1e-6);
 
-  assert.deepEqual(snapToGrid({ x: 14, y: 26 }, 10, true), { x: 10, y: 30 });
-  assert.deepEqual(snapToGrid({ x: 14.4, y: 26.2 }, 10, false), { x: 14, y: 26 });
+  expect(snapToGrid({ x: 14, y: 26 }, 10, true)).toEqual({ x: 10, y: 30 });
+  expect(snapToGrid({ x: 14.4, y: 26.2 }, 10, false)).toEqual({ x: 14, y: 26 });
 
   const fit = computeFitView(
     [
@@ -54,10 +53,11 @@ test("viewport transforms, zoomAtPoint invariant, snapToGrid, fitView, LOD, and 
     800,
     600,
   );
-  assert.ok(fit.zoom > 0.5 && fit.zoom <= 1.2);
-  assert.equal(getLOD(0.15), "minimal");
-  assert.equal(getLOD(0.35), "low");
-  assert.equal(getLOD(1.0), "full");
+  expect(fit.zoom).toBeGreaterThan(0.5);
+  expect(fit.zoom).toBeLessThanOrEqual(1.2);
+  expect(getLOD(0.15)).toBe("minimal");
+  expect(getLOD(0.35)).toBe("low");
+  expect(getLOD(1.0)).toBe("full");
 
   const vis = getVisibleRect({ x: 0, y: 0, zoom: 1 }, 300, 300, 0);
   const many = Array.from({ length: 160 }, (_, i) => ({
@@ -68,14 +68,15 @@ test("viewport transforms, zoomAtPoint invariant, snapToGrid, fitView, LOD, and 
     height: 40,
   }));
   const culled = filterVisibleNodes(many, vis, 150);
-  assert.ok(culled.length > 0 && culled.length < many.length);
+  expect(culled.length).toBeGreaterThan(0);
+  expect(culled.length).toBeLessThan(many.length);
 });
 
 test("computeEdgePath renders valid SVG paths for all 4 edge styles", () => {
   for (const kind of ["bezier", "smoothstep", "step", "straight"] as const) {
     const p = computeEdgePath(kind, { x: 10, y: 20 }, { x: 210, y: 140 });
-    assert.ok(p.startsWith("M 10 20 "), `${kind}: ${p}`);
-    assert.ok(p.endsWith("210 140"), `${kind}: ${p}`);
+    expect(p.startsWith("M 10 20 "), `${kind}: ${p}`).toBe(true);
+    expect(p.endsWith("210 140"), `${kind}: ${p}`).toBe(true);
   }
 });
 
@@ -96,10 +97,10 @@ test("DAG validation enforces cycle paths, directional ports, same-input diamond
     ],
   };
 
-  assert.equal(isValidDagConnection(def, "t1", "t1").valid, false);
-  assert.equal(isValidDagConnection(def, "in1", "t1").valid, false);
-  assert.equal(isValidDagConnection(def, "out1", "t1").valid, false);
-  assert.equal(isValidDagConnection(def, "t1", "in2").valid, false);
+  expect(isValidDagConnection(def, "t1", "t1").valid).toBe(false);
+  expect(isValidDagConnection(def, "in1", "t1").valid).toBe(false);
+  expect(isValidDagConnection(def, "out1", "t1").valid).toBe(false);
+  expect(isValidDagConnection(def, "t1", "in2").valid).toBe(false);
 
   // Cycle check returns cyclePath: t1 -> out1 (if out1 were internal); use t1 -> t2 -> t1:
   const cycDef: Definition = {
@@ -115,16 +116,16 @@ test("DAG validation enforces cycle paths, directional ports, same-input diamond
     ],
   };
   const cyc = isValidDagConnection(cycDef, "b", "a");
-  assert.equal(cyc.valid, false);
-  assert.deepEqual(cyc.cyclePath, ["b", "a", "b"]);
+  expect(cyc.valid).toBe(false);
+  expect(cyc.cyclePath).toEqual(["b", "a", "b"]);
 
   // Same-input diamond (in1 -> t2 -> out1 while in1 -> t1 -> out1 already exists) MUST be rejected.
   const diamond = isValidDagConnection(def, "t2", "out1");
-  assert.equal(diamond.valid, false);
-  assert.match(diamond.reason ?? "", /diamond/i);
+  expect(diamond.valid).toBe(false);
+  expect(diamond.reason ?? "").toMatch(/diamond/i);
 
   // Multi-input convergence (in2 -> out1 while in1 -> t1 -> out1 exists) MUST be allowed.
-  assert.equal(isValidDagConnection(def, "in2", "out1").valid, true);
+  expect(isValidDagConnection(def, "in2", "out1").valid).toBe(true);
 
   // Edge splicing: A -> B becomes A -> N -> B.
   const spliced = spliceInternalNodeOnEdge(def, "in1", "t1", {
@@ -133,10 +134,10 @@ test("DAG validation enforces cycle paths, directional ports, same-input diamond
     kind: "internal",
     type: "script",
   });
-  assert.ok((spliced.nodes ?? []).some((n) => n.id === "mid"));
-  assert.ok((spliced.edges ?? []).some((e) => e.from === "in1" && e.to === "mid"));
-  assert.ok((spliced.edges ?? []).some((e) => e.from === "mid" && e.to === "t1"));
-  assert.ok(!(spliced.edges ?? []).some((e) => e.from === "in1" && e.to === "t1"));
+  expect((spliced.nodes ?? []).some((n) => n.id === "mid")).toBe(true);
+  expect((spliced.edges ?? []).some((e) => e.from === "in1" && e.to === "mid")).toBe(true);
+  expect((spliced.edges ?? []).some((e) => e.from === "mid" && e.to === "t1")).toBe(true);
+  expect((spliced.edges ?? []).some((e) => e.from === "in1" && e.to === "t1")).toBe(false);
 });
 
 test("layoutLayered is deterministic, separates disconnected subgraphs, and lays out 300 nodes under 150ms", () => {
@@ -147,9 +148,9 @@ test("layoutLayered is deterministic, separates disconnected subgraphs, and lays
   ];
   const p1 = layoutLayered(smallNodes, smallEdges, { direction: "LR" });
   const p2 = layoutLayered(smallNodes, smallEdges, { direction: "LR" });
-  assert.deepEqual(p1, p2);
+  expect(p1).toEqual(p2);
   // Disconnected components do not share the same y band.
-  assert.notEqual(p1["a"]!.y, p1["c"]!.y);
+  expect(p1["a"]!.y).not.toBe(p1["c"]!.y);
 
   // 300-node DAG benchmark (< 150 ms).
   const nodes300 = Array.from({ length: 300 }, (_, i) => ({ id: `node-${i}` }));
@@ -160,8 +161,8 @@ test("layoutLayered is deterministic, separates disconnected subgraphs, and lays
   const t0 = performance.now();
   const pos300 = layoutLayered(nodes300, edges300, { direction: "LR" });
   const elapsed = performance.now() - t0;
-  assert.equal(Object.keys(pos300).length, 300);
-  assert.ok(elapsed < 150, `300-node layout took ${elapsed.toFixed(1)} ms (budget 150 ms)`);
+  expect(Object.keys(pos300).length).toBe(300);
+  expect(elapsed, `300-node layout took ${elapsed.toFixed(1)} ms (budget 150 ms)`).toBeLessThan(150);
 });
 
 test("topologicalDeployOrder deploys targets first and stops sources first", () => {
@@ -169,23 +170,23 @@ test("topologicalDeployOrder deploys targets first and stops sources first", () 
     { from: "A", to: "B" },
     { from: "B", to: "C" },
   ];
-  assert.deepEqual(topologicalDeployOrder(["A", "B", "C"], links, "deploy"), ["C", "B", "A"]);
-  assert.deepEqual(topologicalDeployOrder(["A", "B", "C"], links, "stop"), ["A", "B", "C"]);
+  expect(topologicalDeployOrder(["A", "B", "C"], links, "deploy")).toEqual(["C", "B", "A"]);
+  expect(topologicalDeployOrder(["A", "B", "C"], links, "stop")).toEqual(["A", "B", "C"]);
 });
 
 test("UndoHistory coalesces keyed edits and truncates redo tail on new push", () => {
   const h = new UndoHistory<number>(200, 1000);
   h.push({ label: "Move", key: "drag:n1", before: 10, after: 20 }, 100);
   h.push({ label: "Move", key: "drag:n1", before: 20, after: 35 }, 500);
-  assert.equal(h.undo(), 10);
-  assert.equal(h.canUndo(), false);
-  assert.equal(h.canRedo(), true);
-  assert.equal(h.redo(), 35);
+  expect(h.undo()).toBe(10);
+  expect(h.canUndo()).toBe(false);
+  expect(h.canRedo()).toBe(true);
+  expect(h.redo()).toBe(35);
 
-  assert.equal(h.undo(), 10);
+  expect(h.undo()).toBe(10);
   h.push({ label: "Branch", before: 10, after: 99 }, 2000);
-  assert.equal(h.canRedo(), false);
-  assert.equal(h.undo(), 10);
+  expect(h.canRedo()).toBe(false);
+  expect(h.undo()).toBe(10);
 });
 
 test("200-step randomized DAG property test preserves invariants and undo/redo bijectivity", () => {
@@ -232,15 +233,15 @@ test("200-step randomized DAG property test preserves invariants and undo/redo b
     } else if (hist.canUndo()) {
       const snap = JSON.stringify(def);
       const prev = hist.undo()!;
-      assert.equal(JSON.stringify(hist.redo()!), snap);
+      expect(JSON.stringify(hist.redo()!)).toBe(snap);
       def = hist.undo()!;
-      assert.equal(JSON.stringify(def), JSON.stringify(prev));
+      expect(JSON.stringify(def)).toBe(JSON.stringify(prev));
     }
 
     const ids = new Set((def.nodes ?? []).map((n) => n.id));
-    assert.equal(ids.size, (def.nodes ?? []).length, "unique node IDs");
+    expect(ids.size, "unique node IDs").toBe((def.nodes ?? []).length);
     for (const e of def.edges ?? []) {
-      assert.ok(ids.has(e.from) && ids.has(e.to), "edge endpoints exist");
+      expect(ids.has(e.from) && ids.has(e.to), "edge endpoints exist").toBe(true);
     }
   }
 });
@@ -254,10 +255,10 @@ test("exportFlowSvg escapes XSS vectors and serializeSubgraphFragment scrubs sec
     [{ id: "n1", label: maliciousLabel, kind: "input", x: 10, y: 10, width: 180, height: 60 }],
     [],
   );
-  assert.ok(!svgOut.includes(`${lt}img`));
-  assert.ok(!svgOut.includes(`${lt}script`));
-  assert.ok(svgOut.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
-  assert.ok(svgOut.includes("&lt;script&gt;"));
+  expect(svgOut.includes(`${lt}img`)).toBe(false);
+  expect(svgOut.includes(`${lt}script`)).toBe(false);
+  expect(svgOut).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
+  expect(svgOut).toContain("&lt;script&gt;");
 
   const def: Definition = {
     storage: { preset: "production" },
@@ -277,11 +278,11 @@ test("exportFlowSvg escapes XSS vectors and serializeSubgraphFragment scrubs sec
     edges: [],
   };
   const fragText = serializeSubgraphFragment(def, ["http1"]);
-  assert.ok(!fragText.includes("super-secret-plaintext"));
-  assert.ok(fragText.includes("${secret:REPLACE_ME}"));
-  assert.ok(fragText.includes("${secret:already_ref}"));
+  expect(fragText).not.toContain("super-secret-plaintext");
+  expect(fragText).toContain("${secret:REPLACE_ME}");
+  expect(fragText).toContain("${secret:already_ref}");
 
   const pasted = pasteSubgraphFragment(def, fragText);
-  assert.equal(pasted.nodes?.length, 2);
-  assert.equal(pasted.nodes?.[1]?.id, "http1-2");
+  expect(pasted.nodes?.length).toBe(2);
+  expect(pasted.nodes?.[1]?.id).toBe("http1-2");
 });

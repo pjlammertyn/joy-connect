@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import assert from "node:assert/strict";
-import test from "node:test";
+import { expect, test } from "vitest";
 import { decodeHL7Escapes, isLikelyHL7, lookupHL7FieldName, parseHL7Message } from "./hl7-parser.js";
 
 test("parseHL7Message parses MSH delimiters, escapes, repetitions, and multi-occurrence canonical paths", () => {
@@ -12,44 +11,44 @@ test("parseHL7Message parses MSH delimiters, escapes, repetitions, and multi-occ
     "OBX|2|TX|NOTE||First line\\.br\\Second line\\E\\backslash",
   ].join("\r");
 
-  assert.equal(isLikelyHL7(sample), true);
-  assert.equal(isLikelyHL7('{"resourceType":"Patient"}'), false);
+  expect(isLikelyHL7(sample)).toBe(true);
+  expect(isLikelyHL7('{"resourceType":"Patient"}')).toBe(false);
 
   const msg = parseHL7Message(sample);
-  assert.equal(msg.segments.length, 4);
+  expect(msg.segments.length).toBe(4);
 
   const msh = msg.segments[0]!;
-  assert.equal(msh.fields[0]?.path, "MSH.1");
-  assert.equal(msh.fields[0]?.value, "|");
-  assert.equal(msh.fields[1]?.path, "MSH.2");
-  assert.equal(msh.fields[1]?.value, "^~\\&");
-  assert.equal(msh.fields[8]?.path, "MSH.9");
-  assert.equal(msh.fields[8]?.name, "Message Type");
+  expect(msh.fields[0]?.path).toBe("MSH.1");
+  expect(msh.fields[0]?.value).toBe("|");
+  expect(msh.fields[1]?.path).toBe("MSH.2");
+  expect(msh.fields[1]?.value).toBe("^~\\&");
+  expect(msh.fields[8]?.path).toBe("MSH.9");
+  expect(msh.fields[8]?.name).toBe("Message Type");
 
   const pid = msg.segments[1]!;
   const pid3 = pid.fields.find((f) => f.index === 3)!;
-  assert.equal(pid3.name, "Patient Identifier List");
-  assert.equal(pid3.repetitions.length, 2);
-  assert.equal(pid3.repetitions[0]?.path, "PID.3[1]");
-  assert.equal(pid3.repetitions[1]?.components[0]?.path, "PID.3[2].1");
-  assert.equal(pid3.repetitions[1]?.components[0]?.value, "MRN200");
+  expect(pid3.name).toBe("Patient Identifier List");
+  expect(pid3.repetitions.length).toBe(2);
+  expect(pid3.repetitions[0]?.path).toBe("PID.3[1]");
+  expect(pid3.repetitions[1]?.components[0]?.path).toBe("PID.3[2].1");
+  expect(pid3.repetitions[1]?.components[0]?.value).toBe("MRN200");
 
   const pid11 = pid.fields.find((f) => f.index === 11)!;
-  assert.equal(pid11.value, "Main St|Suite 2^Floor 3");
+  expect(pid11.value).toBe("Main St|Suite 2^Floor 3");
 
   const obx2 = msg.segments[3]!;
   const obx5 = obx2.fields.find((f) => f.index === 5)!;
-  assert.equal(obx5.path, "OBX[2].5");
-  assert.equal(obx5.value, "First line\nSecond line\\backslash");
-  assert.equal(lookupHL7FieldName("PID", 5), "Patient Name");
+  expect(obx5.path).toBe("OBX[2].5");
+  expect(obx5.value).toBe("First line\nSecond line\\backslash");
+  expect(lookupHL7FieldName("PID", 5)).toBe("Patient Name");
 });
 
 test("parseHL7Message handles custom delimiters and hex escapes", () => {
   const custom = "MSH#*!%@#APP#FAC";
   const parsed = parseHL7Message(custom);
-  assert.equal(parsed.delimiters.field, "#");
-  assert.equal(parsed.delimiters.component, "*");
-  assert.equal(parsed.delimiters.escape, "%");
-  assert.equal(parsed.delimiters.subcomponent, "@");
-  assert.equal(decodeHL7Escapes("A%F%B%X4142%", parsed.delimiters), "A#BAB");
+  expect(parsed.delimiters.field).toBe("#");
+  expect(parsed.delimiters.component).toBe("*");
+  expect(parsed.delimiters.escape).toBe("%");
+  expect(parsed.delimiters.subcomponent).toBe("@");
+  expect(decodeHL7Escapes("A%F%B%X4142%", parsed.delimiters)).toBe("A#BAB");
 });

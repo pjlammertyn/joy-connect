@@ -8,8 +8,15 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "useDefineForClassFields": false,
-    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"]
   },
-  "include": ["packages/**/*.ts", "designer/**/*.ts", "viewer/**/*.ts"],
-  "exclude": ["**/*.test.ts"]
+  "include": [
+    "packages/**/*.ts",
+    "designer/**/*.ts",
+    "viewer/**/*.ts",
+    "scripts/**/*.ts",
+    "test-setup.ts",
+    "vitest.config.ts"
+  ]
 }

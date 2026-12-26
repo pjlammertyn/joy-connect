@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import assert from "node:assert/strict";
-import test from "node:test";
+import { expect, test } from "vitest";
 import { ApiClient } from "../api/client.js";
 import { ShortcutsRegistry } from "../shortcuts/shortcuts.js";
 import { FlowsStore } from "./flows.js";
@@ -25,13 +24,13 @@ test("SessionStore signals update permissions and auth state", async () => {
       ),
   });
   const sess = new SessionStore(api);
-  assert.equal(sess.isAuthenticated.get(), false);
+  expect(sess.isAuthenticated.get()).toBe(false);
   await sess.refreshMe();
-  assert.equal(sess.isAuthenticated.get(), true);
-  assert.equal(sess.can("flow:write"), true);
-  assert.equal(sess.can("user:write"), false);
+  expect(sess.isAuthenticated.get()).toBe(true);
+  expect(sess.can("flow:write")).toBe(true);
+  expect(sess.can("user:write")).toBe(false);
   sess.clear();
-  assert.equal(sess.isAuthenticated.get(), false);
+  expect(sess.isAuthenticated.get()).toBe(false);
 });
 
 test("FlowsStore reacts to SSE flow.deleted and resync events", () => {
@@ -51,28 +50,27 @@ test("FlowsStore reacts to SSE flow.deleted and resync events", () => {
     },
   ]);
   flows.applyEvent("flow.deleted", { id: "fl_1" });
-  assert.equal(flows.items.get().length, 0);
+  expect(flows.items.get().length).toBe(0);
   flows.applyEvent("resync", {});
-  assert.equal(flows.stale.get(), true);
+  expect(flows.stale.get()).toBe(true);
 });
 
 test("ToastStore manages notifications and ShortcutsRegistry detects conflicts", () => {
   const toasts = new ToastStore();
   const id = toasts.push("Saved flow", "ok", 0);
-  assert.equal(toasts.items.get().length, 1);
+  expect(toasts.items.get().length).toBe(1);
   toasts.dismiss(id);
-  assert.equal(toasts.items.get().length, 0);
+  expect(toasts.items.get().length).toBe(0);
 
   const reg = new ShortcutsRegistry();
   let triggered = 0;
   reg.register({ id: "palette", chord: "Ctrl+K", description: "Command palette", handler: () => triggered++ });
-  assert.throws(() =>
+  expect(() =>
     reg.register({ id: "dup", chord: "mod+k", description: "Duplicate", handler: () => {} }),
-  );
-  assert.equal(reg.handleKeyEvent({ key: "k", ctrlKey: true }), true);
-  assert.equal(triggered, 1);
-  assert.equal(
+  ).toThrow();
+  expect(reg.handleKeyEvent({ key: "k", ctrlKey: true })).toBe(true);
+  expect(triggered).toBe(1);
+  expect(
     reg.handleKeyEvent({ key: "k", ctrlKey: true, target: { tagName: "INPUT" } as unknown as EventTarget }),
-    false,
-  );
+  ).toBe(false);
 });

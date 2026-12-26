@@ -1433,7 +1433,7 @@ spec:
   - `joy-connect-mllp-proxy` (client MLLP-to-MLLP/TLS wrapper; `docs/spec/mllp-proxy.md`).
 - Separate OCI images (distroless/static, non-root, multi-stage `Containerfile` targets `engine`, `designer`, `viewer`, `mllp-proxy`) so Engine, Designer, and Viewer can be deployed in distinct network zones/VLANs; `HEALTHCHECK` / Podman `HealthCmd` on `/readyz`; `data_dir` volume on Engine only.
 - Example systemd units (`deploy/systemd/`), Windows service installer (`deploy/windows/install-service.ps1`), and **Podman Quadlet** systemd container units (`deploy/quadlet/*.container`, `joy-connect.network`, `joy-connect-data.volume`) with `ReadOnly=true`, `DropCapability=ALL`, `NoNewPrivileges=true`, and Podman secret custody (`joy_connect_master_key` mounted at `/run/secrets/master.key`); see [`docs/podman-quadlet.md`](docs/podman-quadlet.md).
-- Parity CI/CD and tag-release pipelines across GitHub (`.github/workflows/ci.yml`, `release.yml`), GitLab (`.gitlab-ci.yml`), and Forgejo (`.forgejo/workflows/ci.yml`, `release.yml`).
+- Consolidated GitHub Actions CI/CD and tag-release pipeline (`.github/workflows/ci-release.yml`).
 - Graceful shutdown: stop sources → drain in-flight → **final flush** of complete messages → persist queue state → checkpoint WAL → close DB (configurable timeout).
 - Backup: `joy-connect backup` uses SQLite's online backup API for the control plane/live store + a consistent snapshot of the catalog and file list; Parquet files are immutable so they can be copied with ordinary tools while the engine runs. The **blob store** (`<data_dir>/blobs`, `docs/spec/attachments.md`) is immutable content-addressed files and is copied alongside, consistently with the `blob_links` tables in the SQLite snapshot.
 

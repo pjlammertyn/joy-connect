@@ -275,7 +275,7 @@ You can run the UIs in either **fast watch mode** (recommended for frontend work
 
 ## 5. Testing, Benchmarks & CI Quality Gates
 
-All CI gates are defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) and [`Makefile`](../Makefile).
+All CI gates are defined in [`.github/workflows/ci-release.yml`](../.github/workflows/ci-release.yml) and [`Makefile`](../Makefile).
 
 ### Go Checks
 
@@ -337,8 +337,11 @@ Available scripts in [`web/package.json`](../web/package.json):
 | `npm --prefix web run lint` | Runs [`web/scripts/lint.mjs`](../web/scripts/lint.mjs): forbids `innerHTML`, `outerHTML`, `unsafeHTML`, `document.write`, `eval`, `new Function`, inline `style=`, inline `<script>`, and external `http(s)://` CDN URLs. |
 | `npm --prefix web run typecheck` | Runs `tsc --noEmit`. |
 | `npm --prefix web run build` | Bundles Designer and Viewer into `cmd/joy-connect-{designer,viewer}/dist/`, checks bundle isolation (e.g., no CodeMirror in Viewer), and enforces the 150 KiB gzip shell budget. |
-| `npm --prefix web run test` | Compiles and runs `web/packages/**/*.test.ts` via `node --test`, plus verifies deterministic SHA-256 build reproducibility across clean builds. |
-| `npm --prefix web run check` | Runs `lint`, `typecheck`, `build`, and `test` sequentially. |
+| `npm --prefix web run verify:bundle` | Runs [`web/scripts/verify-bundle.mjs`](../web/scripts/verify-bundle.mjs): verifies built Designer and Viewer bundles (structure, CSP hygiene, shell budget, isolation). |
+| `npm --prefix web run test` | Runs Vitest (`vitest run`) across `packages/**/*.test.ts`, `designer/**/*.test.ts`, `viewer/**/*.test.ts`, and `scripts/**/*.test.ts` (including deterministic SHA-256 build reproducibility). |
+| `npm --prefix web run test:watch` | Runs Vitest in interactive watch mode. |
+| `npm --prefix web run test:coverage` | Runs Vitest with V8 coverage, enforces per-file thresholds from `web/vitest.config.ts`, and writes `coverage/coverage-summary.json` (formatted by `web/scripts/coverage-summary.mjs`). |
+| `npm --prefix web run check` | Runs `lint`, `typecheck`, `build`, `verify:bundle`, and `test:coverage` sequentially. |
 | `npm --prefix web run test:e2e` | Runs Playwright accessibility & UI specs under `web/e2e/`. |
 
 ---

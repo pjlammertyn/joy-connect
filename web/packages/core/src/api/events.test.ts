@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import assert from "node:assert/strict";
-import test from "node:test";
+import { expect, test } from "vitest";
 import { EventStream, type EventSourceLike, type SSEMessageEvent } from "./events.js";
 
 class FakeEventSource implements EventSourceLike {
@@ -57,29 +56,29 @@ test("EventStream multiplexes topics, tracks Last-Event-ID, and reconnects with 
   });
 
   stream.connect();
-  assert.equal(stream.state.get(), "connecting");
-  assert.equal(created[0].url, "/api/v1/events");
+  expect(stream.state.get()).toBe("connecting");
+  expect(created[0].url).toBe("/api/v1/events");
 
   created[0].onopen?.();
-  assert.equal(stream.state.get(), "connected");
+  expect(stream.state.get()).toBe("connected");
 
   created[0].emit("flow.created", { id: "fl_1" }, "42");
   created[0].emit("resync", { reason: "lagged" }, "43");
-  assert.equal(events.length, 1);
-  assert.equal(resynced, 1);
-  assert.equal(stream.lastEventId.get(), "43");
+  expect(events.length).toBe(1);
+  expect(resynced).toBe(1);
+  expect(stream.lastEventId.get()).toBe("43");
 
   // Simulate disconnect -> automatic reconnect with ?last_event_id=43
   created[0].onerror?.();
-  assert.equal(stream.state.get(), "reconnecting");
-  assert.equal(created[0].closed, true);
+  expect(stream.state.get()).toBe("reconnecting");
+  expect(created[0].closed).toBe(true);
 
   await new Promise((r) => setTimeout(r, 25));
-  assert.equal(created.length, 2);
-  assert.equal(created[1].url, "/api/v1/events?last_event_id=43");
+  expect(created.length).toBe(2);
+  expect(created[1].url).toBe("/api/v1/events?last_event_id=43");
 
   created[1].onopen?.();
-  assert.equal(stream.state.get(), "connected");
+  expect(stream.state.get()).toBe("connected");
   stream.disconnect();
-  assert.equal(stream.state.get(), "disconnected");
+  expect(stream.state.get()).toBe("disconnected");
 });

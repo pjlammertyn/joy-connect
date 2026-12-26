@@ -66,7 +66,12 @@ Per `SPEC.md` §2.2 item 9 and §12.3, optional external database drivers are in
 
 | Package | Version | Purpose | Licence | Added-by |
 |---|---|---|---|---|
-| `esbuild` | 0.25.12 | Build-time bundler/minifier with bundle isolation checks | MIT | WPG0.1 |
+| `esbuild` | 0.28.2 | Build-time bundler/minifier with bundle isolation checks | MIT | WPG0.1 |
 | `typescript` | 5.9.3 | Static type-checking (`tsc --noEmit`) | Apache-2.0 | WPG0.1 |
+| `vitest` | 5.1.2 | Unit and component test runner for `web/` | MIT | Frontend Tests |
+| `@vitest/coverage-v8` | 5.1.2 | V8 code coverage provider and per-file thresholds for Vitest | MIT | Frontend Tests |
+| `vite` | 8.4.6 | Vite 8 transform/module engine required by Vitest (`oxc` config) | MIT | Frontend Tests |
+| `jsdom` | 31.3.0 | DOM environment for Lit Web Component unit tests | MIT | Frontend Tests |
+| `@types/node` | 26.6.12 | TypeScript definitions for Node.js APIs in tests and scripts | MIT | Frontend Tests |
 | `@playwright/test` | 1.66.0 | Headless Chromium browser E2E test runner | Apache-2.0 | SPEC §15 |
 | `@axe-core/playwright` | 4.14.1 | Automated WCAG 2.1 AA accessibility checks in E2E | MPL-2.0 | SPEC §15 |
