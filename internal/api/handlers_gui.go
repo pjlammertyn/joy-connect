@@ -769,10 +769,6 @@ func flowScopeResolverOrNil(store *flows.Store) ScopeResolver {
 	return flowScopeResolver(store)
 }
 
-func createCrossFlowLink(ctx context.Context, store *flows.Store, req CreateFlowLinkRequest, actor string, scope authz.FlowScopeFilter) (FlowLinkResponse, error) {
-	return createCrossFlowLinkAuthorized(ctx, store, nil, authz.Principal{}, req, actor)
-}
-
 func createCrossFlowLinkAuthorized(ctx context.Context, store *flows.Store, eval *authz.Evaluator, caller authz.Principal, req CreateFlowLinkRequest, actor string) (FlowLinkResponse, error) {
 	fromID := strings.TrimSpace(req.From)
 	toID := strings.TrimSpace(req.To)
@@ -915,10 +911,6 @@ func createCrossFlowLinkAuthorized(ctx context.Context, store *flows.Store, eval
 		WriterNodeID:   writerID,
 		TargetReaderID: readerID,
 	}, nil
-}
-
-func deleteCrossFlowLink(ctx context.Context, store *flows.Store, linkID, actor string) error {
-	return deleteCrossFlowLinkAuthorized(ctx, store, nil, authz.Principal{}, linkID, actor)
 }
 
 func deleteCrossFlowLinkAuthorized(ctx context.Context, store *flows.Store, eval *authz.Evaluator, caller authz.Principal, linkID, actor string) error {
@@ -1075,10 +1067,6 @@ func wouldCreateCrossFlowCycle(allFlows []flows.Flow, fromID, toID string) bool 
 	return false
 }
 
-func loadRelatedMessages(ctx context.Context, db *sqlite.Store, flowID string, mid int64) (RelatedMessagesResponse, error) {
-	return loadRelatedMessagesScoped(ctx, db, nil, flowID, mid, authz.AllFlowsScope())
-}
-
 func loadRelatedMessagesScoped(ctx context.Context, db *sqlite.Store, flowStore *flows.Store, flowID string, mid int64, scope authz.FlowScopeFilter) (RelatedMessagesResponse, error) {
 	var corrID string
 	err := db.Reader().QueryRowContext(ctx,
@@ -1140,13 +1128,6 @@ func loadRelatedMessagesScoped(ctx context.Context, db *sqlite.Store, flowStore 
 func actorIDFromReq(r *http.Request) string {
 	if ac, ok := AuthFromContext(r.Context()); ok && ac.Principal.ID != "" {
 		return ac.Principal.ID
-	}
-	return "system"
-}
-
-func actorNameFromReq(r *http.Request) string {
-	if ac, ok := AuthFromContext(r.Context()); ok && ac.Principal.Name != "" {
-		return ac.Principal.Name
 	}
 	return "system"
 }

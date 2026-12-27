@@ -441,11 +441,6 @@ func validateSQLForExec(q string) error {
 	return nil
 }
 
-// isDDLStatement reports whether q fails script SQL DDL/multi-statement validation.
-func isDDLStatement(q string) bool {
-	return validateSQLForExec(q) != nil
-}
-
 // tokenizeSQL strips comments and string/identifier literals, rejects multi-statement semicolons,
 // and returns uppercase SQL keyword/identifier tokens.
 func tokenizeSQL(q string) ([]string, error) {

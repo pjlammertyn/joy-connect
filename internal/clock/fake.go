@@ -46,7 +46,7 @@ func (f *Fake) Waiters() int {
 
 // BlockUntil blocks until the underlying clockwork.FakeClock has at least n waiters.
 func (f *Fake) BlockUntil(n int) {
-	f.cw.BlockUntil(n)
+	_ = f.cw.BlockUntilContext(context.Background(), n)
 }
 
 // Advance moves the fake clock forward by d and fires all due timers/tickers.

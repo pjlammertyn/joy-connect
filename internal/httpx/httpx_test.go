@@ -144,7 +144,7 @@ func TestClientAuthJWTOAuth2RefreshAndGzipGuards(t *testing.T) {
 				// Verify compact JWS signature using public key
 				parts := strings.Split(r.PostFormValue("client_assertion"), ".")
 				if len(parts) == 3 {
-					tok, err := jose.ParseSigned(r.PostFormValue("client_assertion"), []jose.SignatureAlgorithm{jose.RS384})
+					tok, err := jose.ParseSignedCompact(r.PostFormValue("client_assertion"), []jose.SignatureAlgorithm{jose.RS384})
 					if err != nil {
 						t.Fatalf("ParseSigned assertion: %v", err)
 					}

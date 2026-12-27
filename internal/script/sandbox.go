@@ -119,10 +119,6 @@ func (e *Engine) newVM(comp *Compiled, lim Limits) *pooledVM {
 	return vm
 }
 
-func freezeTable(L *lua.LState, src *lua.LTable) *lua.LTable {
-	return freezeTableRecursive(L, src, make(map[*lua.LTable]*lua.LTable), make(map[*lua.LTable]bool))
-}
-
 func freezeTableRecursive(L *lua.LState, src *lua.LTable, seen map[*lua.LTable]*lua.LTable, frozen map[*lua.LTable]bool) *lua.LTable {
 	if existing, ok := seen[src]; ok {
 		return existing

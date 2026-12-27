@@ -32,10 +32,6 @@ const (
 
 var uuidRegex = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
-func installCSVModule(L *lua.LState, base *lua.LTable) {
-	installCSVModuleWithLimits(L, base, script.DefaultLimits())
-}
-
 func installCSVModuleWithLimits(L *lua.LState, base *lua.LTable, lim script.Limits) {
 	mod := L.NewTable()
 	mod.RawSetString("parse", L.NewFunction(func(L *lua.LState) int {
@@ -131,10 +127,6 @@ func installCSVModuleWithLimits(L *lua.LState, base *lua.LTable, lim script.Limi
 		return 1
 	}))
 	base.RawSetString("csv", mod)
-}
-
-func installTextModule(L *lua.LState, base *lua.LTable) {
-	installTextModuleWithLimits(L, base, script.DefaultLimits())
 }
 
 func installTextModuleWithLimits(L *lua.LState, base *lua.LTable, lim script.Limits) {
@@ -423,7 +415,7 @@ func installJWTModule(L *lua.LState, base *lua.LTable) {
 	mod.RawSetString("verify_hs256", L.NewFunction(func(L *lua.LState) int {
 		tokenStr := L.CheckString(1)
 		secret := L.CheckString(2)
-		tok, err := jose.ParseSigned(tokenStr, []jose.SignatureAlgorithm{jose.HS256})
+		tok, err := jose.ParseSignedCompact(tokenStr, []jose.SignatureAlgorithm{jose.HS256})
 		if err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))

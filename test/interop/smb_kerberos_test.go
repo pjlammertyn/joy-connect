@@ -40,7 +40,7 @@ func TestSMBKerberosInterop(t *testing.T) {
 	}
 	defer func() { _ = fsys.Close() }()
 
-	if _, err := fsys.List(ctx, ""); err != nil {
+	if _, err := fsys.List(ctx, "", vfs.ListOptions{}); err != nil {
 		t.Fatalf("List root on kerberos SMB share failed: %v", err)
 	}
 }

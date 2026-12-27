@@ -275,6 +275,7 @@ func TestStoreOpenValidationHealthBackupAndCheckpoint(t *testing.T) {
 	_ = txHold.Rollback()
 
 	// Submit(nil, ...) defaults to context.Background().
+	//lint:ignore SA1012 intentionally testing nil context handling
 	if err := stBatchCancel.Submit(nil, Unit{Flow: "nilctx", Fn: func(context.Context, *sql.Tx) error { return nil }}); err != nil {
 		t.Fatalf("Submit(nil): %v", err)
 	}

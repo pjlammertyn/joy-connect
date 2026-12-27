@@ -45,10 +45,12 @@ func newTestVirtualAuthenticator(t *testing.T) *testVirtualAuthenticator {
 }
 
 func (a *testVirtualAuthenticator) cosePublicKey() []byte {
-	xBytes := make([]byte, 32)
-	yBytes := make([]byte, 32)
-	a.priv.PublicKey.X.FillBytes(xBytes)
-	a.priv.PublicKey.Y.FillBytes(yBytes)
+	rawPub, err := a.priv.PublicKey.Bytes()
+	if err != nil || len(rawPub) != 65 {
+		panic("encode P-256 public key failed")
+	}
+	xBytes := rawPub[1:33]
+	yBytes := rawPub[33:65]
 
 	// CBOR map(5): {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}
 	var out []byte

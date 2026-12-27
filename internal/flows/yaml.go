@@ -177,7 +177,7 @@ func ExportYAML(f Flow) ([]byte, error) {
 		}
 	}
 	for i, e := range f.Definition.Edges {
-		doc.Spec.Edges[i] = yamlEdge{From: e.From, To: e.To, Enabled: e.Enabled}
+		doc.Spec.Edges[i] = yamlEdge(e)
 	}
 
 	out, err := yaml.Marshal(doc)
@@ -263,7 +263,7 @@ func ImportYAMLFromDir(raw []byte, baseDir string) (CreateInput, error) {
 		}
 	}
 	for i, ye := range doc.Spec.Edges {
-		def.Edges[i] = Edge{From: ye.From, To: ye.To, Enabled: ye.Enabled}
+		def.Edges[i] = Edge(ye)
 	}
 
 	if err := resolveDefinitionScripts(&def, baseDir); err != nil {
@@ -295,13 +295,7 @@ func ImportYAMLFromDir(raw []byte, baseDir string) (CreateInput, error) {
 func toYAMLStorage(s StorageConfig) yamlStorage {
 	cols := make([]yamlMetadataColumn, len(s.MetadataColumns))
 	for i, c := range s.MetadataColumns {
-		cols[i] = yamlMetadataColumn{
-			Name:            c.Name,
-			Type:            c.Type,
-			Indexed:         c.Indexed,
-			CaseInsensitive: c.CaseInsensitive,
-			Sensitive:       c.Sensitive,
-		}
+		cols[i] = yamlMetadataColumn(c)
 	}
 	return yamlStorage{
 		Preset:               s.Preset,
@@ -318,13 +312,7 @@ func toYAMLStorage(s StorageConfig) yamlStorage {
 func fromYAMLStorage(s yamlStorage) StorageConfig {
 	cols := make([]MetadataColumn, len(s.MetadataColumns))
 	for i, c := range s.MetadataColumns {
-		cols[i] = MetadataColumn{
-			Name:            c.Name,
-			Type:            c.Type,
-			Indexed:         c.Indexed,
-			CaseInsensitive: c.CaseInsensitive,
-			Sensitive:       c.Sensitive,
-		}
+		cols[i] = MetadataColumn(c)
 	}
 	return StorageConfig{
 		Preset:               s.Preset,

@@ -10,12 +10,12 @@ import (
 )
 
 var (
-	reAlterAddCol     = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+(IF\s+NOT\s+EXISTS\s+)?`)
-	reCreateTable     = regexp.MustCompile(`(?i)\bCREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?`)
-	reCreateIndex     = regexp.MustCompile(`(?i)\bCREATE\s+(UNIQUE\s+)?INDEX\s+(IF\s+NOT\s+EXISTS\s+)?`)
-	reWithoutRowID    = regexp.MustCompile(`(?i)\s+WITHOUT\s+ROWID\b`)
-	reIntPKAutoInc    = regexp.MustCompile(`(?i)\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b`)
-	reInsertOrIgnore  = regexp.MustCompile(`(?is)^\s*INSERT\s+OR\s+IGNORE\s+INTO\b`)
+	reAlterAddCol    = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+(IF\s+NOT\s+EXISTS\s+)?`)
+	reCreateTable    = regexp.MustCompile(`(?i)\bCREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?`)
+	reCreateIndex    = regexp.MustCompile(`(?i)\bCREATE\s+(UNIQUE\s+)?INDEX\s+(IF\s+NOT\s+EXISTS\s+)?`)
+	reWithoutRowID   = regexp.MustCompile(`(?i)\s+WITHOUT\s+ROWID\b`)
+	reIntPKAutoInc   = regexp.MustCompile(`(?i)\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b`)
+	reInsertOrIgnore = regexp.MustCompile(`(?is)^\s*INSERT\s+OR\s+IGNORE\s+INTO\b`)
 )
 
 // RewriteSQLToPostgres converts SQLite `?` placeholders and `INSERT OR IGNORE` statements

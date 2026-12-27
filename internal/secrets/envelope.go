@@ -16,10 +16,11 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/rnd"
 )
 
+const envelopeVersion byte = 0x01
+
 const (
-	envelopeVersion byte = 0x01
-	keySize              = 32
-	nonceSize            = 12
+	keySize   = 32
+	nonceSize = 12
 )
 
 // MasterKey identifies a 256-bit AES wrapping key and its monotonic numeric ID.

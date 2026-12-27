@@ -896,14 +896,6 @@ func isOriginAllowed(origin string, allowed []string) bool {
 	return false
 }
 
-func stepUpActionForRoute(rt Route) string {
-	actions := stepUpActionsForRoute(rt)
-	if len(actions) > 0 {
-		return actions[0]
-	}
-	return ""
-}
-
 func stepUpActionsForRoute(rt Route) []string {
 	var out []string
 	seen := make(map[string]struct{}, 4)

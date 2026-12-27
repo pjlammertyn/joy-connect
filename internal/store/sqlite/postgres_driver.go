@@ -77,7 +77,8 @@ func (c *pgRewriteConn) BeginTx(ctx context.Context, opts driver.TxOptions) (dri
 	if bt, ok := c.Conn.(driver.ConnBeginTx); ok {
 		return bt.BeginTx(ctx, opts)
 	}
-	return c.Conn.Begin() //nolint:staticcheck // fallback only if base Conn lacks ConnBeginTx
+	//lint:ignore SA1019 fallback only if base Conn lacks ConnBeginTx
+	return c.Conn.Begin()
 }
 
 func (c *pgRewriteConn) Ping(ctx context.Context) error {

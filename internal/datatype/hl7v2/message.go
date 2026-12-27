@@ -247,7 +247,6 @@ func Parse(raw []byte, opts ParseOptions) (*Message, error) {
 				line:   curLine,
 				offset: start,
 			})
-			pos = len(raw)
 			break
 		}
 		end := pos + idx

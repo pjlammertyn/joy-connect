@@ -201,19 +201,6 @@ func TestSearchEquivalenceOraclePruningPaginationAndEncrypted(t *testing.T) {
 		defs[f.Name] = f
 	}
 
-	// Reconstruct ground-truth oracle corpus by reading raw rows via Rescan/List or known fixtures cleanly:
-	// Query everything via unbounded empty Query directly from known inserted dataset via live + parquet:
-	type specRow struct {
-		mid      int64
-		mType    string
-		outSt    string
-		mrn      string
-		dept     string
-		raw      string
-		priority string
-		weight   string
-		vip      string
-	}
 	// Read actual timestamps/status/meta cleanly via unfiltered Asc search first for ground-truth row snapshots!
 	// Wait: to keep the oracle 100% independent of Search(), load directly from SQLite live + ParquetCodec.Open:
 	files, _ := cat.ListActiveFiles(ctx, flowID)
@@ -252,7 +239,6 @@ func TestSearchEquivalenceOraclePruningPaginationAndEncrypted(t *testing.T) {
 		}
 		corpus = append(corpus, oracleRow{Hit: h, Payloads: pMap})
 	}
-	_ = specRow{}
 
 	// Run 14+ diverse queries across every predicate & feature and assert EXACT equivalence against bruteForceOracle!
 	queries := []struct {

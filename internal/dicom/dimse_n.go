@@ -415,4 +415,3 @@ func sendNRSP(assoc *Association, pcID uint8, cmdField, replyTo uint16, resp NRe
 	}
 	return nil
 }
-

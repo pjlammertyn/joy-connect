@@ -105,29 +105,32 @@ func NewHandler(opts Options) (http.Handler, error) {
 		}
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-	proxy.Transport = tr
-	proxy.FlushInterval = -1 // immediate flush for SSE streams
-	origDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		origHost := req.Host
-		origTLS := req.TLS != nil
-		clean := path.Clean("/" + req.URL.Path)
-		origDirector(req)
-		req.URL.Path = clean
-		req.URL.RawPath = ""
-		req.Header.Del("X-Joy-App")
-		req.Header.Del("X-Forwarded-For")
-		rProto := "http"
-		if origTLS {
-			rProto = "https"
-		}
-		req.Header.Set("X-Forwarded-Proto", rProto)
-		if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && sameOriginMatchesHostTLS(origin, origHost, origTLS) {
-			// Rewrite same-origin browser requests to match the upstream Host for CSRF origin validation.
-			req.Header.Set("Origin", targetURL.Scheme+"://"+targetURL.Host)
-		}
-		req.Host = targetURL.Host
+	proxy := &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1, // immediate flush for SSE streams
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			origHost := pr.In.Host
+			origTLS := pr.In.TLS != nil
+			clean := path.Clean("/" + pr.In.URL.Path)
+			pr.SetURL(targetURL)
+			pr.Out.URL.Path = clean
+			pr.Out.URL.RawPath = ""
+			pr.Out.Header.Del("X-Joy-App")
+			pr.Out.Header.Del("X-Forwarded-For")
+			if remoteIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil && remoteIP != "" {
+				pr.Out.Header.Set("X-Forwarded-For", remoteIP)
+			}
+			rProto := "http"
+			if origTLS {
+				rProto = "https"
+			}
+			pr.Out.Header.Set("X-Forwarded-Proto", rProto)
+			if origin := strings.TrimSpace(pr.Out.Header.Get("Origin")); origin != "" && sameOriginMatchesHostTLS(origin, origHost, origTLS) {
+				// Rewrite same-origin browser requests to match the upstream Host for CSRF origin validation.
+				pr.Out.Header.Set("Origin", targetURL.Scheme+"://"+targetURL.Host)
+			}
+			pr.Out.Host = targetURL.Host
+		},
 	}
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		isTLS := resp.Request != nil && strings.EqualFold(resp.Request.Header.Get("X-Forwarded-Proto"), "https")

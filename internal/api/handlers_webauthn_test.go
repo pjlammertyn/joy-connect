@@ -52,9 +52,11 @@ func newAPIVirtualAuthnr(t *testing.T) *apiVirtualAuthnr {
 
 func (a *apiVirtualAuthnr) attestation(t *testing.T, rpID, origin, challenge string) json.RawMessage {
 	t.Helper()
-	xBytes, yBytes := make([]byte, 32), make([]byte, 32)
-	a.priv.PublicKey.X.FillBytes(xBytes)
-	a.priv.PublicKey.Y.FillBytes(yBytes)
+	rawPub, err := a.priv.PublicKey.Bytes()
+	if err != nil || len(rawPub) != 65 {
+		t.Fatalf("encode P-256 public key: len=%d err=%v", len(rawPub), err)
+	}
+	xBytes, yBytes := rawPub[1:33], rawPub[33:65]
 	cose := append([]byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}, xBytes...)
 	cose = append(cose, 0x22, 0x58, 0x20)
 	cose = append(cose, yBytes...)

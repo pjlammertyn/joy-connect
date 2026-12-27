@@ -261,9 +261,9 @@ end`
 	doneCh := make(chan runRes, 1)
 	go func() {
 		o, e := eng.RunDebug(ctx, DebugRunRequest{
-			Target: BreakpointTarget{Scope: "flow", Role: "transformer"},
-			Source: Source{ID: "d1", Name: "dbg.lua", Kind: KindTransformer, Code: code},
-			Input:  Input{InboundType: "hl7v2", OutboundType: "hl7v2", Document: msg.AsDocument()},
+			Target:     BreakpointTarget{Scope: "flow", Role: "transformer"},
+			Source:     Source{ID: "d1", Name: "dbg.lua", Kind: KindTransformer, Code: code},
+			Input:      Input{InboundType: "hl7v2", OutboundType: "hl7v2", Document: msg.AsDocument()},
 			Controller: ctrl,
 		})
 		doneCh <- runRes{out: o, err: e}

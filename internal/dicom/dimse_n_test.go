@@ -177,4 +177,3 @@ func TestDIMSE_NActionNEventReportNCreateAndNSet(t *testing.T) {
 		t.Fatalf("ServeDIMSE: %v", serr)
 	}
 }
-

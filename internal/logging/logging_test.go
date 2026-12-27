@@ -119,9 +119,11 @@ func TestContextHelpersEmpty(t *testing.T) {
 	if _, ok := Principal(ctx); ok {
 		t.Fatalf("expected no principal")
 	}
+	//lint:ignore SA1012 intentionally testing nil context handling
 	if RequestID(nil) != "" {
 		t.Fatalf("expected empty request id for nil ctx")
 	}
+	//lint:ignore SA1012 intentionally testing nil context handling
 	if _, ok := Principal(nil); ok {
 		t.Fatalf("expected no principal for nil ctx")
 	}

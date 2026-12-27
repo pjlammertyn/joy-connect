@@ -78,4 +78,3 @@ func TestInteropDICOMMPPSLive(t *testing.T) {
 		t.Fatalf("MPPSSet = %v", err)
 	}
 }
-

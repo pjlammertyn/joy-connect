@@ -177,21 +177,21 @@ type TrigramStats struct {
 
 // FileInfo mirrors one row in parquet_files plus its field and trigram statistics.
 type FileInfo struct {
-	FileID         string         `json:"file_id"`
-	FlowID         string         `json:"flow_id"`
-	Path           string         `json:"path"` // path relative to data_dir (forward slashes)
-	AbsPath        string         `json:"-"`    // resolved local filesystem path
-	SchemaVersion  int            `json:"schema_version"`
-	MinTs          int64          `json:"min_ts"`
-	MaxTs          int64          `json:"max_ts"`
-	MaxCompletedTs int64          `json:"max_completed_ts"`
-	MinMessageID   int64          `json:"min_message_id"`
-	MaxMessageID   int64          `json:"max_message_id"`
-	Rows           int            `json:"rows"`
-	Messages       int            `json:"messages"`
-	SizeBytes      int64          `json:"size_bytes"`
-	StatusMask     uint32         `json:"status_mask"`
-	HasErrors      bool           `json:"has_errors"`
+	FileID          string         `json:"file_id"`
+	FlowID          string         `json:"flow_id"`
+	Path            string         `json:"path"` // path relative to data_dir (forward slashes)
+	AbsPath         string         `json:"-"`    // resolved local filesystem path
+	SchemaVersion   int            `json:"schema_version"`
+	MinTs           int64          `json:"min_ts"`
+	MaxTs           int64          `json:"max_ts"`
+	MaxCompletedTs  int64          `json:"max_completed_ts"`
+	MinMessageID    int64          `json:"min_message_id"`
+	MaxMessageID    int64          `json:"max_message_id"`
+	Rows            int            `json:"rows"`
+	Messages        int            `json:"messages"`
+	SizeBytes       int64          `json:"size_bytes"`
+	StatusMask      uint32         `json:"status_mask"`
+	HasErrors       bool           `json:"has_errors"`
 	State           string         `json:"state,omitempty"`
 	ReplacedBy      string         `json:"replaced_by,omitempty"`
 	CreatedAt       int64          `json:"created_at"`
@@ -199,7 +199,7 @@ type FileInfo struct {
 	ContentPurged   bool           `json:"content_purged,omitempty"`
 	ContentPurgedAt int64          `json:"content_purged_at,omitempty"`
 	Fields          []FieldStats   `json:"-"`
-	Trigrams       []TrigramStats `json:"-"`
+	Trigrams        []TrigramStats `json:"-"`
 }
 
 var reservedCols = map[string]struct{}{
