@@ -447,6 +447,7 @@ func buildServeHTTPHandler(
 		DB:             cpDB,
 		Ring:           ring,
 		EncryptContent: ring != nil,
+		HMACAddressing: ring != nil && cfg.Storage.BlobHMACAddressing,
 		Clock:          opts.clock,
 		IDs:            idg,
 	})

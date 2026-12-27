@@ -45,13 +45,14 @@ type TLSConfig struct {
 }
 
 type StorageConfig struct {
-	Backend    string           `toml:"backend" json:"backend"` // sqlite (default) | postgres
-	DataDir    string           `toml:"data_dir" json:"data_dir"`
-	ErrorHold  Duration         `toml:"error_hold" json:"error_hold"`
-	SQLite     SQLiteConfig     `toml:"sqlite" json:"sqlite"`
-	Postgres   PostgresConfig   `toml:"postgres" json:"postgres"`
-	MessageLog MessageLogConfig `toml:"message_log" json:"message_log"`
-	Search     SearchConfig     `toml:"search" json:"search"`
+	Backend            string           `toml:"backend" json:"backend"` // sqlite (default) | postgres
+	DataDir            string           `toml:"data_dir" json:"data_dir"`
+	ErrorHold          Duration         `toml:"error_hold" json:"error_hold"`
+	BlobHMACAddressing bool             `toml:"blob_hmac_addressing" json:"blob_hmac_addressing"`
+	SQLite             SQLiteConfig     `toml:"sqlite" json:"sqlite"`
+	Postgres           PostgresConfig   `toml:"postgres" json:"postgres"`
+	MessageLog         MessageLogConfig `toml:"message_log" json:"message_log"`
+	Search             SearchConfig     `toml:"search" json:"search"`
 }
 
 type PostgresConfig struct {
@@ -275,6 +276,7 @@ type LDAPConfig struct {
 }
 
 type SecurityConfig struct {
+	Profile              string   `toml:"profile" json:"profile"` // "" | "standard" | "production" | "strict"
 	SeparatePHIDuty      bool     `toml:"separate_phi_duty" json:"separate_phi_duty"`
 	RequireAccessReason  bool     `toml:"require_access_reason" json:"require_access_reason"`
 	FourEyes             []string `toml:"four_eyes" json:"four_eyes"`
@@ -294,6 +296,19 @@ type AuditAnchorConfig struct {
 
 type MetricsConfig struct {
 	Listen string `toml:"listen" json:"listen"`
+}
+
+// StrictProductionEngineConfig returns an EngineConfig initialized with hardened production defaults.
+func StrictProductionEngineConfig() EngineConfig {
+	cfg := DefaultEngineConfig()
+	cfg.Security.Profile = "production"
+	cfg.Security.SeparatePHIDuty = true
+	cfg.Security.RequireAccessReason = true
+	cfg.Security.FourEyes = []string{"flow.deploy", "secret.write", "role.write", "message.erase"}
+	cfg.Engine.ScriptSandbox = "wasm"
+	cfg.Auth.MFA = "required"
+	cfg.Storage.BlobHMACAddressing = true
+	return cfg
 }
 
 // DefaultEngineConfig returns an EngineConfig initialized with spec defaults.

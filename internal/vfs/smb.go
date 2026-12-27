@@ -4,6 +4,7 @@ package vfs
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudsoda/go-smb2"
@@ -23,6 +25,12 @@ const (
 	smbDialect300 uint16 = 0x0300
 	smbDialect302 uint16 = 0x0302
 	smbDialect311 uint16 = 0x0311
+
+	smb2CmdSessionSetup        uint16 = 0x0001
+	smb2CmdTreeConnect         uint16 = 0x0003
+	smb2FlagResponse           uint32 = 0x0001
+	smb2SessionFlagEncryptData uint16 = 0x0004
+	smb2ShareFlagEncryptData   uint32 = 0x0800
 )
 
 type smbFS struct {
@@ -34,10 +42,262 @@ type smbFS struct {
 	requireSigning bool
 
 	tcpConn net.Conn
+	encConn *smbEncryptConn
 	session *smb2.Session
 	share   smbShare
 	krb     *kerberosClientManager
 	closed  bool
+}
+
+// smbEncryptConn wraps net.Conn to verify negotiated SMB3 encryption flags during
+// handshake and enforce that all subsequent frames use the SMB3 transform header (\xFDSMB).
+type smbEncryptConn struct {
+	net.Conn
+
+	sessionEncrypted atomic.Bool
+	shareEncrypted   atomic.Bool
+	sawEncrypted     atomic.Bool
+	enforce          atomic.Bool
+
+	readMu      sync.Mutex
+	rdHdr       [4]byte
+	rdHdrGot    int
+	rdRemaining int64
+	rdFrameBuf  []byte
+	rdCheckedID bool
+
+	writeMu     sync.Mutex
+	wrHdr       [4]byte
+	wrHdrGot    int
+	wrProto     [4]byte
+	wrProtoGot  int
+	wrRemaining int64
+	wrApproved  bool
+}
+
+func newSMBEncryptConn(c net.Conn) *smbEncryptConn {
+	return &smbEncryptConn{
+		Conn:       c,
+		rdFrameBuf: make([]byte, 0, 72),
+	}
+}
+
+func (c *smbEncryptConn) IsEncrypted() bool {
+	return c.sessionEncrypted.Load() || c.shareEncrypted.Load() || c.sawEncrypted.Load()
+}
+
+func (c *smbEncryptConn) SessionEncrypted() bool {
+	return c.sessionEncrypted.Load()
+}
+
+func (c *smbEncryptConn) EnforceEncryption() {
+	c.enforce.Store(true)
+}
+
+func (c *smbEncryptConn) AllowTeardown() {
+	c.enforce.Store(false)
+}
+
+func isSMB3TransformID(b []byte) bool {
+	return len(b) >= 4 && b[0] == 0xFD && b[1] == 'S' && b[2] == 'M' && b[3] == 'B'
+}
+
+func isSMB2ProtoID(b []byte) bool {
+	return len(b) >= 4 && b[0] == 0xFE && b[1] == 'S' && b[2] == 'M' && b[3] == 'B'
+}
+
+func (c *smbEncryptConn) inspectInboundFrameLocked(buf []byte) {
+	if !isSMB2ProtoID(buf) || len(buf) < 68 {
+		return
+	}
+	status := binary.LittleEndian.Uint32(buf[8:12])
+	cmd := binary.LittleEndian.Uint16(buf[12:14])
+	flags := binary.LittleEndian.Uint32(buf[16:20])
+	if flags&smb2FlagResponse == 0 || status != 0 {
+		return
+	}
+	switch cmd {
+	case smb2CmdSessionSetup:
+		sessFlags := binary.LittleEndian.Uint16(buf[66:68])
+		if sessFlags&smb2SessionFlagEncryptData != 0 {
+			c.sessionEncrypted.Store(true)
+		}
+	case smb2CmdTreeConnect:
+		if len(buf) >= 72 {
+			shareFlags := binary.LittleEndian.Uint32(buf[68:72])
+			if shareFlags&smb2ShareFlagEncryptData != 0 {
+				c.shareEncrypted.Store(true)
+			}
+		}
+	}
+}
+
+func (c *smbEncryptConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.readMu.Lock()
+		data := p[:n]
+		for len(data) > 0 {
+			if c.rdRemaining == 0 {
+				need := 4 - c.rdHdrGot
+				take := min(need, len(data))
+				copy(c.rdHdr[c.rdHdrGot:], data[:take])
+				c.rdHdrGot += take
+				data = data[take:]
+				if c.rdHdrGot < 4 {
+					continue
+				}
+				c.rdHdrGot = 0
+				c.rdRemaining = int64(c.rdHdr[1])<<16 | int64(c.rdHdr[2])<<8 | int64(c.rdHdr[3])
+				c.rdFrameBuf = c.rdFrameBuf[:0]
+				c.rdCheckedID = false
+				continue
+			}
+			take := int(min(c.rdRemaining, int64(len(data))))
+			chunk := data[:take]
+			if len(c.rdFrameBuf) < 72 {
+				want := min(72-len(c.rdFrameBuf), len(chunk))
+				c.rdFrameBuf = append(c.rdFrameBuf, chunk[:want]...)
+			}
+			if !c.rdCheckedID && len(c.rdFrameBuf) >= 4 {
+				c.rdCheckedID = true
+				if isSMB3TransformID(c.rdFrameBuf) {
+					c.sawEncrypted.Store(true)
+				} else if c.enforce.Load() {
+					c.readMu.Unlock()
+					_ = c.Conn.Close()
+					return 0, fmt.Errorf("%w: unencrypted SMB frame received while require_encryption=true", ErrProtocol)
+				}
+			}
+			c.rdRemaining -= int64(take)
+			data = data[take:]
+			if len(c.rdFrameBuf) == 72 || c.rdRemaining == 0 {
+				c.inspectInboundFrameLocked(c.rdFrameBuf)
+			}
+		}
+		c.readMu.Unlock()
+	}
+	return n, err
+}
+
+func (c *smbEncryptConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	totalWritten := 0
+	rem := p
+	for len(rem) > 0 {
+		if !c.enforce.Load() {
+			// Track NetBIOS framing passively during handshake so post-Mount enforcement starts aligned.
+			n, err := c.Conn.Write(rem)
+			totalWritten += n
+			c.advanceWriteFramingLocked(rem[:n])
+			if err != nil {
+				return totalWritten, err
+			}
+			return totalWritten, nil
+		}
+
+		// Enforced mode: verify the 4-byte protocol ID before emitting any frame bytes.
+		if c.wrRemaining == 0 && !c.wrApproved {
+			if c.wrHdrGot < 4 {
+				take := min(4-c.wrHdrGot, len(rem))
+				copy(c.wrHdr[c.wrHdrGot:], rem[:take])
+				c.wrHdrGot += take
+				rem = rem[take:]
+				totalWritten += take
+				if c.wrHdrGot < 4 {
+					continue
+				}
+				c.wrRemaining = int64(c.wrHdr[1])<<16 | int64(c.wrHdr[2])<<8 | int64(c.wrHdr[3])
+				c.wrProtoGot = 0
+				c.wrApproved = false
+				if c.wrRemaining == 0 {
+					c.wrHdrGot = 0
+				}
+				continue
+			}
+		}
+		if !c.wrApproved {
+			take := min(4-c.wrProtoGot, len(rem))
+			copy(c.wrProto[c.wrProtoGot:], rem[:take])
+			c.wrProtoGot += take
+			rem = rem[take:]
+			totalWritten += take
+			c.wrRemaining -= int64(take)
+			if c.wrProtoGot < 4 {
+				if c.wrRemaining == 0 {
+					// Truncated frame cannot be an encrypted SMB3 transform message.
+					_ = c.Conn.Close()
+					return 0, fmt.Errorf("%w: refusing to send unencrypted SMB frame while require_encryption=true", ErrProtocol)
+				}
+				continue
+			}
+			if !isSMB3TransformID(c.wrProto[:4]) {
+				_ = c.Conn.Close()
+				return 0, fmt.Errorf("%w: refusing to send unencrypted SMB frame while require_encryption=true", ErrProtocol)
+			}
+			var prefix [8]byte
+			copy(prefix[0:4], c.wrHdr[:])
+			copy(prefix[4:8], c.wrProto[:])
+			if _, err := c.Conn.Write(prefix[:]); err != nil {
+				return totalWritten, err
+			}
+			c.wrApproved = true
+			if c.wrRemaining == 0 {
+				c.wrHdrGot = 0
+				c.wrProtoGot = 0
+				c.wrApproved = false
+			}
+			continue
+		}
+
+		// Frame header already verified as \xFDSMB; forward remaining frame payload.
+		take := int(min(c.wrRemaining, int64(len(rem))))
+		n, err := c.Conn.Write(rem[:take])
+		totalWritten += n
+		rem = rem[n:]
+		c.wrRemaining -= int64(n)
+		if c.wrRemaining == 0 {
+			c.wrHdrGot = 0
+			c.wrProtoGot = 0
+			c.wrApproved = false
+		}
+		if err != nil {
+			return totalWritten, err
+		}
+	}
+	return totalWritten, nil
+}
+
+func (c *smbEncryptConn) advanceWriteFramingLocked(data []byte) {
+	for len(data) > 0 {
+		if c.wrRemaining == 0 && !c.wrApproved {
+			take := min(4-c.wrHdrGot, len(data))
+			copy(c.wrHdr[c.wrHdrGot:], data[:take])
+			c.wrHdrGot += take
+			data = data[take:]
+			if c.wrHdrGot < 4 {
+				return
+			}
+			c.wrRemaining = int64(c.wrHdr[1])<<16 | int64(c.wrHdr[2])<<8 | int64(c.wrHdr[3])
+			c.wrProtoGot = 0
+			c.wrApproved = true
+			if c.wrRemaining == 0 {
+				c.wrHdrGot = 0
+				c.wrApproved = false
+			}
+			continue
+		}
+		take := int(min(c.wrRemaining, int64(len(data))))
+		data = data[take:]
+		c.wrRemaining -= int64(take)
+		if c.wrRemaining == 0 {
+			c.wrHdrGot = 0
+			c.wrProtoGot = 0
+			c.wrApproved = false
+		}
+	}
 }
 
 type smbShare interface {
@@ -115,14 +375,12 @@ func ValidateSMBConfig(cfg Config) ([]uint16, bool, error) {
 		return nil, false, fmt.Errorf("%w: smb username is required (anonymous/guest blocked unless allow_guest && i_understand)", ErrAuth)
 	}
 
-	// Never silently downgrade encryption: go-smb2 v1.1.0 cannot verify or enforce transport encryption.
-	if cfg.RequireEncryption {
-		return nil, false, fmt.Errorf("%w: cannot verify require_encryption with go-smb2 v1.1.0", ErrUnsupported)
-	}
-
 	minDialect := strings.TrimSpace(cfg.MinDialect)
 	if minDialect == "" {
 		minDialect = "3.0.2"
+	}
+	if cfg.RequireEncryption && minDialect == "2.1" {
+		return nil, false, fmt.Errorf("%w: smb require_encryption requires min_dialect >= 3.0", ErrProtocol)
 	}
 	var allowed []uint16
 	switch minDialect {
@@ -225,6 +483,12 @@ func (s *smbFS) connect(ctx context.Context) error {
 			return mapSMBErr(dErr)
 		}
 
+		var connForDial net.Conn = tcpConn
+		var encConn *smbEncryptConn
+		if s.cfg.RequireEncryption {
+			encConn = newSMBEncryptConn(tcpConn)
+			connForDial = encConn
+		}
 		smbDialer := &smb2.Dialer{
 			Negotiator: smb2.Negotiator{
 				RequireMessageSigning: s.requireSigning,
@@ -232,7 +496,7 @@ func (s *smbFS) connect(ctx context.Context) error {
 			},
 			Initiator: initiator,
 		}
-		sess, sErr := smbDialer.DialConn(ctx, tcpConn, addr)
+		sess, sErr := smbDialer.DialConn(ctx, connForDial, addr)
 		if sErr != nil {
 			_ = tcpConn.Close()
 			if authMode == SMBAuthModeKerberos && isKerberosErr(sErr) {
@@ -250,7 +514,17 @@ func (s *smbFS) connect(ctx context.Context) error {
 			_ = tcpConn.Close()
 			return mapSMBErr(mErr)
 		}
+		if encConn != nil {
+			if !encConn.IsEncrypted() {
+				_ = share.Umount()
+				_ = sess.Logoff()
+				_ = tcpConn.Close()
+				return fmt.Errorf("%w: smb server/share did not negotiate SMB3 transport encryption", ErrProtocol)
+			}
+			encConn.EnforceEncryption()
+		}
 		s.tcpConn = tcpConn
+		s.encConn = encConn
 		s.session = sess
 		s.share = realSMBShare{s: share}
 		return nil
@@ -282,6 +556,9 @@ func (s *smbFS) dropOnConnErr(err error) {
 			_ = s.share.Umount()
 			s.share = nil
 		}
+		if s.encConn != nil && !s.encConn.SessionEncrypted() {
+			s.encConn.AllowTeardown()
+		}
 		if s.session != nil {
 			_ = s.session.Logoff()
 			s.session = nil
@@ -290,6 +567,7 @@ func (s *smbFS) dropOnConnErr(err error) {
 			_ = s.tcpConn.Close()
 			s.tcpConn = nil
 		}
+		s.encConn = nil
 	}
 }
 
@@ -315,6 +593,9 @@ func (s *smbFS) Close() error {
 		firstErr = s.share.Umount()
 		s.share = nil
 	}
+	if s.encConn != nil && !s.encConn.SessionEncrypted() {
+		s.encConn.AllowTeardown()
+	}
 	if s.session != nil {
 		if err := s.session.Logoff(); err != nil && firstErr == nil {
 			firstErr = err
@@ -327,6 +608,7 @@ func (s *smbFS) Close() error {
 		}
 		s.tcpConn = nil
 	}
+	s.encConn = nil
 	if s.krb != nil {
 		s.krb.Destroy()
 		s.krb = nil

@@ -195,6 +195,20 @@ func ValidateEngine(cfg *EngineConfig) error {
 	default:
 		add("/auth/mfa", "invalid_enum", "must be off, optional, required_for_roles, or required")
 	}
+	profile := strings.ToLower(strings.TrimSpace(cfg.Security.Profile))
+	switch profile {
+	case "", "standard", "production", "strict":
+	default:
+		add("/security/profile", "invalid_enum", "must be standard, production, or strict")
+	}
+	if profile == "production" || profile == "strict" {
+		if cfg.Server.HTTP.AllowPlaintextLoopback {
+			add("/server/http/allow_plaintext_loopback", "insecure_value", "allow_plaintext_loopback is forbidden under security.profile=production")
+		}
+		if cfg.Auth.MFA == "off" {
+			add("/auth/mfa", "insecure_value", "auth.mfa=off is forbidden under security.profile=production")
+		}
+	}
 	if cfg.Auth.Password.MinLength < 8 || cfg.Auth.Password.MinLength > 128 {
 		add("/auth/password/min_length", "out_of_range", "must be between 8 and 128")
 	}

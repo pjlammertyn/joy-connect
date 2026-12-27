@@ -25,6 +25,7 @@ client_ca_file = "/etc/joy-connect/tls/bff-ca.crt"
 backend = "sqlite" # "sqlite" | "postgres"
 data_dir = "/var/lib/joy-connect"
 error_hold = "168h"
+blob_hmac_addressing = false # keyed HMAC-SHA256 content addressing for encrypted blobs (true in security.profile = "production")
 
 [storage.sqlite]
 path = "/var/lib/joy-connect/joy-connect.db"
@@ -183,6 +184,7 @@ step_up_required = []           # e.g. ["message:read_content", "secrets:write",
 step_up_ttl = "5m"
 
 [security]
+profile = "standard" # "standard" | "production" (strict hardened defaults)
 separate_phi_duty = true
 require_access_reason = true
 four_eyes = ["grant:approve", "library:publish", "message:erase"]

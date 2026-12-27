@@ -7,12 +7,14 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -55,6 +57,7 @@ type StoreOptions struct {
 	DB             *sqlite.Store
 	Ring           *secrets.KeyRing
 	EncryptContent bool
+	HMACAddressing bool
 	DefaultMaxSize int64
 	DefaultTTL     time.Duration
 	Clock          clock.Clock
@@ -121,6 +124,7 @@ type Store struct {
 	db             *sqlite.Store
 	ring           *secrets.KeyRing
 	encryptContent bool
+	hmacAddressing bool
 	defaultMax     int64
 	defaultTTL     time.Duration
 	clk            clock.Clock
@@ -142,6 +146,9 @@ func NewStore(opts StoreOptions) (*Store, error) {
 	}
 	if opts.EncryptContent && opts.Ring == nil {
 		return nil, errs.New(errs.KindValidation, "blob.missing_keyring", "keyring is required when EncryptContent is enabled")
+	}
+	if opts.HMACAddressing && (!opts.EncryptContent || opts.Ring == nil) {
+		return nil, errs.New(errs.KindValidation, "blob.hmac_requires_encryption", "HMACAddressing requires EncryptContent and a KeyRing")
 	}
 	clk := opts.Clock
 	if clk == nil {
@@ -172,6 +179,7 @@ func NewStore(opts StoreOptions) (*Store, error) {
 		db:             opts.DB,
 		ring:           opts.Ring,
 		encryptContent: opts.EncryptContent,
+		hmacAddressing: opts.HMACAddressing,
 		defaultMax:     maxSz,
 		defaultTTL:     ttl,
 		clk:            clk,
@@ -571,18 +579,19 @@ func (s *Store) GC(ctx context.Context, grace time.Duration) (int, error) {
 
 // Verify checks every cataloged blob exists on disk and passes digest verification.
 func (s *Store) Verify(ctx context.Context) (VerifyReport, error) {
-	rows, err := s.db.Reader().QueryContext(ctx, `SELECT sha256, size_bytes FROM blobs ORDER BY sha256`)
+	rows, err := s.db.Reader().QueryContext(ctx, `SELECT sha256, size_bytes, enc_key_id FROM blobs ORDER BY sha256`)
 	if err != nil {
 		return VerifyReport{}, errs.Wrap(errs.KindInternal, "blob.verify_query", "query blobs for verify", err)
 	}
 	type item struct {
-		sha  string
-		size int64
+		sha      string
+		size     int64
+		encKeyID int64
 	}
 	var items []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.sha, &it.size); err != nil {
+		if err := rows.Scan(&it.sha, &it.size, &it.encKeyID); err != nil {
 			_ = rows.Close()
 			return VerifyReport{}, err
 		}
@@ -598,11 +607,30 @@ func (s *Store) Verify(ctx context.Context) (VerifyReport, error) {
 			rep.Corrupt = append(rep.Corrupt, it.sha)
 			continue
 		}
+		var h hash.Hash
+		var addrKey []byte
+		if s.hmacAddressing && it.encKeyID > 0 {
+			if s.ring == nil {
+				rep.Corrupt = append(rep.Corrupt, it.sha)
+				continue
+			}
+			mk, ok := s.ring.Get(uint32(it.encKeyID)) // #nosec G115 -- SQLite stores uint32 encryption key ID as int64
+			if !ok {
+				rep.Corrupt = append(rep.Corrupt, it.sha)
+				continue
+			}
+			addrKey = blobAddressKey(mk.Key[:])
+			mk.Zero()
+			h = hmac.New(sha256.New, addrKey)
+		} else {
+			h = sha256.New()
+		}
 		var ref Ref
 		copy(ref.SHA256[:], rawHash)
 		ref.Size = it.size
 		rc, err := s.Open(ctx, ref)
 		if err != nil {
+			secrets.ZeroBytes(addrKey)
 			if errs.HasKind(err, errs.KindNotFound) {
 				rep.Missing = append(rep.Missing, it.sha)
 			} else {
@@ -610,10 +638,11 @@ func (s *Store) Verify(ctx context.Context) (VerifyReport, error) {
 			}
 			continue
 		}
-		h := sha256.New()
 		n, copyErr := io.Copy(h, rc)
 		_ = rc.Close()
-		if copyErr != nil || n != it.size || hex.EncodeToString(h.Sum(nil)) != it.sha {
+		sumBytes := h.Sum(nil)
+		secrets.ZeroBytes(addrKey)
+		if copyErr != nil || n != it.size || !hmac.Equal(sumBytes, rawHash) {
 			rep.Corrupt = append(rep.Corrupt, it.sha)
 		}
 	}
@@ -722,7 +751,14 @@ func (s *Store) streamEncryptToFile(ctx context.Context, dst *os.File, src io.Re
 		return 0, zero, 0, err
 	}
 
-	h := sha256.New()
+	var h hash.Hash
+	if s.hmacAddressing {
+		addrKey := blobAddressKey(mk.Key[:])
+		defer secrets.ZeroBytes(addrKey)
+		h = hmac.New(sha256.New, addrKey)
+	} else {
+		h = sha256.New()
+	}
 	plainBuf := make([]byte, encChunkSize)
 	var (
 		total    int64
@@ -894,6 +930,9 @@ func (e *encryptedReadSeeker) Read(p []byte) (int, error) {
 }
 
 func (e *encryptedReadSeeker) loadChunk(idx int64) error {
+	if idx < 0 {
+		return errs.New(errs.KindInternal, "blob.invalid_chunk_index", "negative chunk index")
+	}
 	startPlain := idx * encChunkSize
 	plainLen := e.size - startPlain
 	if plainLen > encChunkSize {
@@ -909,9 +948,6 @@ func (e *encryptedReadSeeker) loadChunk(idx int64) error {
 	}
 	if _, err := io.ReadFull(e.f, ctBuf); err != nil {
 		return err
-	}
-	if idx < 0 {
-		return errs.New(errs.KindInternal, "blob.invalid_chunk_index", "negative chunk index")
 	}
 	uidx := uint64(idx) // #nosec G115 -- idx >= 0 checked above
 	plain, err := e.gcm.Open(nil, chunkNonce(e.fileNonce, uidx), ctBuf, chunkAAD(uidx, e.fileNonce))
@@ -1007,6 +1043,12 @@ func chunkNonce(fileNonce []byte, chunkIdx uint64) []byte {
 		out[encNonceSize-8+i] ^= ctr[i]
 	}
 	return out
+}
+
+func blobAddressKey(masterKey []byte) []byte {
+	mac := hmac.New(sha256.New, masterKey)
+	_, _ = mac.Write([]byte("joy-connect-blob-address-v1"))
+	return mac.Sum(nil)
 }
 
 func chunkAAD(chunkIdx uint64, fileNonce []byte) []byte {

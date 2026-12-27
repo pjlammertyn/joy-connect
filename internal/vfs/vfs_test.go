@@ -496,8 +496,11 @@ func TestSFTPConformanceAndHostKeyModes(t *testing.T) {
 
 func TestSMBValidationConfinementAndErrorMapping(t *testing.T) {
 	// Fail-closed validation checks
-	if _, _, err := ValidateSMBConfig(Config{Host: "srv", Share: "s", Username: "u", RequireEncryption: true}); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("RequireEncryption err = %v, want ErrUnsupported", err)
+	if _, _, err := ValidateSMBConfig(Config{Host: "srv", Share: "s", Username: "u", RequireEncryption: true}); err != nil {
+		t.Fatalf("RequireEncryption with default 3.0.2 dialect err = %v, want nil", err)
+	}
+	if _, _, err := ValidateSMBConfig(Config{Host: "srv", Share: "s", Username: "u", MinDialect: "2.1", RequireEncryption: true}); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("RequireEncryption with SMB 2.1 err = %v, want ErrProtocol", err)
 	}
 	if _, _, err := ValidateSMBConfig(Config{Host: "srv", Share: "s", Username: "u", MinDialect: "1.0"}); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("SMB1 dialect err = %v, want ErrProtocol", err)
@@ -1509,8 +1512,11 @@ func TestVFSAdditionalHostKeyLocalAndSymlinkBranches(t *testing.T) {
 	if _, _, err := ValidateSMBConfig(Config{Host: "h", Share: "s", Username: "u", MinDialect: "smb999"}); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("invalid smb dialect err = %v", err)
 	}
-	if _, _, err := ValidateSMBConfig(Config{Host: "h", Share: "s", Username: "u", RequireEncryption: true}); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("require_encryption err = %v", err)
+	if _, _, err := ValidateSMBConfig(Config{Host: "h", Share: "s", Username: "u", RequireEncryption: true}); err != nil {
+		t.Fatalf("require_encryption with default dialect err = %v", err)
+	}
+	if _, _, err := ValidateSMBConfig(Config{Host: "h", Share: "s", Username: "u", MinDialect: "2.1", RequireEncryption: true}); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("require_encryption with 2.1 err = %v", err)
 	}
 	// Registry.Open default local scheme, DialContext error SMB, and ConfinePath/CleanRelPath edge cases
 	if _, err := NewRegistry(nil).Open(ctx, Config{

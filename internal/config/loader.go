@@ -56,9 +56,36 @@ func LoadEngine(path string, getenv EnvLookup) (*EngineConfig, error) {
 	return LoadEngineBytes(data, getenv)
 }
 
-// LoadEngineBytes decodes TOML bytes into DefaultEngineConfig, applies JOY_CONNECT_* env overrides, and validates.
+func detectSecurityProfile(data []byte, getenv EnvLookup) string {
+	if getenv == nil {
+		getenv = os.LookupEnv
+	}
+	if v, ok := getenv("JOY_CONNECT_SECURITY_PROFILE"); ok {
+		if p := strings.TrimSpace(v); p != "" {
+			return strings.ToLower(p)
+		}
+	}
+	if len(data) == 0 {
+		return ""
+	}
+	var pre struct {
+		Security struct {
+			Profile string `toml:"profile"`
+		} `toml:"security"`
+	}
+	if _, err := toml.Decode(string(data), &pre); err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(pre.Security.Profile))
+}
+
+// LoadEngineBytes decodes TOML bytes into DefaultEngineConfig (or StrictProductionEngineConfig
+// when security.profile is "production" or "strict"), applies JOY_CONNECT_* env overrides, and validates.
 func LoadEngineBytes(data []byte, getenv EnvLookup) (*EngineConfig, error) {
 	cfg := DefaultEngineConfig()
+	if p := detectSecurityProfile(data, getenv); p == "production" || p == "strict" {
+		cfg = StrictProductionEngineConfig()
+	}
 	if len(data) > 0 {
 		if err := decodeStrictTOML(data, &cfg); err != nil {
 			return nil, err
