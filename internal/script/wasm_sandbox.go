@@ -33,6 +33,8 @@ const (
 	wasmPageBytes    = 65536
 )
 
+var sharedWasmCompilationCache = wazero.NewCompilationCache()
+
 type wasmInvCtxKey struct{}
 
 type wasmInvocation struct {
@@ -101,6 +103,7 @@ func newWasmSandbox(opts EngineOptions, e *Engine) (*wasmSandbox, error) {
 
 	ctx := context.Background()
 	rCfg := wazero.NewRuntimeConfig().
+		WithCompilationCache(sharedWasmCompilationCache).
 		WithMemoryLimitPages(pages).
 		WithCloseOnContextDone(true)
 	rt := wazero.NewRuntimeWithConfig(ctx, rCfg)

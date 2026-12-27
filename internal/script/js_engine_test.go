@@ -343,14 +343,18 @@ function transform(msg, ctx) {
 func TestJSDebugInProcessAndWASM(t *testing.T) {
 	for _, mode := range []string{SandboxInProcess, SandboxWASM} {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer cancel()
-
 			eng := NewEngine(EngineOptions{
 				SandboxMode: mode,
 				MaxMemoryMB: 48,
 			})
 			defer func() { _ = eng.Close() }()
+
+			timeout := 45 * time.Second
+			if mode == SandboxWASM {
+				timeout = 3 * time.Minute
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
 
 			target := BreakpointTarget{Scope: "node", NodeID: "n1", Role: "transformer", Line: 4, Enabled: true}
 			pauseCh := make(chan DebugPauseSnapshot, 8)

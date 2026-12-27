@@ -8,7 +8,9 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing/fstest"
 	"time"
 
@@ -110,6 +112,14 @@ func MigrateFSWithOptions(ctx context.Context, db *sql.DB, fsys fs.FS, opts Migr
 		providerOpts = append(providerOpts, goose.WithTableName(tbl))
 	}
 
+	if gooseDialect == goose.DialectSQLite3 {
+		release, err := acquireSQLiteMigrationLock(ctx, db)
+		if err != nil {
+			return 0, err
+		}
+		defer release()
+	}
+
 	var applied int
 	var lastErr error
 	for attempt := 0; attempt < 25; attempt++ {
@@ -186,4 +196,68 @@ func isSQLiteBusy(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
+}
+
+var sqliteMigrationLocks sync.Map
+
+func sqliteMainDBFile(ctx context.Context, db *sql.DB) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 25; attempt++ {
+		rows, err := db.QueryContext(ctx, "PRAGMA database_list")
+		if err != nil {
+			if isSQLiteBusy(err) {
+				if sleepErr := sleepCtx(ctx, 15*time.Millisecond); sleepErr != nil {
+					return "", sleepErr
+				}
+				lastErr = err
+				continue
+			}
+			return "", errs.Wrap(errs.KindInternal, "sqlite_database_list_failed", "query PRAGMA database_list", err)
+		}
+		var mainFile string
+		for rows.Next() {
+			var seq int
+			var name, file string
+			if scanErr := rows.Scan(&seq, &name, &file); scanErr != nil {
+				_ = rows.Close()
+				return "", errs.Wrap(errs.KindInternal, "sqlite_database_list_scan_failed", "scan PRAGMA database_list", scanErr)
+			}
+			if name == "main" {
+				mainFile = file
+			}
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			if isSQLiteBusy(rowsErr) {
+				if sleepErr := sleepCtx(ctx, 15*time.Millisecond); sleepErr != nil {
+					return "", sleepErr
+				}
+				lastErr = rowsErr
+				continue
+			}
+			return "", errs.Wrap(errs.KindInternal, "sqlite_database_list_rows_failed", "iterate PRAGMA database_list", rowsErr)
+		}
+		return mainFile, nil
+	}
+	return "", errs.Wrap(errs.KindBusy, "migration_busy_timeout", "sqlite busy querying database_list", lastErr)
+}
+
+func acquireSQLiteMigrationLock(ctx context.Context, db *sql.DB) (func(), error) {
+	dbFile, err := sqliteMainDBFile(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	var key any = db
+	if dbFile != "" {
+		key = filepath.Clean(dbFile)
+	}
+	actual, _ := sqliteMigrationLocks.LoadOrStore(key, make(chan struct{}, 1))
+	sem := actual.(chan struct{})
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }

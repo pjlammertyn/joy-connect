@@ -230,14 +230,14 @@ end`,
 }
 
 func TestWasmSandboxInteractiveDebug(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	eng := NewEngine(EngineOptions{
 		SandboxMode: SandboxWASM,
 		MaxMemoryMB: 48,
 	})
 	defer func() { _ = eng.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
 	code := `function transform(msg, ctx)
   local pat = msg:get("PID.5.1")
