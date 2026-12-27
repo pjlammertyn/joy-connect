@@ -54,7 +54,7 @@ jobs:
         run: node web/scripts/coverage-summary.mjs
 
       - name: Upload built Designer bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-designer-dist
           path: cmd/joy-connect-designer/dist
@@ -62,7 +62,7 @@ jobs:
           retention-days: 1
 
       - name: Upload built Viewer bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-viewer-dist
           path: cmd/joy-connect-viewer/dist
@@ -270,7 +270,7 @@ jobs:
           '
 
       - name: Upload Go & Node SBOMs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sboms-source
           path: sboms/*.cdx.json
@@ -323,7 +323,7 @@ jobs:
 
       - name: Upload Playwright report on failure
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-report
           path: |
@@ -437,7 +437,7 @@ jobs:
           jq -r '"sbom-container-${{ matrix.target }}.cdx.json: \(.bomFormat) \(.specVersion) (\(.components | length) components)"' "sboms/sbom-container-${{ matrix.target }}.cdx.json"
 
       - name: Upload container SBOM (${{ matrix.target }})
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-container-${{ matrix.target }}
           path: sboms/sbom-container-${{ matrix.target }}.cdx.json
@@ -547,7 +547,7 @@ jobs:
             --output-certificate "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt.pem" \
             "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: joy-connect-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/
