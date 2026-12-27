@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -58,11 +59,16 @@ type Options struct {
 
 // Store owns the underlying control-plane DB connections (single-writer WAL SQLite or pooled PostgreSQL).
 type Store struct {
-	dialect  string
-	path     string
-	writerDB *sql.DB
-	readerDB *sql.DB
-	writer   *Writer
+	dialect    string
+	path       string
+	writerDB   *sql.DB
+	readerDB   *sql.DB
+	writer     *Writer
+	ckptDB     *sql.DB
+	ckptMu     sync.Mutex
+	ckptCh     chan struct{}
+	ckptCancel context.CancelFunc
+	ckptDone   chan struct{}
 
 	closeOnce sync.Once
 	closeErr  error
@@ -113,7 +119,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	writerDB.SetMaxOpenConns(1)
 	writerDB.SetMaxIdleConns(1)
 
-	if err := execWithBusyRetry(ctx, writerDB, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=1000;"); err != nil {
+	if err := execWithBusyRetry(ctx, writerDB, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=10000;"); err != nil {
 		_ = writerDB.Close()
 		return nil, errs.Wrap(errs.KindInternal, "sqlite_pragma_wal", "configure WAL mode", err)
 	}
@@ -140,6 +146,8 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 			_ = writerDB.Close()
 			return nil, err
 		}
+		// Start with a clean WAL after initial schema migrations.
+		_ = execWithBusyRetry(ctx, writerDB, "PRAGMA wal_checkpoint(TRUNCATE)")
 	}
 
 	readerDSN := buildDSN(opts.Path, syncMode, true)
@@ -161,15 +169,81 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if wCfg.Clock == nil {
 		wCfg.Clock = opts.Clock
 	}
+
+	var ckptDB *sql.DB
+	var ckptCh chan struct{}
+	var ckptCancel context.CancelFunc
+	var ckptDone chan struct{}
+	var ckptCtx context.Context
+	if !isMemorySQLite(opts.Path) {
+		var ckptErr error
+		ckptDB, ckptErr = sql.Open("sqlite", buildDSN(opts.Path, syncMode, false))
+		if ckptErr != nil {
+			_ = readerDB.Close()
+			_ = writerDB.Close()
+			return nil, errs.Wrap(errs.KindInternal, "sqlite_open_checkpoint", "open sqlite checkpoint connection", ckptErr)
+		}
+		ckptDB.SetMaxOpenConns(1)
+		ckptDB.SetMaxIdleConns(1)
+
+		ckptCh = make(chan struct{}, 1)
+		ckptCtx, ckptCancel = context.WithCancel(context.Background())
+		ckptDone = make(chan struct{})
+		var ckptPending atomic.Int64
+		const bgCheckpointUnits = 128
+		userOnCommit := wCfg.OnCommit
+		wCfg.OnCommit = func(n int) {
+			if ckptPending.Add(int64(n)) >= bgCheckpointUnits {
+				ckptPending.Store(0)
+				select {
+				case ckptCh <- struct{}{}:
+				default:
+				}
+			}
+			if userOnCommit != nil {
+				userOnCommit(n)
+			}
+		}
+	}
+
 	writer := NewWriter(writerDB, wCfg)
 
-	return &Store{
-		dialect:  DialectSQLite,
-		path:     opts.Path,
-		writerDB: writerDB,
-		readerDB: readerDB,
-		writer:   writer,
-	}, nil
+	st := &Store{
+		dialect:    DialectSQLite,
+		path:       opts.Path,
+		writerDB:   writerDB,
+		readerDB:   readerDB,
+		writer:     writer,
+		ckptDB:     ckptDB,
+		ckptCh:     ckptCh,
+		ckptCancel: ckptCancel,
+		ckptDone:   ckptDone,
+	}
+	if ckptDB != nil {
+		go st.checkpointLoop(ckptCtx)
+	}
+	return st, nil
+}
+
+func (s *Store) checkpointLoop(ctx context.Context) {
+	defer close(s.ckptDone)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.ckptCh:
+			s.ckptMu.Lock()
+			if ctx.Err() == nil {
+				_, _ = s.ckptDB.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+			}
+			s.ckptMu.Unlock()
+		}
+	}
+}
+
+func isMemorySQLite(path string) bool {
+	p := strings.ToLower(strings.TrimSpace(path))
+	return p == ":memory:" || strings.Contains(p, "mode=memory") || strings.HasPrefix(p, "file::memory:")
 }
 
 // Dialect returns "sqlite" or "postgres".
@@ -275,6 +349,8 @@ func (s *Store) Checkpoint(ctx context.Context) error {
 	if s.IsPostgres() {
 		return nil
 	}
+	s.ckptMu.Lock()
+	defer s.ckptMu.Unlock()
 	_, err := s.writerDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	if err != nil {
 		return errs.Wrap(errs.KindInternal, "sqlite_checkpoint_failed", "checkpoint WAL", err)
@@ -311,6 +387,15 @@ func (s *Store) Close() error {
 		var firstErr error
 		if s.writer != nil {
 			if err := s.writer.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if s.ckptCancel != nil {
+			s.ckptCancel()
+			<-s.ckptDone
+		}
+		if s.ckptDB != nil {
+			if err := s.ckptDB.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}

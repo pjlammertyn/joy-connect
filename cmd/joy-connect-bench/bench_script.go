@@ -23,14 +23,18 @@ type scriptBenchOptions struct {
 }
 
 func defaultScriptOptions(quick bool) scriptBenchOptions {
+	maxProcs := runtime.GOMAXPROCS(0)
+	if maxProcs < 1 {
+		maxProcs = 1
+	}
 	if quick {
-		return scriptBenchOptions{Messages: 1000, Workers: 4, Quick: true}
+		workers := 4
+		if workers > maxProcs {
+			workers = maxProcs
+		}
+		return scriptBenchOptions{Messages: 1000, Workers: workers, Quick: true}
 	}
-	workers := runtime.NumCPU()
-	if workers < 4 {
-		workers = 4
-	}
-	return scriptBenchOptions{Messages: 20000, Workers: workers, Quick: false}
+	return scriptBenchOptions{Messages: 20000, Workers: maxProcs, Quick: false}
 }
 
 func runScriptCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -154,22 +158,39 @@ func runScriptBench(ctx context.Context, opts scriptBenchOptions) (ScriptReport,
 		"ward":  script.MetaString,
 	}
 
-	// Warm up pool VMs before timing.
+	// Warm up all pool VMs concurrently before timing.
+	startWarm := make(chan struct{})
+	var warmErr atomic.Value
+	var warmWG sync.WaitGroup
 	for i := 0; i < opts.Workers; i++ {
-		if _, err := eng.Run(ctx, comp, script.Input{
-			MessageID:      int64(i + 1),
-			FlowID:         "bench-flow",
-			FlowName:       "Bench Flow",
-			ConnectorName:  "lua-transform",
-			ReceivedAt:     time.Now(),
-			InboundType:    "hl7v2",
-			OutboundType:   "hl7v2",
-			Document:       baseMsg.Clone(),
-			MetadataSchema: schema,
-		}); err != nil {
-			return ScriptReport{}, nil, fmt.Errorf("warmup: %w", err)
-		}
+		warmWG.Add(1)
+		go func(id int) {
+			defer warmWG.Done()
+			<-startWarm
+			for j := 0; j < 4; j++ {
+				if _, wErr := eng.Run(ctx, comp, script.Input{
+					MessageID:      int64(id*4 + j + 1),
+					FlowID:         "bench-flow",
+					FlowName:       "Bench Flow",
+					ConnectorName:  "lua-transform",
+					ReceivedAt:     time.Now(),
+					InboundType:    "hl7v2",
+					OutboundType:   "hl7v2",
+					Document:       baseMsg.Clone(),
+					MetadataSchema: schema,
+				}); wErr != nil {
+					warmErr.CompareAndSwap(nil, wErr)
+					return
+				}
+			}
+		}(i)
 	}
+	close(startWarm)
+	warmWG.Wait()
+	if v := warmErr.Load(); v != nil {
+		return ScriptReport{}, nil, fmt.Errorf("warmup: %w", v.(error))
+	}
+	runtime.GC()
 
 	samples := make([]time.Duration, opts.Messages)
 	var next atomic.Int64

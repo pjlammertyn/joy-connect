@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -287,6 +288,7 @@ func runMLLPBench(ctx context.Context, opts mllpBenchOptions) (MLLPReport, []Tar
 			return MLLPReport{}, nil, fmt.Errorf("warmup worker %d: %w", i, err)
 		}
 	}
+	runtime.GC()
 
 	samples := make([]time.Duration, opts.Messages)
 	var next atomic.Int64

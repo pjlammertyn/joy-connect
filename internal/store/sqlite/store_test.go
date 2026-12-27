@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -278,5 +279,68 @@ func TestStoreOpenValidationHealthBackupAndCheckpoint(t *testing.T) {
 	//lint:ignore SA1012 intentionally testing nil context handling
 	if err := stBatchCancel.Submit(nil, Unit{Flow: "nilctx", Fn: func(context.Context, *sql.Tx) error { return nil }}); err != nil {
 		t.Fatalf("Submit(nil): %v", err)
+	}
+}
+
+func TestBackgroundWALCheckpointAndMemoryDetection(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{":memory:", true},
+		{"  :MEMORY: ", true},
+		{"file::memory:?cache=shared", true},
+		{"file:memdb?mode=memory&cache=shared", true},
+		{filepath.Join(t.TempDir(), "disk.db"), false},
+	} {
+		if got := isMemorySQLite(tc.path); got != tc.want {
+			t.Fatalf("isMemorySQLite(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	ctx := context.Background()
+	var committed atomic.Int64
+	st, err := Open(ctx, Options{
+		Path:       filepath.Join(t.TempDir(), "bg_ckpt.db"),
+		Durability: DurabilityNormal,
+		Migrations: []Migration{{Version: 1, Name: "init", SQL: "CREATE TABLE kv(k INT PRIMARY KEY, v INT);"}},
+		Writer: WriterConfig{
+			CoalesceWait: 0,
+			OnCommit: func(n int) {
+				committed.Add(int64(n))
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if st.ckptDB == nil {
+		_ = st.Close()
+		t.Fatal("expected background checkpoint DB for file-backed store")
+	}
+
+	const totalUnits = 135
+	for i := 0; i < totalUnits; i++ {
+		if err := st.Submit(ctx, Unit{
+			Flow: "bg-ckpt",
+			Fn: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, "INSERT INTO kv(k, v) VALUES(?, ?)", i, i)
+				return err
+			},
+		}); err != nil {
+			_ = st.Close()
+			t.Fatalf("Submit %d: %v", i, err)
+		}
+	}
+	if got := committed.Load(); got != totalUnits {
+		_ = st.Close()
+		t.Fatalf("OnCommit total = %d, want %d", got, totalUnits)
+	}
+	if err := st.Checkpoint(ctx); err != nil {
+		_ = st.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }

@@ -47,6 +47,7 @@ type WriterConfig struct {
 	Clock             clock.Clock
 	Logger            *slog.Logger
 	Metrics           *metrics.WriterMetrics
+	OnCommit          func(units int)
 }
 
 func (c *WriterConfig) withDefaults() WriterConfig {
@@ -391,6 +392,9 @@ func (w *Writer) executeBatch(batch []*queuedUnit) {
 
 	for _, u := range succeeded {
 		u.done <- nil
+	}
+	if w.cfg.OnCommit != nil && len(succeeded) > 0 {
+		w.cfg.OnCommit(len(succeeded))
 	}
 }
 
