@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -425,7 +426,10 @@ func (s *wasmSandbox) invoke(ctx context.Context, inst *wasmInstance, req WireRu
 	if err != nil {
 		return Output{}, classifyWasmErr(req.Source.Name, ctx, err), true
 	}
-	reqPtr := uint32(reqRes[0])
+	if reqRes[0] > math.MaxUint32 {
+		return Output{}, &Error{Kind: ErrLimit, Script: req.Source.Name, Message: "wasm alloc returned out-of-range pointer"}, true
+	}
+	reqPtr := uint32(reqRes[0]) // #nosec G115 -- bounds checked against math.MaxUint32 above
 	if len(reqBytes) > 0 && !inst.mod.Memory().Write(reqPtr, reqBytes) {
 		return Output{}, &Error{Kind: ErrLimit, Script: req.Source.Name, Message: "wasm guest out-of-bounds memory write"}, true
 	}
@@ -438,7 +442,7 @@ func (s *wasmSandbox) invoke(ctx context.Context, inst *wasmInstance, req WireRu
 
 	packed := runRes[0]
 	respPtr := uint32(packed >> 32)
-	respLen := uint32(packed)
+	respLen := uint32(packed & 0xFFFFFFFF) // #nosec G115 -- low 32 bits of packed (ptr<<32)|len
 	if respPtr == 0 {
 		return Output{}, &Error{Kind: ErrInternal, Script: req.Source.Name, Message: "wasm guest returned null response"}, true
 	}
@@ -493,7 +497,10 @@ func writeHostReplyToGuest(ctx context.Context, mod api.Module, payload []byte) 
 	if err != nil || len(res) == 0 {
 		return 0
 	}
-	ptr := uint32(res[0])
+	if res[0] > math.MaxUint32 {
+		return 0
+	}
+	ptr := uint32(res[0]) // #nosec G115 -- bounds checked against math.MaxUint32 above
 	if len(payload) > 0 && !mod.Memory().Write(ptr, payload) {
 		return 0
 	}

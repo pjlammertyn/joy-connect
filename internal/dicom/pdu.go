@@ -112,7 +112,7 @@ func WritePDU(w io.Writer, p PDU) error {
 			if pdv.IsLast {
 				ctrl |= 0x02
 			}
-			itemLen := uint32(2 + len(pdv.Data))
+			itemLen := uint32(2 + len(pdv.Data)) // #nosec G115 -- DICOM PDU item length bounded well within uint32
 			_ = binary.Write(&buf, binary.BigEndian, itemLen)
 			buf.WriteByte(pdv.ContextID)
 			buf.WriteByte(ctrl)
@@ -134,7 +134,7 @@ func WritePDU(w io.Writer, p PDU) error {
 	var hdr [6]byte
 	hdr[0] = p.Type
 	hdr[1] = 0
-	binary.BigEndian.PutUint32(hdr[2:6], uint32(len(body)))
+	binary.BigEndian.PutUint32(hdr[2:6], uint32(len(body))) // #nosec G115 -- DICOM PDU length bounded well within uint32
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
@@ -256,7 +256,7 @@ func encodeAssociateBody(a AssociatePDU, isAC bool) []byte {
 			continue
 		}
 		var rb bytes.Buffer
-		_ = binary.Write(&rb, binary.BigEndian, uint16(len(rs.SOPClassUID)))
+		_ = binary.Write(&rb, binary.BigEndian, uint16(len(rs.SOPClassUID))) // #nosec G115 -- DICOM SOP class UID length bounded well within uint16
 		rb.WriteString(rs.SOPClassUID)
 		var scu, scp byte
 		if rs.SCURole {
@@ -385,7 +385,7 @@ func decodePDataBody(b []byte) ([]PDV, error) {
 func writeVarItem(buf *bytes.Buffer, itemType byte, payload []byte) {
 	buf.WriteByte(itemType)
 	buf.WriteByte(0)
-	_ = binary.Write(buf, binary.BigEndian, uint16(len(payload)))
+	_ = binary.Write(buf, binary.BigEndian, uint16(len(payload))) // #nosec G115 -- DICOM sub-item length bounded well within uint16
 	buf.Write(payload)
 }
 

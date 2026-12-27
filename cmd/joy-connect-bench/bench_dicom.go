@@ -242,7 +242,7 @@ func newSyntheticDICOMStream(pixelBytes int64) *syntheticDICOMStream {
 	writeBenchTag(&meta, 0x0002, 0x0003, "UI", padBenchEven([]byte("1.2.840.999.1000.1"), 0x00))
 	writeBenchTag(&meta, 0x0002, 0x0010, "UI", padBenchEven([]byte("1.2.840.10008.1.2.1"), 0x00))
 	var gl [4]byte
-	binary.LittleEndian.PutUint32(gl[:], uint32(meta.Len()))
+	binary.LittleEndian.PutUint32(gl[:], uint32(meta.Len())) // #nosec G115 -- benchmark DICOM fixture lengths fit in wire types
 	writeBenchTag(&hdr, 0x0002, 0x0000, "UL", gl[:])
 	hdr.Write(meta.Bytes())
 
@@ -256,7 +256,7 @@ func newSyntheticDICOMStream(pixelBytes int64) *syntheticDICOMStream {
 		writeBenchLongHdr(&hdr, 0x7FE0, 0x0010, "OB", 0xFFFFFFFF)
 		writeBenchDelim(&hdr, 0xE000, 0) // empty Basic Offset Table
 	} else {
-		writeBenchLongHdr(&hdr, 0x7FE0, 0x0010, "OB", uint32(pixelBytes))
+		writeBenchLongHdr(&hdr, 0x7FE0, 0x0010, "OB", uint32(pixelBytes)) // #nosec G115 -- benchmark DICOM fixture lengths fit in wire types
 	}
 
 	return &syntheticDICOMStream{
@@ -360,13 +360,13 @@ func writeBenchDelim(w *bytes.Buffer, elem uint16, l uint32) {
 
 func writeBenchTag(w *bytes.Buffer, g, e uint16, vr string, val []byte) {
 	if vr == "OB" || vr == "OW" || vr == "UN" {
-		writeBenchLongHdr(w, g, e, vr, uint32(len(val)))
+		writeBenchLongHdr(w, g, e, vr, uint32(len(val))) // #nosec G115 -- benchmark DICOM fixture lengths fit in wire types
 	} else {
 		var h [8]byte
 		binary.LittleEndian.PutUint16(h[0:2], g)
 		binary.LittleEndian.PutUint16(h[2:4], e)
 		h[4], h[5] = vr[0], vr[1]
-		binary.LittleEndian.PutUint16(h[6:8], uint16(len(val)))
+		binary.LittleEndian.PutUint16(h[6:8], uint16(len(val))) // #nosec G115 -- benchmark DICOM fixture lengths fit in wire types
 		w.Write(h[:])
 	}
 	w.Write(val)

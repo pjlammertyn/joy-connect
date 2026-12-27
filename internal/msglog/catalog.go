@@ -305,7 +305,7 @@ func deleteLiveMessagesTx(ctx context.Context, tx *sql.Tx, flowID string, msgIDs
 			args = append(args, id)
 		}
 		for _, tbl := range tables {
-			q := "DELETE FROM " + tbl + " WHERE flow_id=? AND message_id IN (" + ph + ")"
+			q := "DELETE FROM " + tbl + " WHERE flow_id=? AND message_id IN (" + ph + ")" // #nosec G202 -- table name is from a fixed allowlist slice and placeholders are '?'
 			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 				return err
 			}
@@ -363,9 +363,9 @@ func (c *Catalog) listFiles(ctx context.Context, flowID, stateFilter string) ([]
 		); err != nil {
 			return nil, err
 		}
-		fi.StatusMask = uint32(mask)
+		fi.StatusMask = uint32(mask) // #nosec G115 -- SQLite stores non-negative uint32 bitmask/key ID as int64
 		fi.HasErrors = hasErr != 0
-		fi.EncKeyID = uint32(encKid)
+		fi.EncKeyID = uint32(encKid) // #nosec G115 -- SQLite stores non-negative uint32 bitmask/key ID as int64
 		fi.ContentPurged = contentPurged != 0
 		if c.dataDir != "" {
 			cand := filepath.Join(c.dataDir, filepath.FromSlash(fi.Path))
@@ -568,6 +568,12 @@ func (c *Catalog) RecoverOrphans(ctx context.Context, rdr Reader, trigramStages 
 		knownPaths[filepath.ToSlash(f.Path)] = struct{}{}
 	}
 
+	root, rootErr := os.OpenRoot(c.dataDir)
+	if rootErr != nil {
+		return 0, 0, 0, rootErr
+	}
+	defer func() { _ = root.Close() }()
+
 	err = filepath.WalkDir(c.dataDir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -576,8 +582,8 @@ func (c *Catalog) RecoverOrphans(ctx context.Context, rdr Reader, trigramStages 
 			return nil
 		}
 		if strings.HasSuffix(d.Name(), ".tmp") {
-			if contained, cErr := ensureContainedPath(c.dataDir, path); cErr == nil {
-				_ = os.Remove(contained)
+			if rel, rErr := filepath.Rel(c.dataDir, path); rErr == nil {
+				_ = root.Remove(rel)
 				removedTmp++
 			}
 			return nil
@@ -601,10 +607,8 @@ func (c *Catalog) RecoverOrphans(ctx context.Context, rdr Reader, trigramStages 
 		}
 		info, msgIDs, inspectErr := InspectParquetFile(ctx, rdr, c.dataDir, relSlash, trigramStages)
 		if inspectErr != nil {
-			if contained, cErr := ensureContainedPath(c.dataDir, path); cErr == nil {
-				_ = os.Remove(contained)
-				removedCorrupt++
-			}
+			_ = root.Remove(rel)
+			removedCorrupt++
 			return nil
 		}
 		if regErr := c.RegisterFileAndDeleteLive(ctx, info, msgIDs); regErr != nil {

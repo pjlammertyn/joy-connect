@@ -322,7 +322,7 @@ func parseDocLicenses(content string) map[string]string {
 }
 
 func parseWebLockComponents(lockPath string) ([]BOMComponent, error) {
-	raw, err := os.ReadFile(lockPath)
+	raw, err := os.ReadFile(lockPath) // #nosec G304 -- CLI build-tool lockfile path
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +388,7 @@ func splitLicenses(raw string) []BOMLicenseRef {
 }
 
 func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- CLI build-tool artifact path
 	if err != nil {
 		return "", err
 	}

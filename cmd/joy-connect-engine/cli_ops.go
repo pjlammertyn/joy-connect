@@ -159,7 +159,7 @@ func runFlowImport(args []string, stdout, stderr io.Writer, opts runOptions) int
 		fmt.Fprintf(stderr, "resolve flow file: %v\n", err)
 		return 1
 	}
-	raw, err := os.ReadFile(absFile)
+	raw, err := os.ReadFile(absFile) // #nosec G304 -- operator-provided CLI path
 	if err != nil {
 		fmt.Fprintf(stderr, "read flow YAML: %v\n", err)
 		return 1
@@ -396,10 +396,14 @@ func runStorageVerifyImpl(cat *msglog.Catalog, codec *msglog.ParquetCodec, flowI
 
 	scanRoot := cat.DataDir()
 	if flowID != "" {
+		if strings.ContainsAny(flowID, "/\\") || flowID == "." || flowID == ".." {
+			fmt.Fprintf(stderr, "invalid flow id %q\n", flowID)
+			return 1
+		}
 		scanRoot = filepath.Join(scanRoot, "flow_id="+flowID)
 	}
-	if _, statErr := os.Stat(scanRoot); statErr == nil {
-		_ = filepath.WalkDir(scanRoot, func(path string, d os.DirEntry, wErr error) error {
+	if _, statErr := os.Stat(scanRoot); statErr == nil { // #nosec G703 -- flowID validated as single path segment under dataDir
+		_ = filepath.WalkDir(scanRoot, func(path string, d os.DirEntry, wErr error) error { // #nosec G703 -- flowID validated as single path segment under dataDir
 			if wErr != nil || d.IsDir() {
 				return nil
 			}
@@ -1023,7 +1027,7 @@ func finalizeBackupFile(absOut, logicalName, stagePath string, encrypt bool, key
 		return hashFileEntry(logicalName, stagePath)
 	}
 	defer func() { _ = os.Remove(stagePath) }()
-	plain, err := os.ReadFile(stagePath)
+	plain, err := os.ReadFile(stagePath) // #nosec G304 -- internal backup staging path
 	if err != nil {
 		return backupFileEntry{}, err
 	}
@@ -1048,14 +1052,16 @@ func finalizeBackupFile(absOut, logicalName, stagePath string, encrypt bool, key
 }
 
 func copyImmutableTreeToBackup(srcRoot, prefix, requiredExt, absOut string, encrypt bool, key []byte) ([]backupFileEntry, error) {
-	if _, err := os.Stat(srcRoot); err != nil {
+	root, err := os.OpenRoot(srcRoot)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	defer func() { _ = root.Close() }()
 	var out []backupFileEntry
-	err := filepath.WalkDir(srcRoot, func(path string, d os.DirEntry, wErr error) error {
+	err = filepath.WalkDir(srcRoot, func(path string, d os.DirEntry, wErr error) error {
 		if wErr != nil || d.IsDir() {
 			return wErr
 		}
@@ -1070,7 +1076,7 @@ func copyImmutableTreeToBackup(srcRoot, prefix, requiredExt, absOut string, encr
 			return err
 		}
 		logical := filepath.ToSlash(filepath.Join(prefix, rel))
-		plain, err := os.ReadFile(path)
+		plain, err := root.ReadFile(rel)
 		if err != nil {
 			return err
 		}
@@ -1111,7 +1117,7 @@ func loadRaw32Key(filePath, envVar string, lookup config.EnvLookup) ([]byte, err
 		if err := checkFilePermissions(filePath, false); err != nil {
 			return nil, err
 		}
-		b, err := os.ReadFile(filePath)
+		b, err := os.ReadFile(filePath) // #nosec G304 -- operator-provided CLI path
 		if err != nil {
 			return nil, err
 		}

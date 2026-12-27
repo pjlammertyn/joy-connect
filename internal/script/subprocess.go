@@ -335,7 +335,7 @@ func newSubprocessSandbox(opts EngineOptions, e *Engine) (*subprocessSandbox, er
 }
 
 func (s *subprocessSandbox) spawnWorker() (*subprocWorker, error) {
-	cmd := exec.Command(s.binary, "script-worker")
+	cmd := exec.Command(s.binary, "script-worker") // #nosec G204 -- re-execs own binary path with fixed script-worker subcommand
 	// Stripped environment for zero ambient secret/credential leakage.
 	if s.engine.opts.MaxMemoryMB > 0 {
 		cmd.Env = []string{fmt.Sprintf("GOMEMLIMIT=%dMiB", s.engine.opts.MaxMemoryMB)}

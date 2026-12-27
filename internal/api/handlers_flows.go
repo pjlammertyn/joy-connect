@@ -481,10 +481,11 @@ func RegisterFlowRoutes(reg *Registry, deps FlowRouteDeps) error {
 					return
 				}
 				w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
 				w.Header().Set("ETag", FormatETag(f.Revision))
 				w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", f.Name+".yaml"))
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(yml)
+				_, _ = w.Write(yml) // #nosec G705 -- YAML attachment export with application/yaml Content-Type and nosniff
 			}),
 		},
 		{

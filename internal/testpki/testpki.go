@@ -133,16 +133,16 @@ func (p *PKI) WriteFiles(dir string) (Files, error) {
 		ClientCertFile: filepath.Join(dir, "client.crt"),
 		ClientKeyFile:  filepath.Join(dir, "client.key"),
 	}
-	if err := os.WriteFile(f.CAFile, p.CA.CertPEM, 0o644); err != nil {
+	if err := os.WriteFile(f.CAFile, p.CA.CertPEM, 0o600); err != nil {
 		return f, err
 	}
-	if err := os.WriteFile(f.ServerCertFile, p.Server.CertPEM, 0o644); err != nil {
+	if err := os.WriteFile(f.ServerCertFile, p.Server.CertPEM, 0o600); err != nil {
 		return f, err
 	}
 	if err := os.WriteFile(f.ServerKeyFile, p.Server.KeyPEM, 0o600); err != nil {
 		return f, err
 	}
-	if err := os.WriteFile(f.ClientCertFile, p.Client1.CertPEM, 0o644); err != nil {
+	if err := os.WriteFile(f.ClientCertFile, p.Client1.CertPEM, 0o600); err != nil {
 		return f, err
 	}
 	if err := os.WriteFile(f.ClientKeyFile, p.Client1.KeyPEM, 0o600); err != nil {

@@ -478,7 +478,7 @@ func (c *Coordinator) StartHeartbeat(ctx context.Context, metricsFn func() strin
 	hbCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go func() {
+	go func() { // #nosec G118 -- shutdown heartbeat uses bounded detached context after hbCtx cancellation
 		defer wg.Done()
 		readMetrics := func() string {
 			if metricsFn != nil {
@@ -492,7 +492,7 @@ func (c *Coordinator) StartHeartbeat(ctx context.Context, metricsFn func() strin
 		for {
 			select {
 			case <-hbCtx.Done():
-				stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(hbCtx), 2*time.Second)
 				_ = c.Heartbeat(stopCtx, "stopped", readMetrics())
 				stopCancel()
 				return

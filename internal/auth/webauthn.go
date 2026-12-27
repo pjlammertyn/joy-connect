@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -812,6 +813,9 @@ func scanWebAuthnCred(r rowScanner) (storedWebAuthnCred, error) {
 		&signCnt, &transportsJSON, &bElig, &bState, &disc, &cloneW, &crNs, &lastNs,
 	); err != nil {
 		return storedWebAuthnCred{}, err
+	}
+	if signCnt < 0 || signCnt > math.MaxUint32 {
+		return storedWebAuthnCred{}, fmt.Errorf("invalid webauthn sign_count %d", signCnt)
 	}
 	c.signCount = uint32(signCnt)
 	c.backupEligible = bElig != 0

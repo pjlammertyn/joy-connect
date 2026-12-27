@@ -161,7 +161,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		stopCh:    make(chan struct{}),
 		workerEnd: make(chan struct{}),
 	}
-	go s.asyncLoop()
+	go s.asyncLoop() // #nosec G118 -- background store flush worker intentionally outlives Open ctx and stops on Close
 	return s, nil
 }
 

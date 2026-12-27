@@ -770,7 +770,7 @@ func buildHostKeyCallback(ctx context.Context, cfg Config, secrets SecretResolve
 		if !cfg.IUnderstand {
 			return nil, fmt.Errorf("%w: host_key_verification=insecure requires i_understand=true", ErrHostKey)
 		}
-		return ssh.InsecureIgnoreHostKey(), nil
+		return ssh.InsecureIgnoreHostKey(), nil // #nosec G106 -- explicit opt-in InsecureHostKey requires IUnderstand: true
 
 	case "pinned":
 		pinned := strings.TrimSpace(cfg.PinnedFingerprint)
@@ -848,7 +848,7 @@ func makeTOFUCallback(tofuFile string, autoAccept bool) ssh.HostKeyCallback {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("%w: create tofu dir: %v", ErrHostKey, err)
 		}
-		data, err := os.ReadFile(tofuFile)
+		data, err := os.ReadFile(tofuFile) // #nosec G304 -- operator-configured SFTP TOFU known_hosts file
 		if err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
 				fields := strings.Fields(strings.TrimSpace(line))

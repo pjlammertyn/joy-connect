@@ -261,13 +261,16 @@ func DeterministicUID(secret []byte, oldUID string) string {
 }
 
 func deterministicDateOffset(secret []byte, patientID string, maxDays int) int {
+	if maxDays <= 0 {
+		return 0
+	}
 	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write([]byte("dicom-date-shift:"))
 	_, _ = mac.Write([]byte(strings.TrimSpace(patientID)))
 	sum := mac.Sum(nil)
 	v := binary.BigEndian.Uint64(sum[:8])
-	span := uint64(2*maxDays + 1)
-	return int(v%span) - maxDays
+	span := uint64(2*maxDays + 1) // #nosec G115 -- maxDays > 0 checked above
+	return int(v%span) - maxDays  // #nosec G115 -- v%span < 2*maxDays+1 fits in int
 }
 
 func resolvePseudonym(secret []byte, patientID string, lookup map[string]string) string {

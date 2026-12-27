@@ -7,9 +7,9 @@ package script
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/md5"
+	"crypto/md5" // #nosec G501 -- user-facing script hash.md5 helper
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- user-facing script hash.sha1 helper
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -1772,11 +1772,11 @@ func (e *Engine) installJSModules(vm *goja.Runtime, lim Limits) {
 		return vm.ToValue(string(sum[:]))
 	})
 	_ = hashMod.Set("sha1", func(call goja.FunctionCall) goja.Value {
-		sum := sha1.Sum([]byte(call.Argument(0).String()))
+		sum := sha1.Sum([]byte(call.Argument(0).String())) // #nosec G401 -- script-exposed hash.sha1 compatibility helper
 		return vm.ToValue(hex.EncodeToString(sum[:]))
 	})
 	_ = hashMod.Set("md5", func(call goja.FunctionCall) goja.Value {
-		sum := md5.Sum([]byte(call.Argument(0).String()))
+		sum := md5.Sum([]byte(call.Argument(0).String())) // #nosec G401 -- script-exposed hash.md5 compatibility helper
 		return vm.ToValue(hex.EncodeToString(sum[:]))
 	})
 	_ = hashMod.Set("hmac_sha256", func(call goja.FunctionCall) goja.Value {
@@ -1798,13 +1798,10 @@ func (e *Engine) installJSModules(vm *goja.Runtime, lim Limits) {
 	_ = uuidMod.Set("v7", func(goja.FunctionCall) goja.Value {
 		var b [16]byte
 		_, _ = rand.Read(b[:])
-		ms := uint64(nowFn().UnixMilli())
-		b[0] = byte(ms >> 40)
-		b[1] = byte(ms >> 32)
-		b[2] = byte(ms >> 24)
-		b[3] = byte(ms >> 16)
-		b[4] = byte(ms >> 8)
-		b[5] = byte(ms)
+		ms := uint64(max(0, nowFn().UnixMilli()))
+		var ts [8]byte
+		binary.BigEndian.PutUint64(ts[:], ms)
+		copy(b[0:6], ts[2:8])
 		b[6] = (b[6] & 0x0f) | 0x70
 		b[8] = (b[8] & 0x3f) | 0x80
 		return vm.ToValue(formatUUID(b))

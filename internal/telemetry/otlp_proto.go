@@ -95,7 +95,7 @@ func encodeSpanProto(sp *spanRecord) []byte {
 	}
 	b = appendStringField(b, 5, sp.Name)
 	if sp.Kind != 0 {
-		b = appendVarintField(b, 6, uint64(sp.Kind))
+		b = appendVarintField(b, 6, uint64(sp.Kind)) // #nosec G115 -- protobuf int32 varint encoding uses two's complement uint64
 	}
 	b = appendFixed64Field(b, 7, sp.StartUnixNs)
 	b = appendFixed64Field(b, 8, sp.EndUnixNs)
@@ -108,7 +108,7 @@ func encodeSpanProto(sp *spanRecord) []byte {
 			st = appendStringField(st, 2, msg)
 		}
 		if sp.StatusCode != 0 {
-			st = appendVarintField(st, 3, uint64(sp.StatusCode))
+			st = appendVarintField(st, 3, uint64(sp.StatusCode)) // #nosec G115 -- protobuf int32 varint encoding uses two's complement uint64
 		}
 		b = appendMessageField(b, 15, st)
 	}
@@ -252,9 +252,9 @@ func encodeKeyValueProto(a Attribute) []byte {
 		}
 		val = appendVarintField(val, 2, v)
 	case int64:
-		val = appendVarintField(val, 3, uint64(tv))
+		val = appendVarintField(val, 3, uint64(tv)) // #nosec G115 -- protobuf int64 varint encoding uses two's complement uint64
 	case int:
-		val = appendVarintField(val, 3, uint64(tv))
+		val = appendVarintField(val, 3, uint64(tv)) // #nosec G115 -- protobuf int64 varint encoding uses two's complement uint64
 	case float64:
 		val = appendFixed64Field(val, 4, math.Float64bits(tv))
 	default:

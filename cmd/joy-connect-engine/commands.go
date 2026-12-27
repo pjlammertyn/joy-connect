@@ -1205,7 +1205,7 @@ func resolvePostgresDSN(pg config.PostgresConfig, lookup config.EnvLookup) (stri
 		if err := checkFilePermissions(fpath, false); err != nil {
 			return "", fmt.Errorf("postgres dsn_file check failed: %w", err)
 		}
-		f, err := os.Open(fpath)
+		f, err := os.Open(fpath) // #nosec G304 -- operator-specified CLI backup/export path
 		if err != nil {
 			return "", fmt.Errorf("open postgres dsn_file: %w", err)
 		}
@@ -1255,7 +1255,7 @@ func openControlPlane(ctx context.Context, cfg *config.EngineConfig, opts runOpt
 		})
 	}
 	p := resolvedControlPlanePath(cfg)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil { // #nosec G703 -- operator-configured database directory
 		return nil, err
 	}
 	dur := sqlite.Durability(strings.TrimSpace(cfg.Storage.SQLite.Durability))
@@ -1282,7 +1282,7 @@ func openAuditStore(ctx context.Context, cfg *config.EngineConfig, opts runOptio
 		})
 	}
 	p := resolvedAuditPath(cfg)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil { // #nosec G703 -- operator-configured database directory
 		return nil, err
 	}
 	dur := sqlite.Durability(strings.TrimSpace(cfg.Storage.SQLite.Durability))
@@ -1297,7 +1297,7 @@ func openAuditStore(ctx context.Context, cfg *config.EngineConfig, opts runOptio
 }
 
 func hashFileEntry(name, fullPath string) (backupFileEntry, error) {
-	f, err := os.Open(fullPath)
+	f, err := os.Open(fullPath) // #nosec G304 -- operator-specified CLI backup/export path
 	if err != nil {
 		return backupFileEntry{}, err
 	}

@@ -6,11 +6,12 @@ import (
 	"bytes"
 	"container/list"
 	"crypto/hmac"
-	"crypto/md5"
+	"crypto/md5" // #nosec G501 -- user-facing script hash.md5 helper
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- user-facing script hash.sha1 helper
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	stdjson "encoding/json"
 	"errors"
@@ -1109,7 +1110,12 @@ func installUTF8Module(L *lua.LState, g *lua.LTable, lim Limits) {
 		var b strings.Builder
 		n := L.GetTop()
 		for i := 1; i <= n; i++ {
-			b.WriteRune(rune(L.CheckInt(i)))
+			cp := L.CheckInt(i)
+			if cp < 0 || cp > utf8.MaxRune {
+				b.WriteRune(utf8.RuneError)
+			} else {
+				b.WriteRune(rune(cp))
+			}
 		}
 		L.Push(lua.LString(b.String()))
 		return 1
@@ -1203,12 +1209,12 @@ func installEncodingHashUUIDModules(L *lua.LState, g *lua.LTable, lim Limits) {
 		return 1
 	}))
 	hMod.RawSetString("sha1", L.NewFunction(func(L *lua.LState) int {
-		sum := sha1.Sum([]byte(L.CheckString(1)))
+		sum := sha1.Sum([]byte(L.CheckString(1))) // #nosec G401 -- script-exposed hash.sha1 compatibility helper
 		L.Push(lua.LString(hex.EncodeToString(sum[:])))
 		return 1
 	}))
 	hMod.RawSetString("md5", L.NewFunction(func(L *lua.LState) int {
-		sum := md5.Sum([]byte(L.CheckString(1)))
+		sum := md5.Sum([]byte(L.CheckString(1))) // #nosec G401 -- script-exposed hash.md5 compatibility helper
 		L.Push(lua.LString(hex.EncodeToString(sum[:])))
 		return 1
 	}))
@@ -1232,13 +1238,10 @@ func installEncodingHashUUIDModules(L *lua.LState, g *lua.LTable, lim Limits) {
 	uMod.RawSetString("v7", L.NewFunction(func(L *lua.LState) int {
 		var b [16]byte
 		_, _ = rand.Read(b[:])
-		ms := uint64(time.Now().UnixMilli())
-		b[0] = byte(ms >> 40)
-		b[1] = byte(ms >> 32)
-		b[2] = byte(ms >> 24)
-		b[3] = byte(ms >> 16)
-		b[4] = byte(ms >> 8)
-		b[5] = byte(ms)
+		ms := uint64(max(0, time.Now().UnixMilli()))
+		var ts [8]byte
+		binary.BigEndian.PutUint64(ts[:], ms)
+		copy(b[0:6], ts[2:8])
 		b[6] = (b[6] & 0x0f) | 0x70
 		b[8] = (b[8] & 0x3f) | 0x80
 		L.Push(lua.LString(formatUUID(b)))

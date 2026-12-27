@@ -47,7 +47,7 @@ func LoadEngine(path string, getenv EnvLookup) (*EngineConfig, error) {
 	path = resolveConfigPath(path, EnvEngineConfigPath, getenv)
 	var data []byte
 	if path != "" {
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(path) // #nosec G304 -- operator-configured config file path
 		if err != nil {
 			return nil, errs.Wrap(errs.KindBadRequest, "config_read_failed", fmt.Sprintf("read config %q", path), err)
 		}
@@ -83,7 +83,7 @@ func LoadBFF(app, path string, getenv EnvLookup) (*BFFConfig, error) {
 	path = resolveConfigPath(path, envKey, getenv)
 	var data []byte
 	if path != "" {
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(path) // #nosec G304 -- operator-configured config file path
 		if err != nil {
 			return nil, errs.Wrap(errs.KindBadRequest, "config_read_failed", fmt.Sprintf("read config %q", path), err)
 		}
@@ -119,7 +119,7 @@ func LoadProxy(path string, getenv EnvLookup) (*ProxyConfig, error) {
 	path = resolveConfigPath(path, EnvProxyConfigPath, getenv)
 	var data []byte
 	if path != "" {
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(path) // #nosec G304 -- operator-configured config file path
 		if err != nil {
 			return nil, errs.Wrap(errs.KindBadRequest, "config_read_failed", fmt.Sprintf("read config %q", path), err)
 		}

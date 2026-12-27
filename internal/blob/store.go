@@ -203,7 +203,7 @@ func (s *Store) Put(ctx context.Context, r io.Reader, opts PutOptions) (Ref, *Le
 		return Ref{}, nil, errs.Wrap(errs.KindInternal, "blob.id_failed", "generate temp id", err)
 	}
 	tmpPath := filepath.Join(s.root, "blobs", "tmp", leaseID.String()+".part")
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600) // #nosec G304 -- internal UUID-named temp path under store root
 	if err != nil {
 		return Ref{}, nil, errs.Wrap(errs.KindInternal, "blob.tmp_create", "create temp blob file", err)
 	}
@@ -328,7 +328,7 @@ func (s *Store) Open(ctx context.Context, ref Ref) (io.ReadSeekCloser, error) {
 		return nil, errs.Wrap(errs.KindInternal, "blob.stat_failed", "query blob encryption metadata", dbErr)
 	}
 
-	f, err := os.Open(p)
+	f, err := os.Open(p) // #nosec G304 -- content-addressed path validated by store
 	if err != nil {
 		if os.IsNotExist(err) {
 			s.mu.Lock()
@@ -398,7 +398,7 @@ func (s *Store) Stat(ctx context.Context, ref Ref) (Info, error) {
 		Ref:         Ref{SHA256: ref.SHA256, Size: sizeBytes, Type: mediaType},
 		CreatedAtNs: createdNs,
 		Encrypted:   encKeyID > 0,
-		KeyID:       uint32(encKeyID),
+		KeyID:       uint32(encKeyID), // #nosec G115 -- SQLite stores uint32 encryption key ID as int64
 		RefCount:    refCount,
 	}, nil
 }
@@ -787,9 +787,9 @@ func (s *Store) streamEncryptToFile(ctx context.Context, dst *os.File, src io.Re
 	copy(hdr[0:8], encMagic)
 	binary.BigEndian.PutUint32(hdr[8:12], mk.ID)
 	copy(hdr[12:24], fileNonce)
-	binary.BigEndian.PutUint16(hdr[24:26], uint16(len(wrappedDEK)))
+	binary.BigEndian.PutUint16(hdr[24:26], uint16(len(wrappedDEK))) // #nosec G115 -- fixed-size AES-GCM wrapped DEK slot (<= 72 bytes)
 	copy(hdr[26:98], wrappedDEK)
-	binary.BigEndian.PutUint16(hdr[98:100], uint16(len(sealedMeta)))
+	binary.BigEndian.PutUint16(hdr[98:100], uint16(len(sealedMeta))) // #nosec G115 -- fixed-size AES-GCM metadata slot (<= 76 bytes)
 	copy(hdr[100:176], sealedMeta)
 
 	if _, err := dst.WriteAt(hdr[:], 0); err != nil {
@@ -910,7 +910,10 @@ func (e *encryptedReadSeeker) loadChunk(idx int64) error {
 	if _, err := io.ReadFull(e.f, ctBuf); err != nil {
 		return err
 	}
-	uidx := uint64(idx)
+	if idx < 0 {
+		return errs.New(errs.KindInternal, "blob.invalid_chunk_index", "negative chunk index")
+	}
+	uidx := uint64(idx) // #nosec G115 -- idx >= 0 checked above
 	plain, err := e.gcm.Open(nil, chunkNonce(e.fileNonce, uidx), ctBuf, chunkAAD(uidx, e.fileNonce))
 	if err != nil {
 		return errs.Wrap(errs.KindInternal, "blob.chunk_decrypt_failed", "decrypt blob chunk", err)

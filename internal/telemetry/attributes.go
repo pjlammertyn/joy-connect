@@ -4,6 +4,7 @@ package telemetry
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 )
@@ -170,6 +171,9 @@ func normalizeAttrVal(v any) any {
 	case int64:
 		return tv
 	case uint64:
+		if tv > math.MaxInt64 {
+			return math.MaxInt64
+		}
 		return int64(tv)
 	case float32:
 		return float64(tv)

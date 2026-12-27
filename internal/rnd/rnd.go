@@ -66,9 +66,9 @@ type Seeded struct {
 
 // NewSeeded returns a deterministic Source seeded with seed.
 func NewSeeded(seed int64) *Seeded {
-	s := uint64(seed)
+	s := uint64(seed) // #nosec G115 -- bit-preserving seed conversion for deterministic PRNG
 	return &Seeded{
-		rng: randv2.New(randv2.NewPCG(s, s^0x9e3779b97f4a7c15)),
+		rng: randv2.New(randv2.NewPCG(s, s^0x9e3779b97f4a7c15)), // #nosec G404 -- Seeded is an explicitly non-cryptographic deterministic PRNG for tests/simulations
 	}
 }
 

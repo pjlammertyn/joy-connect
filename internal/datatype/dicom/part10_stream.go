@@ -218,7 +218,7 @@ func WritePart10Streaming(ctx context.Context, w io.Writer, doc *Document, blobS
 	writeStreamElementBytes(&metaBuf, 0x0002, 0x0013, "SH", padTextValue("JOY_CONNECT_1"))
 
 	var lenBytes [4]byte
-	binary.LittleEndian.PutUint32(lenBytes[:], uint32(metaBuf.Len()))
+	binary.LittleEndian.PutUint32(lenBytes[:], uint32(metaBuf.Len())) // #nosec G115 -- DICOM wire-format element length encoding
 	if err := writeStreamElementBytes(bw, 0x0002, 0x0000, "UL", lenBytes[:]); err != nil {
 		return err
 	}
@@ -597,7 +597,7 @@ func writeExplicitTagHeader(w io.Writer, grp, elem uint16, vr string, length uin
 	binary.LittleEndian.PutUint16(hdr[2:4], elem)
 	hdr[4] = vr[0]
 	hdr[5] = vr[1]
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(length))
+	binary.LittleEndian.PutUint16(hdr[6:8], uint16(length)) // #nosec G115 -- DICOM wire-format short-VR element length encoding
 	_, err := w.Write(hdr[:])
 	return err
 }
@@ -655,7 +655,7 @@ func writeBulkElementStreaming(
 			if needPad {
 				paddedFrag++
 			}
-			if err := writeDelimiterTag(w, 0xE000, uint32(paddedFrag)); err != nil {
+			if err := writeDelimiterTag(w, 0xE000, uint32(paddedFrag)); err != nil { // #nosec G115 -- DICOM wire-format fragment length encoding
 				return err
 			}
 			if err := copyExactChunked(w, rc, frag, copyBuf); err != nil {
@@ -676,7 +676,7 @@ func writeBulkElementStreaming(
 	if needPad {
 		paddedLen++
 	}
-	if err := writeExplicitTagHeader(w, grp, elem, vr, uint32(paddedLen)); err != nil {
+	if err := writeExplicitTagHeader(w, grp, elem, vr, uint32(paddedLen)); err != nil { // #nosec G115 -- DICOM wire-format element length encoding
 		return err
 	}
 	if err := copyExactChunked(w, rc, size, copyBuf); err != nil {
@@ -721,7 +721,7 @@ func encodeElementValueBytes(vr string, ej *ElementJSON) ([]byte, error) {
 		for _, v := range ej.Value {
 			if n, ok := parseElemInt(v); ok {
 				var b [2]byte
-				binary.LittleEndian.PutUint16(b[:], uint16(n))
+				binary.LittleEndian.PutUint16(b[:], uint16(n)) // #nosec G115 -- DICOM US value encoding
 				out = append(out, b[:]...)
 			}
 		}
@@ -731,7 +731,7 @@ func encodeElementValueBytes(vr string, ej *ElementJSON) ([]byte, error) {
 		for _, v := range ej.Value {
 			if n, ok := parseElemInt(v); ok {
 				var b [2]byte
-				binary.LittleEndian.PutUint16(b[:], uint16(int16(n)))
+				binary.LittleEndian.PutUint16(b[:], uint16(int16(n))) // #nosec G115 -- DICOM SS value encoding
 				out = append(out, b[:]...)
 			}
 		}
@@ -741,7 +741,7 @@ func encodeElementValueBytes(vr string, ej *ElementJSON) ([]byte, error) {
 		for _, v := range ej.Value {
 			if n, ok := parseElemInt(v); ok {
 				var b [4]byte
-				binary.LittleEndian.PutUint32(b[:], uint32(n))
+				binary.LittleEndian.PutUint32(b[:], uint32(n)) // #nosec G115 -- DICOM UL value encoding
 				out = append(out, b[:]...)
 			}
 		}
@@ -751,7 +751,7 @@ func encodeElementValueBytes(vr string, ej *ElementJSON) ([]byte, error) {
 		for _, v := range ej.Value {
 			if n, ok := parseElemInt(v); ok {
 				var b [4]byte
-				binary.LittleEndian.PutUint32(b[:], uint32(int32(n)))
+				binary.LittleEndian.PutUint32(b[:], uint32(int32(n))) // #nosec G115 -- DICOM SL value encoding
 				out = append(out, b[:]...)
 			}
 		}

@@ -893,7 +893,7 @@ func parseBinaryElementsDepth(b []byte, implicit bool, dst map[string]*dicomdt.E
 				return int(pos), err
 			}
 			dst[tHex] = &dicomdt.ElementJSON{VR: "SQ", Value: items}
-			pos = uint64(nextPos)
+			pos = uint64(nextPos) // #nosec G115 -- slice offset bounded within len(b)
 			continue
 		}
 		if vlen == 0xFFFFFFFF || uint64(vlen) > total-pos {
@@ -930,11 +930,11 @@ func parseBinarySQDepth(b []byte, start int, sqLen uint32, implicit bool, depth 
 	if depth > maxDICOMRecursionDepth {
 		return nil, start, fmt.Errorf("DICOM sequence recursion depth exceeds %d", maxDICOMRecursionDepth)
 	}
-	pos := uint64(start)
+	pos := uint64(start) // #nosec G115 -- slice offset bounded within len(b)
 	end := uint64(len(b))
 	if sqLen != 0xFFFFFFFF {
 		if uint64(sqLen) > end-pos {
-			return nil, int(pos), fmt.Errorf("truncated SQ length %d", sqLen)
+			return nil, int(pos), fmt.Errorf("truncated SQ length %d", sqLen) // #nosec G115 -- slice offset bounded within len(b)
 		}
 		end = pos + uint64(sqLen)
 	}
@@ -945,7 +945,7 @@ func parseBinarySQDepth(b []byte, start int, sqLen uint32, implicit bool, depth 
 		ilen := binary.LittleEndian.Uint32(b[pos+4 : pos+8])
 		pos += 8
 		if g == 0xFFFE && e == 0xE0DD {
-			return items, int(pos), nil
+			return items, int(pos), nil // #nosec G115 -- slice offset bounded within len(b)
 		}
 		if g != 0xFFFE || e != 0xE000 {
 			break
@@ -953,14 +953,14 @@ func parseBinarySQDepth(b []byte, start int, sqLen uint32, implicit bool, depth 
 		itemEnd := end
 		if ilen != 0xFFFFFFFF {
 			if uint64(ilen) > end-pos {
-				return nil, int(pos), fmt.Errorf("truncated SQ item length %d", ilen)
+				return nil, int(pos), fmt.Errorf("truncated SQ item length %d", ilen) // #nosec G115 -- slice offset bounded within len(b)
 			}
 			itemEnd = pos + uint64(ilen)
 		}
 		subElems := make(map[string]*dicomdt.ElementJSON)
 		consumed, err := parseBinaryElementsDepth(b[pos:itemEnd], implicit, subElems, depth+1)
 		if err != nil {
-			return nil, int(pos), err
+			return nil, int(pos), err // #nosec G115 -- slice offset bounded within len(b)
 		}
 		m := make(map[string]any, len(subElems))
 		for k, v := range subElems {
@@ -971,12 +971,12 @@ func parseBinarySQDepth(b []byte, start int, sqLen uint32, implicit bool, depth 
 			pos = itemEnd
 		} else {
 			if consumed <= 0 {
-				return nil, int(pos), fmt.Errorf("unterminated undefined-length SQ item")
+				return nil, int(pos), fmt.Errorf("unterminated undefined-length SQ item") // #nosec G115 -- slice offset bounded within len(b)
 			}
 			pos += uint64(consumed)
 		}
 	}
-	return items, int(end), nil
+	return items, int(end), nil // #nosec G115 -- slice offset bounded within len(b)
 }
 
 func extractSOPSequence(doc *dicomdt.Document, seqTag string) []SOPRef {
@@ -1096,7 +1096,7 @@ func writeExpTag(w *bytes.Buffer, g, e uint16, vr, val string, pad byte) {
 		binary.LittleEndian.PutUint16(hdr[0:2], g)
 		binary.LittleEndian.PutUint16(hdr[2:4], e)
 		hdr[4], hdr[5] = vr[0], vr[1]
-		binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(raw)))
+		binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(raw))) // #nosec G115 -- DICOM wire-format element length encoding
 		w.Write(hdr[:])
 		w.Write(raw)
 		return
@@ -1105,7 +1105,7 @@ func writeExpTag(w *bytes.Buffer, g, e uint16, vr, val string, pad byte) {
 	binary.LittleEndian.PutUint16(hdr[0:2], g)
 	binary.LittleEndian.PutUint16(hdr[2:4], e)
 	hdr[4], hdr[5] = vr[0], vr[1]
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(raw)))
+	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(raw))) // #nosec G115 -- DICOM wire-format short-VR element length encoding
 	w.Write(hdr[:])
 	w.Write(raw)
 }
@@ -1125,7 +1125,7 @@ func writeExpSQ(w *bytes.Buffer, g, e uint16, items []byte) {
 	binary.LittleEndian.PutUint16(hdr[0:2], g)
 	binary.LittleEndian.PutUint16(hdr[2:4], e)
 	hdr[4], hdr[5] = 'S', 'Q'
-	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(items)))
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(items))) // #nosec G115 -- DICOM wire-format sequence length encoding
 	w.Write(hdr[:])
 	w.Write(items)
 }
@@ -1134,7 +1134,7 @@ func writeSeqItem(w *bytes.Buffer, payload []byte) {
 	var hdr [8]byte
 	binary.LittleEndian.PutUint16(hdr[0:2], 0xFFFE)
 	binary.LittleEndian.PutUint16(hdr[2:4], 0xE000)
-	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(payload))) // #nosec G115 -- DICOM wire-format item length encoding
 	w.Write(hdr[:])
 	w.Write(payload)
 }

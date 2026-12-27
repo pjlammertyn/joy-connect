@@ -39,13 +39,13 @@ type Report struct {
 
 // CheckFiles loads go.mod and docs/dependencies.md from disk and validates them.
 func CheckFiles(goModPath, depsDocPath string, maxDirect int) (*Report, error) {
-	modFile, err := os.Open(goModPath)
+	modFile, err := os.Open(goModPath) // #nosec G304 -- CLI dev-tool input file path
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", goModPath, err)
 	}
 	defer modFile.Close()
 
-	depsFile, err := os.Open(depsDocPath)
+	depsFile, err := os.Open(depsDocPath) // #nosec G304 -- CLI dev-tool input file path
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", depsDocPath, err)
 	}

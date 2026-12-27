@@ -106,18 +106,18 @@ func VerifyPassword(password, encoded string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	computed := argon2.IDKey([]byte(password), salt, parsed.Iterations, parsed.MemoryKiB, parsed.Parallelism, uint32(len(expectedHash)))
+	computed := argon2.IDKey([]byte(password), salt, parsed.Iterations, parsed.MemoryKiB, parsed.Parallelism, parsed.KeyLen)
 	defer secrets.ZeroBytes(computed)
 	return secrets.Equal(computed, expectedHash), nil
 }
 
 // NeedsRehash reports whether encoded uses different Argon2id parameters than target.
 func NeedsRehash(encoded string, target Argon2Params) bool {
-	parsed, _, hash, err := decodePHC(encoded)
+	parsed, _, _, err := decodePHC(encoded)
 	if err != nil {
 		return true
 	}
-	if target.KeyLen > 0 && uint32(len(hash)) != target.KeyLen {
+	if target.KeyLen > 0 && parsed.KeyLen != target.KeyLen {
 		return true
 	}
 	return parsed.MemoryKiB != target.MemoryKiB ||
@@ -194,14 +194,14 @@ func decodePHC(encoded string) (Argon2Params, []byte, []byte, error) {
 	}
 
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil || len(salt) == 0 {
+	if err != nil || len(salt) == 0 || len(salt) > 1024 {
 		return Argon2Params{}, nil, nil, errs.New(errs.KindValidation, "invalid_password_hash", "invalid argon2id salt encoding")
 	}
 	hash, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil || len(hash) == 0 {
+	if err != nil || len(hash) == 0 || len(hash) > 1024 {
 		return Argon2Params{}, nil, nil, errs.New(errs.KindValidation, "invalid_password_hash", "invalid argon2id hash encoding")
 	}
-	params.SaltLen = uint32(len(salt))
-	params.KeyLen = uint32(len(hash))
+	params.SaltLen = uint32(len(salt)) // #nosec G115 -- length bounded to 1..1024
+	params.KeyLen = uint32(len(hash))  // #nosec G115 -- length bounded to 1..1024
 	return params, salt, hash, nil
 }

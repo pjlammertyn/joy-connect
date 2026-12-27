@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha1" //nolint:gosec // OASIS WS-Security UsernameToken Profile 1.0 mandates SHA-1 digest.
+	"crypto/sha1" // #nosec G505 -- OASIS WS-Security UsernameToken Profile 1.0 mandates SHA-1 digest
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/xml"
@@ -81,7 +81,7 @@ func (s *SOAPClient) WithOptions(opts SOAPOptions) *SOAPClient {
 
 // ComputeUsernameTokenDigest computes OASIS UsernameToken Profile 1.0 digest: Base64(SHA1(nonce + created + password)).
 func ComputeUsernameTokenDigest(nonce []byte, created, password string) string {
-	h := sha1.New() //nolint:gosec // legacy OASIS UsernameToken Profile 1.0 spec requirement.
+	h := sha1.New() // #nosec G401 -- OASIS WS-Security UsernameToken Profile 1.0 mandates SHA-1 digest
 	_, _ = h.Write(nonce)
 	_, _ = h.Write([]byte(created))
 	_, _ = h.Write([]byte(password))

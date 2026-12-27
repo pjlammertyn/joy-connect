@@ -130,7 +130,7 @@ func EncodeCommand(cmd Command) []byte {
 	}
 
 	var out bytes.Buffer
-	writeCmdU32(&out, 0x0000, uint32(body.Len()))
+	writeCmdU32(&out, 0x0000, uint32(body.Len())) // #nosec G115 -- DICOM DIMSE command group length fits in uint32
 	out.Write(body.Bytes())
 	return out.Bytes()
 }
@@ -715,7 +715,7 @@ func writeCmdString(buf *bytes.Buffer, elem uint16, s string) {
 	}
 	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0000))
 	_ = binary.Write(buf, binary.LittleEndian, elem)
-	_ = binary.Write(buf, binary.LittleEndian, uint32(len(b)))
+	_ = binary.Write(buf, binary.LittleEndian, uint32(len(b))) // #nosec G115 -- DICOM DIMSE element length fits in uint32
 	buf.Write(b)
 }
 

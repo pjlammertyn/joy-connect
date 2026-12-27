@@ -803,7 +803,7 @@ func (s *Searcher) scanParquetFile(
 				FlowID:            q.FlowID,
 				MessageID:         mid,
 				OriginalMessageID: cells["original_message_id"].I,
-				NodeSeq:           int32(cells["node_seq"].I),
+				NodeSeq:           int32(cells["node_seq"].I), // #nosec G115 -- parquet column stores int32 node_seq in int64 cell
 				NodeID:            nid,
 				NodeKind:          cells["node_kind"].S,
 				NodeName:          nName,

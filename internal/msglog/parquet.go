@@ -275,7 +275,7 @@ func (c *ParquetCodec) WriteFile(ctx context.Context, s Schema, rows []Row, o Wr
 	if rgRows <= 0 {
 		rgRows = 16384
 	}
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- internal msglog parquet archive path
 	if err != nil {
 		return nil, errs.Wrap(errs.KindInternal, "open_parquet_tmp_failed", "create tmp parquet file", err)
 	}
@@ -849,7 +849,7 @@ type parquetFileHandle struct {
 
 // Open opens path for column-projected reading and late materialization.
 func (c *ParquetCodec) Open(path string) (File, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- internal msglog parquet archive path
 	if err != nil {
 		return nil, err
 	}
@@ -1016,14 +1016,14 @@ func (h *parquetFileHandle) ReadAllRows(ctx context.Context, rowGroupIdx int, kr
 		r := Row{
 			MessageID:         rowMap["message_id"].I,
 			OriginalMessageID: rowMap["original_message_id"].I,
-			NodeSeq:           int32(rowMap["node_seq"].I),
+			NodeSeq:           int32(rowMap["node_seq"].I), // #nosec G115 -- parquet column stores int32 field in int64 cell
 			NodeID:            rowMap["node_id"].S,
 			NodeKind:          rowMap["node_kind"].S,
 			NodeName:          rowMap["node_name"].S,
 			TsNs:              rowMap["ts_ns"].I,
 			CompletedTsNs:     rowMap["completed_ts_ns"].I,
 			Status:            rowMap["status"].S,
-			SendAttempts:      int32(rowMap["send_attempts"].I),
+			SendAttempts:      int32(rowMap["send_attempts"].I), // #nosec G115 -- parquet column stores int32 field in int64 cell
 			ServerID:          rowMap["server_id"].S,
 			Meta:              make(map[string]Value),
 		}

@@ -339,7 +339,7 @@ func Convert(xmlBytes []byte, opts ConvertOptions) (Result, error) {
 
 // WriteResult writes the YAML flow, extracted script files, libraries, and migration-report.json to outDir.
 func WriteResult(res Result, outDir string) error {
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return err
 	}
 	absOut, err := filepath.Abs(outDir)
@@ -411,7 +411,7 @@ func mkdirAllInRoot(root *os.Root, dirSlash string) error {
 		} else {
 			cur += "/" + p
 		}
-		if err := root.Mkdir(filepath.FromSlash(cur), 0o755); err != nil && !os.IsExist(err) {
+		if err := root.Mkdir(filepath.FromSlash(cur), 0o750); err != nil && !os.IsExist(err) {
 			return err
 		}
 	}

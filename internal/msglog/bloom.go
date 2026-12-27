@@ -51,7 +51,7 @@ func BloomPositions(h1 uint64, m uint32, k uint8) []uint32 {
 	mod := uint64(m)
 	for i := uint64(0); i < uint64(k); i++ {
 		val := h1 + i*h2
-		pos[i] = uint32(val % mod)
+		pos[i] = uint32(val % mod) // #nosec G115 -- val%mod is strictly less than m (uint32)
 	}
 	return pos
 }

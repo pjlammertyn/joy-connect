@@ -138,13 +138,13 @@ func resolveCipherSuites(names []string) ([]uint16, error) {
 func loadKeyPair(certPEM, keyPEM []byte, certFile, keyFile string) (tls.Certificate, *x509.Certificate, error) {
 	var err error
 	if len(certPEM) == 0 && certFile != "" {
-		certPEM, err = os.ReadFile(certFile)
+		certPEM, err = os.ReadFile(certFile) // #nosec G304 -- operator-configured TLS certificate file path
 		if err != nil {
 			return tls.Certificate{}, nil, fmt.Errorf("read cert %q: %w", certFile, err)
 		}
 	}
 	if len(keyPEM) == 0 && keyFile != "" {
-		keyPEM, err = os.ReadFile(keyFile)
+		keyPEM, err = os.ReadFile(keyFile) // #nosec G304 -- operator-configured TLS key file path
 		if err != nil {
 			return tls.Certificate{}, nil, fmt.Errorf("read key %q: %w", keyFile, err)
 		}
@@ -167,7 +167,7 @@ func loadKeyPair(certPEM, keyPEM []byte, certFile, keyFile string) (tls.Certific
 func loadCertPool(pemBytes []byte, file string) (*x509.CertPool, *x509.Certificate, error) {
 	var err error
 	if len(pemBytes) == 0 && file != "" {
-		pemBytes, err = os.ReadFile(file)
+		pemBytes, err = os.ReadFile(file) // #nosec G304 -- operator-configured TLS CA file path
 		if err != nil {
 			return nil, nil, fmt.Errorf("read CA %q: %w", file, err)
 		}
