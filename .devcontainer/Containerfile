@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-FROM docker.io/library/golang:1.26-bookworm AS go-base
+FROM docker.io/library/golang:1.27-bookworm AS go-base
 FROM docker.io/library/debian:bookworm-slim
 
 # Base tools + ripgrep (used by rtk filters)
