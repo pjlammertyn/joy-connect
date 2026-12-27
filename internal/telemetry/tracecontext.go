@@ -124,6 +124,22 @@ func ParseTraceparent(raw string) (SpanContext, bool) {
 	return sc, true
 }
 
+const maxTracestateBytes = 512
+
+func sanitizeTracestate(raw string) string {
+	ts := strings.TrimSpace(raw)
+	if ts == "" || len(ts) > maxTracestateBytes {
+		return ""
+	}
+	for i := 0; i < len(ts); i++ {
+		c := ts[i]
+		if c < 0x20 || c > 0x7e {
+			return ""
+		}
+	}
+	return ts
+}
+
 // ExtractHTTP parses W3C traceparent/tracestate headers from h into a SpanContext.
 func ExtractHTTP(ctx context.Context, h http.Header) context.Context {
 	if h == nil {
@@ -133,7 +149,7 @@ func ExtractHTTP(ctx context.Context, h http.Header) context.Context {
 	if !ok {
 		return ctx
 	}
-	if ts := strings.TrimSpace(h.Get(HeaderTracestate)); ts != "" {
+	if ts := sanitizeTracestate(h.Get(HeaderTracestate)); ts != "" {
 		sc.TraceState = ts
 	}
 	return ContextWithSpanContext(ctx, sc)
@@ -167,7 +183,7 @@ func ExtractMap(ctx context.Context, carrier map[string]string) context.Context 
 	if !ok {
 		return ctx
 	}
-	if ts := strings.TrimSpace(carrier[HeaderTracestate]); ts != "" {
+	if ts := sanitizeTracestate(carrier[HeaderTracestate]); ts != "" {
 		sc.TraceState = ts
 	}
 	return ContextWithSpanContext(ctx, sc)

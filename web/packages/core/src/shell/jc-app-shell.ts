@@ -269,6 +269,8 @@ export class JcAppShell extends SignalWatcher(LitElement) {
                   variant="ghost"
                   label=${s.i18n.t("auth.logout")}
                   @click=${async () => {
+                    s.events.disconnect();
+                    s.flows.clear();
                     await s.session.logout();
                     await s.router.navigate("/login", true);
                   }}

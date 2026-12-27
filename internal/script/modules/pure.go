@@ -22,16 +22,28 @@ import (
 	lua "github.com/yuin/gopher-lua"
 
 	"github.com/pjlammertyn/joy-connect/internal/blob"
+	"github.com/pjlammertyn/joy-connect/internal/script"
 )
 
-const maxDecompressBytes = 16 << 20
+const (
+	maxDecompressBytes = 16 << 20
+	maxDeepCopyDepth   = 64
+)
 
 var uuidRegex = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 func installCSVModule(L *lua.LState, base *lua.LTable) {
+	installCSVModuleWithLimits(L, base, script.DefaultLimits())
+}
+
+func installCSVModuleWithLimits(L *lua.LState, base *lua.LTable, lim script.Limits) {
 	mod := L.NewTable()
 	mod.RawSetString("parse", L.NewFunction(func(L *lua.LState) int {
 		src := L.CheckString(1)
+		if len(src) > lim.MaxStringBytes {
+			L.RaiseError("limit exceeded: csv.parse input > %d bytes", lim.MaxStringBytes)
+			return 0
+		}
 		delim := ','
 		hasHeader := false
 		if L.GetTop() >= 2 && L.Get(2).Type() == lua.LTTable {
@@ -43,11 +55,24 @@ func installCSVModule(L *lua.LState, base *lua.LTable) {
 		}
 		r := csv.NewReader(strings.NewReader(src))
 		r.Comma = delim
-		records, err := r.ReadAll()
-		if err != nil {
-			L.Push(lua.LNil)
-			L.Push(lua.LString(err.Error()))
-			return 2
+		var records [][]string
+		totalCells := 0
+		for {
+			row, err := r.Read()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				L.Push(lua.LNil)
+				L.Push(lua.LString(err.Error()))
+				return 2
+			}
+			totalCells += len(row)
+			if len(records) >= lim.MaxTableElements || totalCells > lim.MaxTableElements {
+				L.RaiseError("limit exceeded: csv.parse > %d elements", lim.MaxTableElements)
+				return 0
+			}
+			records = append(records, row)
 		}
 		out := L.NewTable()
 		if hasHeader && len(records) > 0 {
@@ -109,13 +134,27 @@ func installCSVModule(L *lua.LState, base *lua.LTable) {
 }
 
 func installTextModule(L *lua.LState, base *lua.LTable) {
+	installTextModuleWithLimits(L, base, script.DefaultLimits())
+}
+
+func installTextModuleWithLimits(L *lua.LState, base *lua.LTable, lim script.Limits) {
 	mod := L.NewTable()
 	mod.RawSetString("trim", L.NewFunction(func(L *lua.LState) int {
 		L.Push(lua.LString(strings.TrimSpace(L.CheckString(1))))
 		return 1
 	}))
 	mod.RawSetString("split", L.NewFunction(func(L *lua.LState) int {
-		parts := strings.Split(L.CheckString(1), L.CheckString(2))
+		s := L.CheckString(1)
+		sep := L.CheckString(2)
+		if len(s) > lim.MaxStringBytes {
+			L.RaiseError("limit exceeded: text.split input > %d bytes", lim.MaxStringBytes)
+			return 0
+		}
+		parts := strings.SplitN(s, sep, lim.MaxTableElements+1)
+		if len(parts) > lim.MaxTableElements {
+			L.RaiseError("limit exceeded: text.split > %d elements", lim.MaxTableElements)
+			return 0
+		}
 		t := L.NewTable()
 		for i, p := range parts {
 			t.RawSetInt(i+1, lua.LString(p))
@@ -124,7 +163,32 @@ func installTextModule(L *lua.LState, base *lua.LTable) {
 		return 1
 	}))
 	mod.RawSetString("replace", L.NewFunction(func(L *lua.LState) int {
-		L.Push(lua.LString(strings.ReplaceAll(L.CheckString(1), L.CheckString(2), L.CheckString(3))))
+		s := L.CheckString(1)
+		oldStr := L.CheckString(2)
+		newStr := L.CheckString(3)
+		if len(s) > lim.MaxStringBytes {
+			L.RaiseError("limit exceeded: text.replace input > %d bytes", lim.MaxStringBytes)
+			return 0
+		}
+		if len(newStr) > len(oldStr) {
+			var n int64
+			if oldStr == "" {
+				n = int64(len([]rune(s)) + 1)
+			} else {
+				n = int64(strings.Count(s, oldStr))
+			}
+			est := int64(len(s)) + n*int64(len(newStr)-len(oldStr))
+			if est > int64(lim.MaxStringBytes) {
+				L.RaiseError("limit exceeded: text.replace output > %d bytes", lim.MaxStringBytes)
+				return 0
+			}
+		}
+		out := strings.ReplaceAll(s, oldStr, newStr)
+		if len(out) > lim.MaxStringBytes {
+			L.RaiseError("limit exceeded: text.replace output > %d bytes", lim.MaxStringBytes)
+			return 0
+		}
+		L.Push(lua.LString(out))
 		return 1
 	}))
 	mod.RawSetString("truncate", L.NewFunction(func(L *lua.LState) int {
@@ -210,27 +274,38 @@ func installValidateModule(L *lua.LState, base *lua.LTable) {
 
 func installUtilModule(L *lua.LState, base *lua.LTable) {
 	mod := L.NewTable()
-	var deepCopy func(v lua.LValue) lua.LValue
-	deepCopy = func(v lua.LValue) lua.LValue {
+	var deepCopy func(L *lua.LState, v lua.LValue, seen map[*lua.LTable]bool, depth int) lua.LValue
+	deepCopy = func(L *lua.LState, v lua.LValue, seen map[*lua.LTable]bool, depth int) lua.LValue {
 		tbl, ok := v.(*lua.LTable)
 		if !ok {
 			return v
 		}
+		if depth >= maxDeepCopyDepth {
+			L.RaiseError("limit exceeded: table nesting depth > %d", maxDeepCopyDepth)
+			return lua.LNil
+		}
+		if seen[tbl] {
+			L.RaiseError("cycle detected in table copy")
+			return lua.LNil
+		}
+		seen[tbl] = true
+		defer delete(seen, tbl)
+
 		cp := L.NewTable()
 		tbl.ForEach(func(k, val lua.LValue) {
-			cp.RawSet(k, deepCopy(val))
+			cp.RawSet(deepCopy(L, k, seen, depth+1), deepCopy(L, val, seen, depth+1))
 		})
 		return cp
 	}
 	mod.RawSetString("deep_copy", L.NewFunction(func(L *lua.LState) int {
-		L.Push(deepCopy(L.Get(1)))
+		L.Push(deepCopy(L, L.Get(1), make(map[*lua.LTable]bool), 0))
 		return 1
 	}))
 	mod.RawSetString("merge", L.NewFunction(func(L *lua.LState) int {
-		dst := deepCopy(L.CheckTable(1)).(*lua.LTable)
+		dst := deepCopy(L, L.CheckTable(1), make(map[*lua.LTable]bool), 0).(*lua.LTable)
 		src := L.CheckTable(2)
 		src.ForEach(func(k, v lua.LValue) {
-			dst.RawSet(k, deepCopy(v))
+			dst.RawSet(deepCopy(L, k, make(map[*lua.LTable]bool), 0), deepCopy(L, v, make(map[*lua.LTable]bool), 0))
 		})
 		L.Push(dst)
 		return 1
@@ -461,6 +536,32 @@ func (r *Registry) installBlobModule(L *lua.LState, env *lua.LTable, cc CallCont
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
+		if r.deps.DB == nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("blob access denied: db not configured to verify ownership"))
+			return 2
+		}
+		if strings.TrimSpace(cc.FlowID) == "" {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("blob access denied: missing flow identity"))
+			return 2
+		}
+		pendingPrefix := escapeModuleLike("lua:"+cc.FlowID+":") + "%"
+		msgPrefix := escapeModuleLike(cc.FlowID+"/") + "%"
+		var owned int
+		qErr := r.deps.DB.Reader().QueryRowContext(cc.Context,
+			`SELECT 1 FROM blob_refs
+			  WHERE sha256 = ?
+			    AND ((owner_kind = 'pending' AND owner_id LIKE ? ESCAPE '\')
+			      OR (owner_kind = 'message' AND owner_id LIKE ? ESCAPE '\'))
+			  LIMIT 1`,
+			ref.Hex(), pendingPrefix, msgPrefix,
+		).Scan(&owned)
+		if qErr != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("blob access denied: not owned by flow"))
+			return 2
+		}
 		rc, err := r.deps.Blobs.Open(cc.Context, ref)
 		if err != nil {
 			L.Push(lua.LNil)
@@ -478,4 +579,62 @@ func (r *Registry) installBlobModule(L *lua.LState, env *lua.LTable, cc CallCont
 		return 1
 	}))
 	env.RawSetString("blob", mod)
+}
+
+func (r *Registry) installEphemeralBlobModule(L *lua.LState, env *lua.LTable, _ CallContext) {
+	store := make(map[string][]byte)
+	mod := L.NewTable()
+	mod.RawSetString("parse_ref", L.NewFunction(func(L *lua.LState) int {
+		ref, err := blob.ParseRef(L.CheckString(1))
+		if err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		t := L.NewTable()
+		t.RawSetString("sha256", lua.LString(ref.Hex()))
+		t.RawSetString("size", lua.LNumber(ref.Size))
+		t.RawSetString("type", lua.LString(ref.Type))
+		t.RawSetString("uri", lua.LString(ref.String()))
+		L.Push(t)
+		return 1
+	}))
+	mod.RawSetString("put", L.NewFunction(func(L *lua.LState) int {
+		data := []byte(L.CheckString(1))
+		if int64(len(data)) > maxDecompressBytes {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("blob exceeds dry-run memory limit"))
+			return 2
+		}
+		mediaType := L.OptString(2, "application/octet-stream")
+		sum := sha256.Sum256(data)
+		ref := blob.Ref{SHA256: sum, Size: int64(len(data)), Type: mediaType}
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		store[ref.Hex()] = cp
+		L.Push(lua.LString(ref.String()))
+		return 1
+	}))
+	mod.RawSetString("get", L.NewFunction(func(L *lua.LState) int {
+		ref, err := blob.ParseRef(L.CheckString(1))
+		if err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		data, ok := store[ref.Hex()]
+		if !ok {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("blob not found in dry-run store"))
+			return 2
+		}
+		L.Push(lua.LString(data))
+		return 1
+	}))
+	env.RawSetString("blob", mod)
+}
+
+func escapeModuleLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }

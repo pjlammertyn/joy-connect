@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +22,13 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/ids"
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
+
+const maxImportLibFileBytes = 4 << 20 // 4 MiB
+
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
 
 var validLibNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$`)
 
@@ -300,8 +308,8 @@ func (s *Store) List(ctx context.Context, prefix string, includeDrafts bool) ([]
 	            FROM library_versions WHERE 1=1`
 	var args []any
 	if prefix != "" {
-		query += ` AND name LIKE ?`
-		args = append(args, prefix+"%")
+		query += ` AND name LIKE ? ESCAPE '\'`
+		args = append(args, escapeLikePattern(prefix)+"%")
 	}
 	if !includeDrafts {
 		query += ` AND published = 1`
@@ -365,12 +373,13 @@ func (s *Store) WhereUsed(ctx context.Context, name string) ([]WhereUsedRef, err
 	}
 	var refs []WhereUsedRef
 
+	likeName := "%" + escapeLikePattern(name) + "%"
 	flowRows, err := s.db.Reader().QueryContext(ctx,
 		`SELECT f.id, f.name
 		   FROM flows f
 		   JOIN flow_revisions r ON r.flow_id = f.id
-		  WHERE r.definition_json LIKE ?
-		  GROUP BY f.id, f.name`, "%"+name+"%",
+		  WHERE r.definition_json LIKE ? ESCAPE '\'
+		  GROUP BY f.id, f.name`, likeName,
 	)
 	if err != nil {
 		return nil, errs.Wrap(errs.KindInternal, "lib.where_used_flows", "query flows using library", err)
@@ -384,8 +393,8 @@ func (s *Store) WhereUsed(ctx context.Context, name string) ([]WhereUsedRef, err
 	_ = flowRows.Close()
 
 	libRows, err := s.db.Reader().QueryContext(ctx,
-		`SELECT DISTINCT name, version FROM library_versions WHERE name != ? AND code LIKE ?`,
-		name, "%"+name+"%",
+		`SELECT DISTINCT name, version FROM library_versions WHERE name != ? AND code LIKE ? ESCAPE '\'`,
+		name, likeName,
 	)
 	if err != nil {
 		return nil, errs.Wrap(errs.KindInternal, "lib.where_used_libs", "query libraries using library", err)
@@ -449,13 +458,39 @@ func (s *Store) ImportDir(ctx context.Context, dir, author string) (int, error) 
 	if err != nil {
 		return 0, errs.Wrap(errs.KindInternal, "lib.import_readdir", "read libraries directory", err)
 	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return 0, errs.Wrap(errs.KindInternal, "lib.import_abs", "resolve libraries directory", err)
+	}
+	root, err := os.OpenRoot(absDir)
+	if err != nil {
+		return 0, errs.Wrap(errs.KindInternal, "lib.import_root", "open libraries directory root", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	readLimited := func(rel string) ([]byte, error) {
+		f, err := root.Open(rel)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = f.Close() }()
+		b, err := io.ReadAll(io.LimitReader(f, maxImportLibFileBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(b)) > maxImportLibFileBytes {
+			return nil, fmt.Errorf("file %q exceeds %d bytes limit", rel, maxImportLibFileBytes)
+		}
+		return b, nil
+	}
+
 	imported := 0
 	for _, ent := range entries {
-		if !ent.IsDir() {
+		if !ent.IsDir() || strings.ContainsAny(ent.Name(), `/\`) || ent.Name() == ".." || ent.Name() == "." {
 			continue
 		}
-		libDir := filepath.Join(dir, ent.Name())
-		manRaw, err := os.ReadFile(filepath.Join(libDir, "library.yaml"))
+		name := ent.Name()
+		manRaw, err := readLimited(filepath.Join(name, "library.yaml"))
 		if err != nil {
 			continue
 		}
@@ -463,11 +498,11 @@ func (s *Store) ImportDir(ctx context.Context, dir, author string) (int, error) 
 		if err := yaml.Unmarshal(manRaw, &man); err != nil {
 			return imported, errs.Wrap(errs.KindValidation, "lib.invalid_manifest", "parse library.yaml", err)
 		}
-		codeRaw, err := os.ReadFile(filepath.Join(libDir, "modules", "init.lua"))
+		codeRaw, err := readLimited(filepath.Join(name, "modules", "init.lua"))
 		if err != nil {
 			return imported, errs.Wrap(errs.KindValidation, "lib.missing_module", "read modules/init.lua", err)
 		}
-		testRaw, _ := os.ReadFile(filepath.Join(libDir, "tests", "lib_test.lua"))
+		testRaw, _ := readLimited(filepath.Join(name, "tests", "lib_test.lua"))
 		if _, err := s.SaveDraft(ctx, LibraryVersion{
 			Name:      man.Name,
 			Kind:      man.Kind,

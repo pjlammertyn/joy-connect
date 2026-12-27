@@ -30,6 +30,7 @@ import (
 	dicomnet "github.com/pjlammertyn/joy-connect/internal/dicom"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/flows"
+	"github.com/pjlammertyn/joy-connect/internal/httpx"
 	"github.com/pjlammertyn/joy-connect/internal/library"
 	"github.com/pjlammertyn/joy-connect/internal/livestore"
 	"github.com/pjlammertyn/joy-connect/internal/metrics"
@@ -163,6 +164,7 @@ type deployedFlow struct {
 	senders     map[string]*mllp.Sender
 	filePollers []*fileconn.Poller
 	fileWriters map[string]*fileconn.Writer
+	httpClients map[string]*httpx.Client
 	vfsClosers  []vfs.FS
 	wakeCh      map[string]chan struct{}
 
@@ -599,6 +601,7 @@ func (m *Manager) stopDeployed(ctx context.Context, df *deployedFlow) error {
 	senders := df.senders
 	pollers := append([]*fileconn.Poller(nil), df.filePollers...)
 	vfsClosers := append([]vfs.FS(nil), df.vfsClosers...)
+	httpClients := df.httpClients
 	df.mu.Unlock()
 
 	stopCtx := ctx
@@ -624,12 +627,18 @@ func (m *Manager) stopDeployed(ctx context.Context, df *deployedFlow) error {
 	for _, fsH := range vfsClosers {
 		_ = fsH.Close()
 	}
+	for _, hc := range httpClients {
+		if hc != nil && hc.HTTPClient() != nil {
+			hc.HTTPClient().CloseIdleConnections()
+		}
+	}
 
 	df.mu.Lock()
 	df.listeners = nil
 	df.senders = make(map[string]*mllp.Sender)
 	df.filePollers = nil
 	df.fileWriters = make(map[string]*fileconn.Writer)
+	df.httpClients = make(map[string]*httpx.Client)
 	df.vfsClosers = nil
 	df.state = StateStopped
 	df.paused.Store(false)
@@ -656,6 +665,24 @@ func (m *Manager) runUndeploy(ctx context.Context, df *deployedFlow) {
 		GlobalMap:        gm,
 		DisableGlobalMap: disableGM,
 	})
+}
+
+func (df *deployedFlow) getOrCreateHTTPClient(nodeID, baseURL string, tr http.RoundTripper, clk jclk.Clock) *httpx.Client {
+	df.mu.Lock()
+	defer df.mu.Unlock()
+	if df.httpClients == nil {
+		df.httpClients = make(map[string]*httpx.Client)
+	}
+	if hc, ok := df.httpClients[nodeID]; ok {
+		return hc
+	}
+	hc := httpx.NewClient(httpx.ClientOptions{
+		Egress:    httpx.EgressPolicy{BaseURL: baseURL, AllowAnyPublic: true},
+		Transport: tr,
+		Clock:     clk,
+	})
+	df.httpClients[nodeID] = hc
+	return hc
 }
 
 func (df *deployedFlow) setState(st FlowState, errMsg string) {
@@ -777,6 +804,7 @@ func (m *Manager) compileFlow(ctx context.Context, fl *flows.Flow, libs map[stri
 		nodeByID:    make(map[string]flows.Node),
 		senders:     make(map[string]*mllp.Sender),
 		fileWriters: make(map[string]*fileconn.Writer),
+		httpClients: make(map[string]*httpx.Client),
 		wakeCh:      make(map[string]chan struct{}),
 		state:       StateStopped,
 		waiters:     make(map[int64]chan completionNotice),
@@ -869,7 +897,23 @@ func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flo
 		if err != nil {
 			return fmt.Errorf("file input %q open vfs: %w", n.ID, err)
 		}
+		var (
+			fencingMu    sync.RWMutex
+			fencingLease string
+			fencingTok   int64
+		)
 		poller, err := fileconn.NewPoller(fsys, m.fileSeen, m.clk, df.flow.ID, n.ID, cfg, func(ctx context.Context, payload []byte, meta fileconn.IngestMetadata) error {
+			if m.cluster != nil {
+				fencingMu.RLock()
+				lName, tok := fencingLease, fencingTok
+				fencingMu.RUnlock()
+				if tok > 0 {
+					valid, ferr := m.cluster.CheckFencingToken(ctx, lName, tok)
+					if ferr != nil || !valid {
+						return nil // fenced; skip cleanly
+					}
+				}
+			}
 			srcMap := map[string]string{
 				"file_path":   meta.Path,
 				"file_name":   meta.Name,
@@ -889,14 +933,46 @@ func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flo
 		df.mu.Unlock()
 		if m.cluster != nil {
 			leaseName := fmt.Sprintf("poller:%s:%s", df.flow.ID, n.ID)
+			interval := cfg.PollInterval
+			if interval <= 0 {
+				interval = 5 * time.Second
+			}
 			df.wg.Add(1)
 			go func() {
 				defer df.wg.Done()
-				m.cluster.RunWithLease(runCtx, leaseName, func(leaseCtx context.Context, _ int64) error {
-					poller.Start(leaseCtx)
-					<-leaseCtx.Done()
-					poller.Stop()
-					return nil
+				m.cluster.RunWithLease(runCtx, leaseName, func(leaseCtx context.Context, token int64) error {
+					fencingMu.Lock()
+					fencingLease = leaseName
+					fencingTok = token
+					fencingMu.Unlock()
+					defer func() {
+						fencingMu.Lock()
+						fencingTok = 0
+						fencingMu.Unlock()
+					}()
+					checkAndPoll := func() bool {
+						valid, ferr := m.cluster.CheckFencingToken(leaseCtx, leaseName, token)
+						if ferr != nil || !valid {
+							return false
+						}
+						_ = poller.PollOnce(leaseCtx)
+						return true
+					}
+					if !checkAndPoll() {
+						return nil
+					}
+					ticker := time.NewTicker(interval)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-leaseCtx.Done():
+							return nil
+						case <-ticker.C:
+							if !checkAndPoll() {
+								return nil
+							}
+						}
+					}
 				})
 			}()
 		} else {

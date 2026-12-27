@@ -21,13 +21,14 @@ import (
 
 // RuntimeRouteDeps configures M1 + M2 runtime control, message browser, scripts, libraries, and lookup routes.
 type RuntimeRouteDeps struct {
-	Flows       *flows.Store
-	Live        *livestore.Store
-	Engine      *engine.Manager
-	Authz       *authz.Evaluator
-	Audit       *audit.Store
-	SSE         *SSEHub
-	MaxBodySize int64
+	Flows          *flows.Store
+	Live           *livestore.Store
+	Engine         *engine.Manager
+	Authz          *authz.Evaluator
+	Audit          *audit.Store
+	SSE            *SSEHub
+	MaxBodySize    int64
+	TrustedProxies []string
 }
 
 // MessagesListResponse wraps live message search results.
@@ -319,10 +320,12 @@ func RegisterRuntimeRoutes(reg *Registry, deps RuntimeRouteDeps) error {
 							ActorType:  actorTypeOrDefault(ac.Principal.Type),
 							ActorID:    ac.Principal.ID,
 							ActorName:  ac.Principal.Name,
+							IP:         extractClientIP(r, parseTrustedPrefixes(deps.TrustedProxies)),
 							RequestID:  logging.RequestID(r.Context()),
 							Action:     "message.read_content",
 							TargetType: string(authz.ResourceMessage),
 							TargetID:   fmt.Sprintf("%s/%d", flowID, mid),
+							FlowID:     flowID,
 							Outcome:    audit.OutcomeSuccess,
 							Reason:     reason,
 						})

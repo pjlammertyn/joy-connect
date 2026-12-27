@@ -619,3 +619,49 @@ func FuzzParseDuration(f *testing.F) {
 		_, _ = ParseDuration(s)
 	})
 }
+
+func TestSecurityValidationHardening(t *testing.T) {
+	// Default Postgres SSLMode must be verify-full; Audit.DB must be empty (resolved under data_dir).
+	def := DefaultEngineConfig()
+	if def.Storage.Postgres.SSLMode != "verify-full" {
+		t.Fatalf("default postgres ssl_mode = %q, want verify-full", def.Storage.Postgres.SSLMode)
+	}
+	if def.Audit.DB != "" {
+		t.Fatalf("default audit.db = %q, want empty", def.Audit.DB)
+	}
+
+	// Reject insecure postgres ssl_mode values.
+	for _, mode := range []string{"disable", "allow", "prefer", "bogus"} {
+		_, err := LoadEngineBytes([]byte("[storage]\nbackend = \"postgres\"\n[storage.postgres]\ndsn = \"postgres://localhost/jc\"\nssl_mode = \""+mode+"\"\n"), nil)
+		if err == nil {
+			t.Errorf("expected postgres ssl_mode=%q to be rejected", mode)
+		}
+	}
+	// Accept valid strict modes.
+	for _, mode := range []string{"require", "verify-ca", "verify-full"} {
+		_, err := LoadEngineBytes([]byte("[storage]\nbackend = \"postgres\"\n[storage.postgres]\ndsn = \"postgres://localhost/jc\"\nssl_mode = \""+mode+"\"\n"), nil)
+		if err != nil {
+			t.Errorf("expected postgres ssl_mode=%q to be accepted, got %v", mode, err)
+		}
+	}
+	// Reject postgres dsn secret mismatch syntax.
+	if _, err := LoadEngineBytes([]byte("[storage]\nbackend = \"postgres\"\n[storage.postgres]\ndsn = \"${secret: }\"\n"), nil); err == nil {
+		t.Error("expected malformed postgres secret ref to be rejected")
+	}
+
+	// WebAuthn origin prefix bypass (http://localhost.attacker.example) must fail.
+	if _, err := LoadEngineBytes([]byte("[auth.webauthn]\nenabled = true\nrp_id = \"localhost\"\nrp_origins = [\"http://localhost.attacker.example\"]\n"), nil); err == nil {
+		t.Error("expected WebAuthn origin prefix bypass to be rejected")
+	}
+
+	// Proxy InsecureSkipVerify requires i_understand = true; mismatched cert/key rejected.
+	if _, err := LoadProxyBytes([]byte("[[tunnels]]\nname = \"t1\"\nlisten = \"127.0.0.1:6661\"\ntarget = \"h:6661\"\n[tunnels.tls]\ninsecure_skip_verify = true\n"), nil); err == nil {
+		t.Error("expected proxy insecure_skip_verify without i_understand to fail")
+	}
+	if _, err := LoadProxyBytes([]byte("[[tunnels]]\nname = \"t1\"\nlisten = \"127.0.0.1:6661\"\ntarget = \"h:6661\"\n[tunnels.tls]\ninsecure_skip_verify = true\ni_understand = true\n"), nil); err != nil {
+		t.Errorf("expected proxy insecure_skip_verify with i_understand=true to pass, got %v", err)
+	}
+	if _, err := LoadProxyBytes([]byte("[[tunnels]]\nname = \"t1\"\nlisten = \"127.0.0.1:6661\"\ntarget = \"h:6661\"\n[tunnels.tls]\ncert_file = \"only-cert.pem\"\n"), nil); err == nil {
+		t.Error("expected proxy mismatched cert_file/key_file to fail")
+	}
+}

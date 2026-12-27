@@ -14,6 +14,8 @@ import (
 	"syscall"
 
 	"github.com/pjlammertyn/joy-connect/internal/config"
+	"github.com/pjlammertyn/joy-connect/internal/hardening"
+	"github.com/pjlammertyn/joy-connect/internal/logging"
 	"github.com/pjlammertyn/joy-connect/internal/mllpproxy"
 	"github.com/pjlammertyn/joy-connect/internal/version"
 )
@@ -62,10 +64,13 @@ func newProxyLogger(cfg config.LoggingConfig, w io.Writer) *slog.Logger {
 		lvl = slog.LevelInfo
 	}
 	opts := &slog.HandlerOptions{Level: lvl}
+	var base slog.Handler
 	if strings.EqualFold(cfg.Format, "text") {
-		return slog.New(slog.NewTextHandler(w, opts))
+		base = slog.NewTextHandler(w, opts)
+	} else {
+		base = slog.NewJSONHandler(w, opts)
 	}
-	return slog.New(slog.NewJSONHandler(w, opts))
+	return slog.New(logging.NewRedactingHandler(base, nil))
 }
 
 func resolveProxyConfigPath(flagPath string) string {
@@ -136,10 +141,23 @@ func runServeContext(ctx context.Context, args []string, stderr io.Writer, baseO
 		return 2
 	}
 
+	if err := hardening.HardenProcess(); err != nil {
+		fmt.Fprintf(stderr, "process hardening failed: %v\n", err)
+		return 1
+	}
+
 	cfg, err := config.LoadProxy(resolveProxyConfigPath(*cfgPath), os.LookupEnv)
 	if err != nil {
 		fmt.Fprintf(stderr, "config error: %v\n", err)
 		return 1
+	}
+	for _, t := range cfg.Tunnels {
+		if strings.TrimSpace(t.TLS.KeyFile) != "" {
+			if err := hardening.CheckFilePermissions(t.TLS.KeyFile, false); err != nil {
+				fmt.Fprintf(stderr, "tls key permission check failed for tunnel %q: %v\n", t.Name, err)
+				return 1
+			}
+		}
 	}
 
 	opts := baseOpts

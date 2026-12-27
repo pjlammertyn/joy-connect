@@ -24,8 +24,10 @@ import (
 type CallContext struct {
 	FlowID    string
 	Connector bool // true for connector scripts (1000 calls / 60s), false for hot-path transforms (20 calls / 4s)
+	DryRun    bool // true disables live external modules and isolates kv/blob in memory
 	Context   context.Context
 	OnAttach  func(ref blob.Ref)
+	OnCleanup func(fn func()) // optional cleanup hook registered per invocation (e.g. closing DB handles)
 }
 
 // CallBudget tracks and bounds external calls made during a single Lua script invocation.
@@ -84,6 +86,7 @@ type Dependencies struct {
 	SMTPDialer     func(ctx context.Context, addr string) (net.Conn, error)
 	MetricSink     func(name, kind string, value float64, labels map[string]string)
 	AlertSink      func(severity, code, message string)
+	Limits         script.Limits
 	Extra          map[string]ExtraInstaller
 }
 
@@ -100,10 +103,26 @@ func NewRegistry(deps Dependencies) *Registry {
 	return &Registry{deps: deps}
 }
 
+func (r *Registry) effectiveLimits() script.Limits {
+	d := script.DefaultLimits()
+	lim := r.deps.Limits
+	if lim.MaxStringBytes <= 0 {
+		lim.MaxStringBytes = d.MaxStringBytes
+	}
+	if lim.MaxTableElements <= 0 {
+		lim.MaxTableElements = d.MaxTableElements
+	}
+	if lim.MaxMapValueBytes <= 0 {
+		lim.MaxMapValueBytes = d.MaxMapValueBytes
+	}
+	return lim
+}
+
 // InstallBase installs stateless pure Lua modules into the frozen VM base table.
 func (r *Registry) InstallBase(L *lua.LState, base *lua.LTable) {
-	installCSVModule(L, base)
-	installTextModule(L, base)
+	lim := r.effectiveLimits()
+	installCSVModuleWithLimits(L, base, lim)
+	installTextModuleWithLimits(L, base, lim)
 	installValidateModule(L, base)
 	installUtilModule(L, base)
 	installCompressModule(L, base)
@@ -122,9 +141,46 @@ func (r *Registry) InstallInvocation(L *lua.LState, env *lua.LTable, in script.I
 	if cc.FlowID == "" {
 		cc.FlowID = in.FlowID
 	}
-	if cc.Context == nil {
-		cc.Context = context.Background()
+	if in.DryRun {
+		cc.DryRun = true
 	}
+	if cc.OnCleanup == nil && in.Cleanup != nil {
+		cc.OnCleanup = in.Cleanup.Add
+	}
+	if cc.Context == nil {
+		if lc := L.Context(); lc != nil {
+			cc.Context = lc
+		} else {
+			cc.Context = context.Background()
+		}
+	} else if lc := L.Context(); lc != nil && lc != cc.Context {
+		var cancel context.CancelFunc
+		if dl, ok := lc.Deadline(); ok {
+			cc.Context, cancel = context.WithDeadline(cc.Context, dl)
+		} else {
+			cc.Context, cancel = context.WithCancel(cc.Context)
+		}
+		stopAfter := context.AfterFunc(lc, cancel)
+		if cc.OnCleanup != nil {
+			cc.OnCleanup(func() {
+				stopAfter()
+				cancel()
+			})
+		}
+	}
+	if cc.DryRun {
+		r.installEphemeralBlobModule(L, env, cc)
+		r.installEphemeralKVModule(L, env)
+		for _, name := range []string{"db", "http", "soap", "graphql", "mail", "file", "fhir", "dicom"} {
+			installDryRunStubModule(L, env, name)
+		}
+		for name := range r.deps.Extra {
+			installDryRunStubModule(L, env, name)
+		}
+		r.installMetricsAndAlert(L, env)
+		return
+	}
+
 	budget := NewCallBudget(cc.Connector, r.deps.Clock)
 
 	r.installBlobModule(L, env, cc)
@@ -140,6 +196,27 @@ func (r *Registry) InstallInvocation(L *lua.LState, env *lua.LTable, in script.I
 			installer(L, env, cc.FlowID, budget)
 		}
 	}
+}
+
+func installDryRunStubModule(L *lua.LState, env *lua.LTable, name string) {
+	mod := L.NewTable()
+	mt := L.NewTable()
+	mt.RawSetString("__metatable", lua.LFalse)
+	mt.RawSetString("__index", L.NewFunction(func(L *lua.LState) int {
+		method := L.OptString(2, "")
+		L.Push(L.NewFunction(func(L *lua.LState) int {
+			L.Push(lua.LNil)
+			if method != "" {
+				L.Push(lua.LString(name + "." + method + " is disabled in dry-run mode"))
+			} else {
+				L.Push(lua.LString(name + " module is disabled in dry-run mode"))
+			}
+			return 2
+		}))
+		return 1
+	}))
+	L.SetMetatable(mod, mt)
+	env.RawSetString(name, mod)
 }
 
 func (r *Registry) resolveSecretRef(ctx context.Context, raw string) (string, error) {

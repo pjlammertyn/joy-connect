@@ -107,6 +107,9 @@ func (p *Poller) PollOnce(ctx context.Context) ([]json.RawMessage, error) {
 		nextURL = ""
 		for _, lk := range bundle.Link {
 			if lk.Relation == "next" && lk.URL != "" {
+				if !sameOrigin(p.cfg.BaseURL, lk.URL) {
+					return resources, errs.New(errs.KindForbidden, "fhirconn.poll_next_denied", "pagination next link origin does not match base_url")
+				}
 				nextURL = lk.URL
 				break
 			}
@@ -121,4 +124,25 @@ func (p *Poller) PollOnce(ctx context.Context) ([]json.RawMessage, error) {
 		p.mu.Unlock()
 	}
 	return resources, nil
+}
+
+func sameOrigin(baseRaw, nextRaw string) bool {
+	bu, err := url.Parse(baseRaw)
+	if err != nil {
+		return false
+	}
+	nu, err := url.Parse(nextRaw)
+	if err != nil || nu.User != nil {
+		return false
+	}
+	bScheme := strings.ToLower(bu.Scheme)
+	nScheme := strings.ToLower(nu.Scheme)
+	if (nScheme != "http" && nScheme != "https") || bScheme != nScheme {
+		return false
+	}
+	bHost := strings.ToLower(strings.TrimSuffix(bu.Hostname(), "."))
+	nHost := strings.ToLower(strings.TrimSuffix(nu.Hostname(), "."))
+	bPort := effectiveURLPort(bu, bScheme)
+	nPort := effectiveURLPort(nu, nScheme)
+	return bHost != "" && bPort > 0 && bHost == nHost && bPort == nPort
 }

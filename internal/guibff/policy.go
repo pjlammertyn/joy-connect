@@ -47,7 +47,8 @@ func isDesignerAPIAllowed(cleanPath string) bool {
 	if strings.HasPrefix(cleanPath, "/api/v1/flows/") {
 		rest := strings.TrimPrefix(cleanPath, "/api/v1/flows/")
 		if _, afterFlow, ok := strings.Cut(rest, "/"); ok {
-			if afterFlow == "messages" || strings.HasPrefix(afterFlow, "messages/") {
+			if afterFlow == "messages" || strings.HasPrefix(afterFlow, "messages/") ||
+				afterFlow == "search" || strings.HasPrefix(afterFlow, "search/") {
 				return false
 			}
 		}
@@ -135,12 +136,15 @@ func isViewerMessageActionPOST(cleanPath string) bool {
 		return false
 	}
 	switch afterFlow {
-	case "messages/search", "messages/export", "messages/reprocess":
+	case "search", "messages/search", "messages/export", "messages/reprocess":
 		return true
 	}
 	if strings.HasPrefix(afterFlow, "messages/") {
 		parts := strings.Split(strings.TrimPrefix(afterFlow, "messages/"), "/")
 		if len(parts) == 2 && parts[0] != "" && (parts[1] == "reprocess" || parts[1] == "resolve") {
+			return true
+		}
+		if len(parts) == 4 && parts[0] != "" && parts[1] == "nodes" && parts[2] != "" && (parts[3] == "retry" || parts[3] == "resolve") {
 			return true
 		}
 	}
@@ -152,7 +156,13 @@ func hasUnsafePath(raw string) bool {
 		return true
 	}
 	lower := strings.ToLower(raw)
-	if strings.Contains(lower, "%2e%2e") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
+	if strings.Contains(lower, "%2e%2e") ||
+		strings.Contains(lower, ".%2e") ||
+		strings.Contains(lower, "%2e.") ||
+		strings.Contains(lower, "..%2f") ||
+		strings.Contains(lower, "%2f") ||
+		strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%00") {
 		return true
 	}
 	for _, seg := range strings.Split(raw, "/") {

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +69,12 @@ func setupModuleDeps(t *testing.T) (*Registry, *sqlite.Store, *connections.Store
 
 	// File target dir + sample sqlite DB file for db module
 	extSQLite := filepath.Join(tmp, "app.db")
+	if initDB, err := sql.Open("sqlite", extSQLite); err != nil {
+		t.Fatal(err)
+	} else {
+		_, _ = initDB.Exec(`SELECT 1`)
+		_ = initDB.Close()
+	}
 	fileDir := filepath.Join(tmp, "files")
 	_ = os.MkdirAll(fileDir, 0o700)
 	_ = os.WriteFile(filepath.Join(fileDir, "hello.txt"), []byte("world"), 0o600)
@@ -358,6 +365,12 @@ end
 				"encrypt":      false,
 			},
 		})
+		if drv == "mysql" && !slices.Contains(sql.Drivers(), "mysql") {
+			if err == nil || !strings.Contains(err.Error(), "slim build") {
+				t.Fatalf("buildDBDSN(mysql) in slim build = (%q, %q, %v), want slim disabled error", dname, dsn, err)
+			}
+			continue
+		}
 		if err != nil || dname == "" || !strings.Contains(dsn, "resolved-db_pass") {
 			t.Fatalf("buildDBDSN(%s) = (%q, %q, %v)", drv, dname, dsn, err)
 		}

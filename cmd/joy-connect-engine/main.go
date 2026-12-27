@@ -18,6 +18,7 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/config"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
+	"github.com/pjlammertyn/joy-connect/internal/hardening"
 	"github.com/pjlammertyn/joy-connect/internal/script"
 	"github.com/pjlammertyn/joy-connect/internal/version"
 )
@@ -66,16 +67,28 @@ func runWithOptions(args []string, stdout, stderr io.Writer, opts runOptions) in
 	case "flow":
 		return runFlow(args[1:], stdout, stderr, opts)
 	case "secrets":
+		if err := hardening.HardenProcess(); err != nil {
+			fmt.Fprintf(stderr, "process hardening failed: %v\n", err)
+			return 1
+		}
 		return runSecrets(args[1:], stdout, stderr, opts)
 	case "audit":
 		return runAudit(args[1:], stdout, stderr, opts)
 	case "backup":
+		if err := hardening.HardenProcess(); err != nil {
+			fmt.Fprintf(stderr, "process hardening failed: %v\n", err)
+			return 1
+		}
 		return runBackup(args[1:], stdout, stderr, opts)
 	case "storage":
 		return runStorage(args[1:], stdout, stderr, opts)
 	case "healthcheck":
 		return runHealthcheck(args[1:], stdout, stderr, opts)
 	case "script-worker":
+		if err := hardening.HardenProcess(); err != nil {
+			fmt.Fprintf(stderr, "process hardening failed: %v\n", err)
+			return 1
+		}
 		if err := script.ServeSubprocessWorker(os.Stdin, stdout); err != nil {
 			fmt.Fprintf(stderr, "script-worker: %v\n", err)
 			return 1

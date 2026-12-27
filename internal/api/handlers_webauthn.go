@@ -99,7 +99,6 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 				resp := LoginResponse{User: res.User}
 				if res.Session != nil {
 					http.SetCookie(w, auth.BuildSessionCookie(res.Session.ID, sessionCookieMaxAge(*res.Session, deps.Clock)))
-					resp.SessionID = res.Session.ID
 					resp.CSRFToken = res.Session.CSRFToken
 					resp.App = res.Session.App
 					resp.Restricted = res.Session.Restricted
@@ -125,6 +124,9 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(WebAuthnCredentialsListResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
 				items, err := deps.Auth.ListWebAuthnCredentials(r.Context(), ac.Principal.ID)
 				if err != nil {
 					WriteProblem(w, r, err)
@@ -149,6 +151,18 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(auth.WebAuthnBeginResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
+				if u, err := deps.Auth.GetUser(r.Context(), ac.Principal.ID); err == nil {
+					creds, _ := deps.Auth.ListWebAuthnCredentials(r.Context(), ac.Principal.ID)
+					if u.MFAEnabled || len(creds) > 0 {
+						if err := requireReauthOrStepUp(r, deps.Auth, ac); err != nil {
+							WriteProblem(w, r, err)
+							return
+						}
+					}
+				}
 				res, err := deps.Auth.BeginWebAuthnRegistration(r.Context(), ac.Principal.ID)
 				if err != nil {
 					WriteProblem(w, r, err)
@@ -172,6 +186,9 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 			Responses:         map[int]reflect.Type{http.StatusCreated: reflect.TypeOf(auth.WebAuthnCredentialView{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
 				var req WebAuthnFinishRequest
 				if err := DecodeJSON(r, &req, 128<<10); err != nil {
 					WriteProblem(w, r, err)
@@ -198,6 +215,13 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 			Responses:         map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
+				if err := requireReauthOrStepUp(r, deps.Auth, ac); err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
 				if err := deps.Auth.DeleteWebAuthnCredential(r.Context(), ac.Principal.ID, r.PathValue("id"), extractClientIP(r, trusted)); err != nil {
 					WriteProblem(w, r, err)
 					return
@@ -217,6 +241,9 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(auth.WebAuthnBeginResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
 				res, err := deps.Auth.BeginWebAuthnStepUp(r.Context(), ac.Principal.ID)
 				if err != nil {
 					WriteProblem(w, r, err)
@@ -239,6 +266,9 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(WebAuthnStepUpResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
 				var req WebAuthnFinishRequest
 				if err := DecodeJSON(r, &req, 128<<10); err != nil {
 					WriteProblem(w, r, err)

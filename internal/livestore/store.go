@@ -6,9 +6,14 @@
 package livestore
 
 import (
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,7 +26,9 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/flows"
 	"github.com/pjlammertyn/joy-connect/internal/ids"
+	"github.com/pjlammertyn/joy-connect/internal/rnd"
 	"github.com/pjlammertyn/joy-connect/internal/script"
+	"github.com/pjlammertyn/joy-connect/internal/secrets"
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
 
@@ -53,14 +60,165 @@ const (
 	StatusError       = "ERROR"
 )
 
+const (
+	liveEncMagic      = "JCLENC01"
+	liveEncTextPrefix = "JCLENC01:"
+	liveEncNonceLen   = 12
+	liveEncHKDFDomain = "joy-connect/livestore/v1"
+)
+
 // Store manages the transactional live message store, queues, libraries, and lookup tables.
 type Store struct {
 	db  *sqlite.Store
 	clk clock.Clock
 	idg *ids.Generator
 
+	encMu          sync.RWMutex
+	kr             *secrets.KeyRing
+	encryptContent bool
+
 	seqMu sync.Mutex
 	seqs  map[string]*idBlock
+}
+
+// SetEncryption configures optional AES-256-GCM encryption at rest for live_content.payload
+// and live_maps.data_json. Unencrypted legacy rows continue to be read transparently.
+func (s *Store) SetEncryption(kr *secrets.KeyRing, encryptContent bool) {
+	if s == nil {
+		return
+	}
+	s.encMu.Lock()
+	s.kr = kr
+	s.encryptContent = encryptContent
+	s.encMu.Unlock()
+}
+
+func (s *Store) encryptionState() (*secrets.KeyRing, bool) {
+	s.encMu.RLock()
+	kr, enc := s.kr, s.encryptContent
+	s.encMu.RUnlock()
+	return kr, enc
+}
+
+func liveAAD(table, flowID string, msgID int64, nodeID, kind string) []byte {
+	mid := fmt.Sprintf("%d", msgID)
+	var b bytes.Buffer
+	for _, part := range []string{table, flowID, mid, nodeID, kind} {
+		fmt.Fprintf(&b, "%d:%s|", len(part), part)
+	}
+	return b.Bytes()
+}
+
+func (s *Store) sealLiveBytes(table, flowID string, msgID int64, nodeID, kind string, plain []byte) ([]byte, error) {
+	kr, enc := s.encryptionState()
+	if !enc {
+		return plain, nil
+	}
+	if kr == nil {
+		return nil, errs.New(errs.KindForbidden, "livestore_key_unavailable", "keyring is required when livestore encryption is enabled")
+	}
+	mk := kr.Active()
+	if mk.ID == 0 {
+		return nil, errs.New(errs.KindForbidden, "livestore_key_unavailable", "active master key id is 0")
+	}
+	defer mk.Zero()
+
+	sub, err := secrets.DeriveSubkey(mk, liveEncHKDFDomain)
+	if err != nil {
+		return nil, err
+	}
+	defer secrets.ZeroBytes(sub[:])
+
+	blk, err := aes.NewCipher(sub[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	nonce, err := rnd.Crypto().Bytes(liveEncNonceLen)
+	if err != nil {
+		return nil, err
+	}
+	aad := liveAAD(table, flowID, msgID, nodeID, kind)
+	sealed := gcm.Seal(nil, nonce, plain, aad)
+
+	out := make([]byte, len(liveEncMagic)+4+liveEncNonceLen+len(sealed))
+	copy(out[:len(liveEncMagic)], liveEncMagic)
+	binary.LittleEndian.PutUint32(out[len(liveEncMagic):len(liveEncMagic)+4], mk.ID)
+	copy(out[len(liveEncMagic)+4:len(liveEncMagic)+4+liveEncNonceLen], nonce)
+	copy(out[len(liveEncMagic)+4+liveEncNonceLen:], sealed)
+	return out, nil
+}
+
+func (s *Store) openLiveBytes(table, flowID string, msgID int64, nodeID, kind string, data []byte) ([]byte, error) {
+	if len(data) < len(liveEncMagic) || string(data[:len(liveEncMagic)]) != liveEncMagic {
+		return data, nil // legacy unencrypted row
+	}
+	hdrLen := len(liveEncMagic) + 4 + liveEncNonceLen
+	if len(data) < hdrLen+16 {
+		return nil, errs.New(errs.KindValidation, "invalid_livestore_ciphertext", "corrupt encrypted livestore payload")
+	}
+	kr, _ := s.encryptionState()
+	if kr == nil {
+		return nil, errs.New(errs.KindForbidden, "livestore_key_unavailable", "keyring is required to decrypt livestore payload")
+	}
+	keyID := binary.LittleEndian.Uint32(data[len(liveEncMagic) : len(liveEncMagic)+4])
+	mk, ok := kr.Get(keyID)
+	if !ok {
+		return nil, errs.New(errs.KindForbidden, "livestore_key_unavailable", fmt.Sprintf("master key id %d not in keyring", keyID))
+	}
+	defer mk.Zero()
+
+	sub, err := secrets.DeriveSubkey(mk, liveEncHKDFDomain)
+	if err != nil {
+		return nil, err
+	}
+	defer secrets.ZeroBytes(sub[:])
+
+	blk, err := aes.NewCipher(sub[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	nonce := data[len(liveEncMagic)+4 : hdrLen]
+	ct := data[hdrLen:]
+	plain, err := gcm.Open(nil, nonce, ct, liveAAD(table, flowID, msgID, nodeID, kind))
+	if err != nil {
+		return nil, errs.Wrap(errs.KindForbidden, "livestore_decrypt_failed", "decrypt livestore payload", err)
+	}
+	return plain, nil
+}
+
+func (s *Store) sealLiveMapJSON(flowID string, msgID int64, nodeID, mapKind string, plainJSON []byte) (string, error) {
+	_, enc := s.encryptionState()
+	if !enc {
+		return string(plainJSON), nil
+	}
+	sealed, err := s.sealLiveBytes("live_maps", flowID, msgID, nodeID, mapKind, plainJSON)
+	if err != nil {
+		return "", err
+	}
+	return liveEncTextPrefix + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+func (s *Store) openLiveMapJSON(flowID string, msgID int64, nodeID, mapKind, stored string) (string, error) {
+	if !strings.HasPrefix(stored, liveEncTextPrefix) {
+		return stored, nil // legacy unencrypted row
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, liveEncTextPrefix))
+	if err != nil {
+		return "", errs.Wrap(errs.KindValidation, "invalid_livestore_map_ciphertext", "decode encrypted livestore map", err)
+	}
+	plain, err := s.openLiveBytes("live_maps", flowID, msgID, nodeID, mapKind, raw)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
 }
 
 type idBlock struct {
@@ -183,18 +341,26 @@ func (s *Store) RecordReceiptT1(ctx context.Context, in ReceiptInput) error {
 				return err
 			}
 			if shouldStoreStage(in.Preset, StageRaw) && len(in.RawPayload) > 0 {
+				rawVal, err := s.sealLiveBytes("live_content", in.FlowID, in.MessageID, in.SourceNodeID, StageRaw, in.RawPayload)
+				if err != nil {
+					return err
+				}
 				if _, err := tx.ExecContext(ctx, `
 					INSERT INTO live_content(flow_id, message_id, node_id, stage, data_type, payload)
 					VALUES(?, ?, ?, ?, ?, ?)`,
-					in.FlowID, in.MessageID, in.SourceNodeID, StageRaw, in.InboundType, in.RawPayload); err != nil {
+					in.FlowID, in.MessageID, in.SourceNodeID, StageRaw, in.InboundType, rawVal); err != nil {
 					return err
 				}
 			}
 			if in.Preset != flows.PresetDisabled {
+				mapVal, err := s.sealLiveMapJSON(in.FlowID, in.MessageID, in.SourceNodeID, "source", srcJSON)
+				if err != nil {
+					return err
+				}
 				if _, err := tx.ExecContext(ctx, `
 					INSERT INTO live_maps(flow_id, message_id, node_id, map_kind, data_json)
 					VALUES(?, ?, ?, 'source', ?)`,
-					in.FlowID, in.MessageID, in.SourceNodeID, string(srcJSON)); err != nil {
+					in.FlowID, in.MessageID, in.SourceNodeID, mapVal); err != nil {
 					return err
 				}
 			}
@@ -272,7 +438,7 @@ func (s *Store) CommitFanoutT2(ctx context.Context, in FanoutInput) error {
 				in.FlowID, in.MessageID, in.Source.NodeID); err != nil {
 				return err
 			}
-			if err := storeNodeArtifacts(ctx, tx, in.FlowID, in.MessageID, in.Preset, in.Source); err != nil {
+			if err := s.storeNodeArtifacts(ctx, tx, in.FlowID, in.MessageID, in.Preset, in.Source); err != nil {
 				return err
 			}
 
@@ -309,7 +475,7 @@ func (s *Store) CommitFanoutT2(ctx context.Context, in FanoutInput) error {
 					qState, ch.OrderingKey, leaseUntil, leaseTok, nextAtt, ch.ErrorText, ch.ErrorTrace, nowNs); err != nil {
 					return err
 				}
-				if err := storeNodeArtifacts(ctx, tx, in.FlowID, in.MessageID, in.Preset, ch); err != nil {
+				if err := s.storeNodeArtifacts(ctx, tx, in.FlowID, in.MessageID, in.Preset, ch); err != nil {
 					return err
 				}
 				if ch.NodeKind == string(flows.NodeOutput) {
@@ -343,16 +509,20 @@ func (s *Store) CommitFanoutT2(ctx context.Context, in FanoutInput) error {
 	return nil
 }
 
-func storeNodeArtifacts(ctx context.Context, tx *sql.Tx, flowID string, msgID int64, preset flows.StoragePreset, node NodeOutcome) error {
+func (s *Store) storeNodeArtifacts(ctx context.Context, tx *sql.Tx, flowID string, msgID int64, preset flows.StoragePreset, node NodeOutcome) error {
 	for _, c := range node.Content {
 		if !shouldStoreStage(preset, c.Stage) {
 			continue
+		}
+		payloadVal, err := s.sealLiveBytes("live_content", flowID, msgID, node.NodeID, c.Stage, c.Payload)
+		if err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO live_content(flow_id, message_id, node_id, stage, data_type, payload)
 			VALUES(?, ?, ?, ?, ?, ?)
 			ON CONFLICT(flow_id, message_id, node_id, stage) DO UPDATE SET data_type=excluded.data_type, payload=excluded.payload`,
-			flowID, msgID, node.NodeID, c.Stage, c.DataType, c.Payload); err != nil {
+			flowID, msgID, node.NodeID, c.Stage, c.DataType, payloadVal); err != nil {
 			return err
 		}
 	}
@@ -365,11 +535,15 @@ func storeNodeArtifacts(ctx context.Context, tx *sql.Tx, flowID string, msgID in
 			if err != nil {
 				return err
 			}
+			mapVal, err := s.sealLiveMapJSON(flowID, msgID, node.NodeID, kind, b)
+			if err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO live_maps(flow_id, message_id, node_id, map_kind, data_json)
 				VALUES(?, ?, ?, ?, ?)
 				ON CONFLICT(flow_id, message_id, node_id, map_kind) DO UPDATE SET data_json=excluded.data_json`,
-				flowID, msgID, node.NodeID, kind, string(b)); err != nil {
+				flowID, msgID, node.NodeID, kind, mapVal); err != nil {
 				return err
 			}
 		}
@@ -559,6 +733,11 @@ func (s *Store) ClaimReady(ctx context.Context, flowID, nodeID string, now time.
 					payload = nil
 				} else if err != nil {
 					return err
+				} else {
+					payload, err = s.openLiveBytes("live_content", flowID, c.id, nodeID, StageEncoded, payload)
+					if err != nil {
+						return err
+					}
 				}
 				claimed = append(claimed, QueuedItem{
 					FlowID:       flowID,
@@ -630,11 +809,15 @@ func (s *Store) RecordOutcome(ctx context.Context, in OutcomeInput) (bool, error
 				if !shouldStoreStage(in.Preset, c.Stage) {
 					continue
 				}
+				payloadVal, err := s.sealLiveBytes("live_content", in.FlowID, in.MessageID, in.NodeID, c.Stage, c.Payload)
+				if err != nil {
+					return err
+				}
 				if _, err := tx.ExecContext(ctx, `
 					INSERT INTO live_content(flow_id, message_id, node_id, stage, data_type, payload)
 					VALUES(?, ?, ?, ?, ?, ?)
 					ON CONFLICT(flow_id, message_id, node_id, stage) DO UPDATE SET data_type=excluded.data_type, payload=excluded.payload`,
-					in.FlowID, in.MessageID, in.NodeID, c.Stage, c.DataType, c.Payload); err != nil {
+					in.FlowID, in.MessageID, in.NodeID, c.Stage, c.DataType, payloadVal); err != nil {
 					return err
 				}
 			}
@@ -896,13 +1079,21 @@ func (s *Store) LoadRawForReprocess(ctx context.Context, flowID string, msgID in
 	if err != nil {
 		return "", nil, nil, errs.Wrap(errs.KindInternal, "load_raw_failed", "load raw content for reprocess", err)
 	}
+	payload, err = s.openLiveBytes("live_content", flowID, msgID, srcNode, StageRaw, payload)
+	if err != nil {
+		return "", nil, nil, err
+	}
 
 	var srcJSON string
 	srcMap := make(map[string]string)
 	if err := s.db.Reader().QueryRowContext(ctx, `
 		SELECT data_json FROM live_maps WHERE flow_id=? AND message_id=? AND node_id=? AND map_kind='source'`,
 		flowID, msgID, srcNode).Scan(&srcJSON); err == nil && srcJSON != "" {
-		_ = json.Unmarshal([]byte(srcJSON), &srcMap)
+		decJSON, decErr := s.openLiveMapJSON(flowID, msgID, srcNode, "source", srcJSON)
+		if decErr != nil {
+			return "", nil, nil, decErr
+		}
+		_ = json.Unmarshal([]byte(decJSON), &srcMap)
 	}
 	_ = dataType
 	return srcNode, payload, srcMap, nil
@@ -1098,8 +1289,12 @@ func (s *Store) loadMaps(ctx context.Context, flowID string, msgID int64, nodeID
 		if err := rows.Scan(&kind, &raw); err != nil {
 			return nil, err
 		}
+		decRaw, decErr := s.openLiveMapJSON(flowID, msgID, nodeID, kind, raw)
+		if decErr != nil {
+			return nil, decErr
+		}
 		var m map[string]any
-		if json.Unmarshal([]byte(raw), &m) == nil {
+		if json.Unmarshal([]byte(decRaw), &m) == nil {
 			out[kind] = m
 		}
 	}
@@ -1121,7 +1316,11 @@ func (s *Store) loadContent(ctx context.Context, flowID string, msgID int64, nod
 		if err := rows.Scan(&stage, &dt, &payload); err != nil {
 			return nil, err
 		}
-		out[stage] = ContentPayloadDTO{DataType: dt, Payload: string(payload)}
+		decPayload, decErr := s.openLiveBytes("live_content", flowID, msgID, nodeID, stage, payload)
+		if decErr != nil {
+			return nil, decErr
+		}
+		out[stage] = ContentPayloadDTO{DataType: dt, Payload: string(decPayload)}
 	}
 	return out, rows.Err()
 }

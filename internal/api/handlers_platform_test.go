@@ -174,7 +174,26 @@ func TestPlatformRoutesConnectionsGrantsLibrariesBlobsDICOM(t *testing.T) {
 		t.Fatalf("updateConnection = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Grants create + approve + delete
+	// 2. Grants create + self-approval blocked (403) + distinct approver succeeds + delete
+	approverUser, err := authSvc.CreateUser(ctx, auth.CreateUserInput{
+		Username: "secadmin2",
+		Password: "StrongApprover-2026-1!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := azStore.PutBindings(ctx, approverUser.ID, []authz.Binding{{RoleName: "admin", ScopeKind: authz.ScopeGlobal}}, adminUser.ID); err != nil {
+		t.Fatal(err)
+	}
+	approverTok, err := authSvc.CreateAPIToken(ctx, auth.CreateTokenInput{
+		UserID:    approverUser.ID,
+		Name:      "plat-approver",
+		Scopes:    []authz.Perm{authz.PermGrantApprove},
+		CreatedBy: adminUser.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	gRec := doReq(http.MethodPost, "/api/v1/grants", map[string]any{
 		"flow_id":      "f1",
 		"profile_name": "pacs_lab",
@@ -185,7 +204,12 @@ func TestPlatformRoutesConnectionsGrantsLibrariesBlobsDICOM(t *testing.T) {
 	}
 	var gObj connections.Grant
 	_ = json.Unmarshal(gRec.Body.Bytes(), &gObj)
-	if appRec := doReq(http.MethodPost, "/api/v1/grants/"+gObj.ID+"/approve", nil, nil); appRec.Code != http.StatusOK {
+	if selfRec := doReq(http.MethodPost, "/api/v1/grants/"+gObj.ID+"/approve", nil, nil); selfRec.Code != http.StatusForbidden {
+		t.Fatalf("self-approveGrant = %d, want 403 (%s)", selfRec.Code, selfRec.Body.String())
+	}
+	if appRec := doReq(http.MethodPost, "/api/v1/grants/"+gObj.ID+"/approve", nil, map[string]string{
+		"Authorization": "Bearer " + approverTok.Plaintext,
+	}); appRec.Code != http.StatusOK {
 		t.Fatalf("approveGrant = %d %s", appRec.Code, appRec.Body.String())
 	}
 	if lRec := doReq(http.MethodGet, "/api/v1/grants?flow_id=f1", nil, nil); lRec.Code != http.StatusOK {

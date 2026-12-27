@@ -27,19 +27,21 @@ const (
 	StorageCommitEventSuccess uint16 = 1 // All referenced instances committed
 	StorageCommitEventFailure uint16 = 2 // One or more referenced instances failed
 
-	FailureProcessing                  uint16 = 0x0110
-	FailureNoSuchObjectInstance        uint16 = 0x0112
-	FailureReferencedSOPClassNotSupp   uint16 = 0x0122
-	FailureClassInstanceConflict       uint16 = 0x0119
-	FailureDuplicateTransactionUID     uint16 = 0x0131
-	FailureResourceLimitation          uint16 = 0x0213
+	FailureProcessing                uint16 = 0x0110
+	FailureNoSuchObjectInstance      uint16 = 0x0112
+	FailureReferencedSOPClassNotSupp uint16 = 0x0122
+	FailureClassInstanceConflict     uint16 = 0x0119
+	FailureDuplicateTransactionUID   uint16 = 0x0131
+	FailureResourceLimitation        uint16 = 0x0213
 )
 
-// MPPS (1.2.840.10008.3.1.2.3.3) status constants (PS3.4 Annex F).
 const (
+	// MPPS (1.2.840.10008.3.1.2.3.3) status constants (PS3.4 Annex F).
 	MPPSStatusInProgress   = "IN PROGRESS"
 	MPPSStatusCompleted    = "COMPLETED"
 	MPPSStatusDiscontinued = "DISCONTINUED"
+
+	maxDICOMRecursionDepth = 32
 )
 
 // SOPRef identifies a referenced SOP Class + SOP Instance pair.
@@ -86,9 +88,9 @@ type CommitRecord struct {
 
 // ReverseEndpoint describes a peer Storage Commitment SCP/SCU reverse N-EVENT-REPORT target.
 type ReverseEndpoint struct {
-	Addr     string
+	Addr      string
 	CallingAE string
-	CalledAE string
+	CalledAE  string
 }
 
 // ReverseAEResolver resolves peer AE titles to reverse dial targets when N-EVENT-REPORT uses a separate association.
@@ -311,10 +313,10 @@ func (s *StorageCommitmentStore) GetTransaction(ctx context.Context, txUID strin
 
 // DoseSummary extracts radiation dose attributes reported on an MPPS procedure step.
 type DoseSummary struct {
-	TotalTimeOfFluoroscopy string `json:"total_time_of_fluoroscopy,omitempty"`
-	TotalNumberOfExposures string `json:"total_number_of_exposures,omitempty"`
-	EntranceDose           string `json:"entrance_dose,omitempty"`
-	AreaDoseProduct        string `json:"area_dose_product,omitempty"`
+	TotalTimeOfFluoroscopy  string `json:"total_time_of_fluoroscopy,omitempty"`
+	TotalNumberOfExposures  string `json:"total_number_of_exposures,omitempty"`
+	EntranceDose            string `json:"entrance_dose,omitempty"`
+	AreaDoseProduct         string `json:"area_dose_product,omitempty"`
 	CommentsOnRadiationDose string `json:"comments_on_radiation_dose,omitempty"`
 }
 
@@ -494,12 +496,31 @@ func (s *MPPSStore) HandleSet(ctx context.Context, flowID, callingAE, sopInstanc
 				stateErr = errs.New(errs.KindConflict, "dicom.mpps_terminal", fmt.Sprintf("MPPS instance %s is already %s and immutable", uid, curStatus))
 				return nil
 			}
+			if curCalling != "" && callingAE != curCalling {
+				dimseStatus = dicomnet.StatusProcessingFailure
+				stateErr = errs.New(errs.KindForbidden, "dicom.mpps_calling_ae_mismatch", fmt.Sprintf("calling AE %q does not match MPPS owner %q", callingAE, curCalling))
+				return nil
+			}
 
 			baseDoc, perr := dicomdt.ParseJSON([]byte(curJSON))
 			if perr != nil {
 				baseDoc = dicomdt.NewDocument(dicomnet.TSExplicitVRLE)
 			}
 			baseDoc.Strict = false
+
+			curPatID, _ := baseDoc.Get("PatientID")
+			if newPatID, hasPID := modDoc.Get("PatientID"); hasPID && strings.TrimSpace(newPatID) != strings.TrimSpace(curPatID) {
+				dimseStatus = dicomnet.StatusInvalidAttributeValue
+				stateErr = errs.New(errs.KindValidation, "dicom.mpps_immutable_patient_id", "cannot mutate PatientID via MPPS N-SET")
+				return nil
+			}
+			curAccNum, _ := baseDoc.Get("AccessionNumber")
+			if newAccNum, hasAcc := modDoc.Get("AccessionNumber"); hasAcc && strings.TrimSpace(newAccNum) != strings.TrimSpace(curAccNum) {
+				dimseStatus = dicomnet.StatusInvalidAttributeValue
+				stateErr = errs.New(errs.KindValidation, "dicom.mpps_immutable_accession_number", "cannot mutate AccessionNumber via MPPS N-SET")
+				return nil
+			}
+
 			for tag, el := range modDoc.Elements {
 				baseDoc.Elements[tag] = el
 			}
@@ -756,7 +777,11 @@ func DecodeCommitResult(raw []byte, eventTypeID uint16) (CommitResult, error) {
 
 // EncodeDocumentExplicitLE serializes a flat/nested Document in Explicit VR Little Endian DIMSE format.
 func EncodeDocumentExplicitLE(doc *dicomdt.Document) []byte {
-	if doc == nil {
+	return encodeDocumentExplicitLEDepth(doc, 0)
+}
+
+func encodeDocumentExplicitLEDepth(doc *dicomdt.Document, depth int) []byte {
+	if doc == nil || depth > maxDICOMRecursionDepth {
 		return nil
 	}
 	tags := make([]string, 0, len(doc.Elements))
@@ -780,7 +805,7 @@ func EncodeDocumentExplicitLE(doc *dicomdt.Document) []byte {
 			for _, rawItem := range el.Value {
 				if m, ok := rawItem.(map[string]any); ok {
 					subDoc := mapToDoc(m)
-					writeSeqItem(&seq, EncodeDocumentExplicitLE(subDoc))
+					writeSeqItem(&seq, encodeDocumentExplicitLEDepth(subDoc, depth+1))
 				}
 			}
 			writeExpSQ(&b, g, e, seq.Bytes())
@@ -820,13 +845,22 @@ func DecodeDatasetDocument(raw []byte, tsUID string) (*dicomdt.Document, error) 
 }
 
 func parseBinaryElements(b []byte, implicit bool, dst map[string]*dicomdt.ElementJSON) error {
-	pos := 0
-	for pos+8 <= len(b) {
+	_, err := parseBinaryElementsDepth(b, implicit, dst, 0)
+	return err
+}
+
+func parseBinaryElementsDepth(b []byte, implicit bool, dst map[string]*dicomdt.ElementJSON, depth int) (int, error) {
+	if depth > maxDICOMRecursionDepth {
+		return 0, fmt.Errorf("DICOM dataset recursion depth exceeds %d", maxDICOMRecursionDepth)
+	}
+	pos := uint64(0)
+	total := uint64(len(b))
+	for total-pos >= 8 {
 		g := binary.LittleEndian.Uint16(b[pos : pos+2])
 		e := binary.LittleEndian.Uint16(b[pos+2 : pos+4])
 		if g == 0xFFFE && (e == 0xE00D || e == 0xE0DD) {
 			pos += 8
-			return nil
+			return int(pos), nil
 		}
 		var vr string
 		var vlen uint32
@@ -841,8 +875,8 @@ func parseBinaryElements(b []byte, implicit bool, dst map[string]*dicomdt.Elemen
 		} else {
 			vr = string(b[pos+4 : pos+6])
 			if isLongExplicitVR(vr) {
-				if pos+12 > len(b) {
-					return fmt.Errorf("truncated long explicit VR element (%04X,%04X)", g, e)
+				if total-pos < 12 {
+					return int(pos), fmt.Errorf("truncated long explicit VR element (%04X,%04X)", g, e)
 				}
 				vlen = binary.LittleEndian.Uint32(b[pos+8 : pos+12])
 				pos += 12
@@ -854,19 +888,19 @@ func parseBinaryElements(b []byte, implicit bool, dst map[string]*dicomdt.Elemen
 
 		tHex := dicomdt.FormatTag(g, e)
 		if vr == "SQ" {
-			items, nextPos, err := parseBinarySQ(b, pos, vlen, implicit)
+			items, nextPos, err := parseBinarySQDepth(b, int(pos), vlen, implicit, depth+1)
 			if err != nil {
-				return err
+				return int(pos), err
 			}
 			dst[tHex] = &dicomdt.ElementJSON{VR: "SQ", Value: items}
-			pos = nextPos
+			pos = uint64(nextPos)
 			continue
 		}
-		if vlen == 0xFFFFFFFF || pos+int(vlen) > len(b) {
-			return fmt.Errorf("invalid binary value length %d for (%04X,%04X)", vlen, g, e)
+		if vlen == 0xFFFFFFFF || uint64(vlen) > total-pos {
+			return int(pos), fmt.Errorf("invalid binary value length %d for (%04X,%04X)", vlen, g, e)
 		}
-		valBytes := b[pos : pos+int(vlen)]
-		pos += int(vlen)
+		valBytes := b[pos : pos+uint64(vlen)]
+		pos += uint64(vlen)
 
 		switch vr {
 		case "US":
@@ -889,40 +923,44 @@ func parseBinaryElements(b []byte, implicit bool, dst map[string]*dicomdt.Elemen
 			dst[tHex] = &dicomdt.ElementJSON{VR: vr, Value: []any{s}}
 		}
 	}
-	return nil
+	return int(pos), nil
 }
 
-func parseBinarySQ(b []byte, start int, sqLen uint32, implicit bool) ([]any, int, error) {
-	pos := start
-	end := len(b)
+func parseBinarySQDepth(b []byte, start int, sqLen uint32, implicit bool, depth int) ([]any, int, error) {
+	if depth > maxDICOMRecursionDepth {
+		return nil, start, fmt.Errorf("DICOM sequence recursion depth exceeds %d", maxDICOMRecursionDepth)
+	}
+	pos := uint64(start)
+	end := uint64(len(b))
 	if sqLen != 0xFFFFFFFF {
-		if start+int(sqLen) > len(b) {
-			return nil, pos, fmt.Errorf("truncated SQ length %d", sqLen)
+		if uint64(sqLen) > end-pos {
+			return nil, int(pos), fmt.Errorf("truncated SQ length %d", sqLen)
 		}
-		end = start + int(sqLen)
+		end = pos + uint64(sqLen)
 	}
 	var items []any
-	for pos+8 <= end {
+	for end-pos >= 8 {
 		g := binary.LittleEndian.Uint16(b[pos : pos+2])
 		e := binary.LittleEndian.Uint16(b[pos+2 : pos+4])
 		ilen := binary.LittleEndian.Uint32(b[pos+4 : pos+8])
 		pos += 8
 		if g == 0xFFFE && e == 0xE0DD {
-			return items, pos, nil
+			return items, int(pos), nil
 		}
 		if g != 0xFFFE || e != 0xE000 {
 			break
 		}
 		itemEnd := end
 		if ilen != 0xFFFFFFFF {
-			if pos+int(ilen) > end {
-				return nil, pos, fmt.Errorf("truncated SQ item length %d", ilen)
+			if uint64(ilen) > end-pos {
+				return nil, int(pos), fmt.Errorf("truncated SQ item length %d", ilen)
 			}
-			itemEnd = pos + int(ilen)
+			itemEnd = pos + uint64(ilen)
 		}
 		subElems := make(map[string]*dicomdt.ElementJSON)
-		if err := parseBinaryElements(b[pos:itemEnd], implicit, subElems); err != nil {
-			return nil, pos, err
+		consumed, err := parseBinaryElementsDepth(b[pos:itemEnd], implicit, subElems, depth+1)
+		if err != nil {
+			return nil, int(pos), err
 		}
 		m := make(map[string]any, len(subElems))
 		for k, v := range subElems {
@@ -932,11 +970,13 @@ func parseBinarySQ(b []byte, start int, sqLen uint32, implicit bool) ([]any, int
 		if ilen != 0xFFFFFFFF {
 			pos = itemEnd
 		} else {
-			// Skip until after Item Delimitation Tag (FFFE,E00D) if present.
-			pos = itemEnd
+			if consumed <= 0 {
+				return nil, int(pos), fmt.Errorf("unterminated undefined-length SQ item")
+			}
+			pos += uint64(consumed)
 		}
 	}
-	return items, end, nil
+	return items, int(end), nil
 }
 
 func extractSOPSequence(doc *dicomdt.Document, seqTag string) []SOPRef {
@@ -1098,4 +1138,3 @@ func writeSeqItem(w *bytes.Buffer, payload []byte) {
 	w.Write(hdr[:])
 	w.Write(payload)
 }
-

@@ -62,7 +62,8 @@ type Store struct {
 	forwarder Forwarder
 	onErr     func(error)
 
-	// Writer-goroutine-only chain tip state (plus recovery flag).
+	// Chain tip state protected by stateMu across RecordSync/async/PruneBefore.
+	stateMu   sync.Mutex
 	headID    int64
 	headHash  []byte
 	needsSync bool
@@ -355,7 +356,9 @@ func (s *Store) commitBatch(ctx context.Context, items []asyncItem) error {
 		},
 	})
 	if err != nil {
+		s.stateMu.Lock()
 		s.needsSync = true
+		s.stateMu.Unlock()
 		return err
 	}
 	if s.forwarder != nil {
@@ -367,6 +370,9 @@ func (s *Store) commitBatch(ctx context.Context, items []asyncItem) error {
 }
 
 func (s *Store) appendInTx(ctx context.Context, tx *sql.Tx, tsNs int64, ev Event) (Record, error) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
 	if s.db.IsPostgres() {
 		// Serialize hash-chain extensions across multi-node writers on PostgreSQL.
 		if _, err := tx.ExecContext(ctx, `LOCK TABLE audit_events IN EXCLUSIVE MODE`); err != nil {
@@ -653,7 +659,9 @@ func (s *Store) PruneBefore(ctx context.Context, cutoffNs int64) (int64, *Checkp
 				LastDeletedHash: lastHash,
 				DeletedCount:    count,
 			}
+			s.stateMu.Lock()
 			s.needsSync = true
+			s.stateMu.Unlock()
 			return nil
 		},
 	})
@@ -701,18 +709,18 @@ func (s *Store) Export(ctx context.Context, f QueryFilter, format ExportFormat, 
 		if err := cw.Write([]string{
 			strconv.FormatInt(rec.ID, 10),
 			strconv.FormatInt(rec.TsNs, 10),
-			rec.ActorType,
-			rec.ActorID,
-			rec.ActorName,
-			rec.IP,
-			rec.RequestID,
-			rec.Action,
-			rec.TargetType,
-			rec.TargetID,
-			rec.FlowID,
-			string(rec.Outcome),
-			rec.Reason,
-			rec.DetailJSON,
+			neutralizeCSVCell(rec.ActorType),
+			neutralizeCSVCell(rec.ActorID),
+			neutralizeCSVCell(rec.ActorName),
+			neutralizeCSVCell(rec.IP),
+			neutralizeCSVCell(rec.RequestID),
+			neutralizeCSVCell(rec.Action),
+			neutralizeCSVCell(rec.TargetType),
+			neutralizeCSVCell(rec.TargetID),
+			neutralizeCSVCell(rec.FlowID),
+			neutralizeCSVCell(string(rec.Outcome)),
+			neutralizeCSVCell(rec.Reason),
+			neutralizeCSVCell(rec.DetailJSON),
 			hex.EncodeToString(rec.Hash),
 		}); err != nil {
 			return 0, err
@@ -720,6 +728,18 @@ func (s *Store) Export(ctx context.Context, f QueryFilter, format ExportFormat, 
 	}
 	cw.Flush()
 	return int64(len(recs)), cw.Error()
+}
+
+func neutralizeCSVCell(s string) string {
+	if s == "" {
+		return ""
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	default:
+		return s
+	}
 }
 
 // AnchorDailyHead snapshots the current chain head and pushes it to Forwarder if configured.

@@ -40,6 +40,8 @@ type Options struct {
 	Dialect         string
 	Path            string
 	PostgresDSN     string
+	SSLMode         string
+	Schema          string
 	MaxOpenConns    int
 	MaxIdleConns    int
 	ConnMaxLifetime time.Duration
@@ -296,6 +298,9 @@ func (s *Store) Backup(ctx context.Context, dstPath string) error {
 	// (MaxOpenConns=1) serializes cleanly behind any active group-commit transaction.
 	if _, err := s.writerDB.ExecContext(ctx, "VACUUM INTO ?", dstPath); err != nil {
 		return errs.Wrap(errs.KindInternal, "sqlite_backup_failed", "vacuum into backup file", err)
+	}
+	if err := os.Chmod(dstPath, 0o600); err != nil {
+		return errs.Wrap(errs.KindInternal, "sqlite_backup_chmod_failed", "restrict backup file permissions to 0600", err)
 	}
 	return nil
 }

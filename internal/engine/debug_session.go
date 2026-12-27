@@ -484,7 +484,7 @@ func (m *Manager) runDebugDAG(
 				Source: script.Source{Name: inputNode.ID + ".source", Kind: script.KindScriptSource, Language: def.ScriptLanguage, Code: props.Code, Libraries: libs},
 				Input: script.Input{
 					MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: inputNode.ID, ReceivedAt: now,
-					SourceMap: srcAnyMap, FlowMap: flowMap, GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM,
+					SourceMap: srcAnyMap, FlowMap: flowMap, GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true,
 				},
 				Controller: sess.ctrl,
 			})
@@ -506,7 +506,7 @@ func (m *Manager) runDebugDAG(
 			Input: script.Input{
 				MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: inputNode.ID, ReceivedAt: now,
 				RawString: req.Payload, SourceMap: srcAnyMap, FlowMap: flowMap,
-				GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM,
+				GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true,
 			},
 			Controller: sess.ctrl,
 		})
@@ -546,7 +546,7 @@ func (m *Manager) runDebugDAG(
 			Input: script.Input{
 				MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: inputNode.ID, ReceivedAt: now,
 				InboundType: inboundType, Document: doc.Clone(), SourceMap: srcAnyMap, FlowMap: flowMap,
-				GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, MetadataSchema: schema,
+				GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true, MetadataSchema: schema,
 			},
 			Controller: sess.ctrl,
 		})
@@ -577,7 +577,7 @@ func (m *Manager) runDebugDAG(
 			Input: script.Input{
 				MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: inputNode.ID, ReceivedAt: now,
 				InboundType: inboundType, OutboundType: outboundType, Document: doc, SourceMap: srcAnyMap, FlowMap: flowMap,
-				GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, MetadataSchema: schema,
+				GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true, MetadataSchema: schema,
 			},
 			Controller: sess.ctrl,
 		})
@@ -642,7 +642,7 @@ func (m *Manager) runDebugDAG(
 				Input: script.Input{
 					MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: node.ID, ReceivedAt: now,
 					InboundType: inDT, Document: cur.doc.Clone(), SourceMap: srcAnyMap, FlowMap: cur.flowMap, ConnectorMap: connMap,
-					GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, MetadataSchema: schema,
+					GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true, MetadataSchema: schema,
 				},
 				Controller: sess.ctrl,
 			})
@@ -669,7 +669,7 @@ func (m *Manager) runDebugDAG(
 				Input: script.Input{
 					MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: node.ID, ReceivedAt: now,
 					InboundType: inDT, OutboundType: outDT, Document: cur.doc, SourceMap: srcAnyMap, FlowMap: cur.flowMap, ConnectorMap: connMap,
-					GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, MetadataSchema: schema,
+					GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true, MetadataSchema: schema,
 				},
 				Controller: sess.ctrl,
 			})
@@ -730,7 +730,7 @@ func (m *Manager) runDebugDAG(
 						MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: node.ID, ReceivedAt: now,
 						InboundType: outDT, OutboundType: outDT, Document: cur.doc, RawString: string(encoded),
 						SourceMap: srcAnyMap, FlowMap: cur.flowMap, ConnectorMap: connMap,
-						GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, MetadataSchema: schema,
+						GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true, MetadataSchema: schema,
 					},
 					Controller: sess.ctrl,
 				})
@@ -761,7 +761,7 @@ func (m *Manager) runDebugDAG(
 					MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: node.ID, ReceivedAt: now,
 					Document: respDoc, RespStatus: sim.Status, RespText: sim.Text,
 					SourceMap: srcAnyMap, FlowMap: cur.flowMap, ConnectorMap: connMap,
-					GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, MetadataSchema: schema,
+					GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true, MetadataSchema: schema,
 				},
 				Controller: sess.ctrl,
 			})
@@ -781,7 +781,7 @@ func (m *Manager) runDebugDAG(
 			Source: script.Source{Name: "postprocess", Kind: script.KindPostprocessor, Language: effectiveScriptLang(def.ScriptLanguage, def.Scripts.Postprocess.Language), Code: def.Scripts.Postprocess.Script, Libraries: libs},
 			Input: script.Input{
 				MessageID: 0, FlowID: flowID, FlowName: flowName, ReceivedAt: now,
-				SourceMap: srcAnyMap, FlowMap: flowMap, GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM,
+				SourceMap: srcAnyMap, FlowMap: flowMap, GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true,
 			},
 			Controller: sess.ctrl,
 		})

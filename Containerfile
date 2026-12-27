@@ -2,7 +2,7 @@
 # Multi-stage static OCI Containerfile (CGO_ENABLED=0, distroless/static nonroot).
 # Targets: engine, designer, viewer, mllp-proxy
 
-FROM docker.io/library/node:22-slim AS web-builder
+FROM docker.io/library/node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -10,7 +10,7 @@ COPY web/ ./
 COPY cmd/ /src/cmd/
 RUN npm run build
 
-FROM docker.io/library/golang:1.26 AS go-builder
+FROM docker.io/library/golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
@@ -33,42 +33,42 @@ RUN MOD=$(go list -m) \
     && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-viewer ./cmd/joy-connect-viewer \
     && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-mllp-proxy ./cmd/joy-connect-mllp-proxy
 
-FROM gcr.io/distroless/static-debian12:nonroot AS engine
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS engine
 LABEL org.opencontainers.image.title="joy-connect-engine" \
       org.opencontainers.image.licenses="MPL-2.0"
 COPY --from=go-builder /out/joy-connect-engine /usr/local/bin/joy-connect-engine
 VOLUME ["/var/lib/joy-connect"]
-EXPOSE 8442 6661 11112
+EXPOSE 8443 6661 11112
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["/usr/local/bin/joy-connect-engine", "healthcheck", "--url", "https://127.0.0.1:8442/readyz", "--insecure-skip-verify"]
+  CMD ["/usr/local/bin/joy-connect-engine", "healthcheck", "--url", "https://127.0.0.1:8443/readyz", "--insecure-skip-verify"]
 ENTRYPOINT ["/usr/local/bin/joy-connect-engine"]
 CMD ["serve", "--config", "/etc/joy-connect/joy-connect.toml"]
 
-FROM gcr.io/distroless/static-debian12:nonroot AS engine-slim
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS engine-slim
 LABEL org.opencontainers.image.title="joy-connect-engine-slim" \
       org.opencontainers.image.licenses="MPL-2.0"
 COPY --from=go-builder /out/joy-connect-engine-slim /usr/local/bin/joy-connect-engine
 VOLUME ["/var/lib/joy-connect"]
-EXPOSE 8442 6661 11112
+EXPOSE 8443 6661 11112
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["/usr/local/bin/joy-connect-engine", "healthcheck", "--url", "https://127.0.0.1:8442/readyz", "--insecure-skip-verify"]
+  CMD ["/usr/local/bin/joy-connect-engine", "healthcheck", "--url", "https://127.0.0.1:8443/readyz", "--insecure-skip-verify"]
 ENTRYPOINT ["/usr/local/bin/joy-connect-engine"]
 CMD ["serve", "--config", "/etc/joy-connect/joy-connect.toml"]
 
-FROM gcr.io/distroless/static-debian12:nonroot AS designer
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS designer
 COPY --from=go-builder /out/joy-connect-designer /usr/local/bin/joy-connect-designer
-EXPOSE 8443
+EXPOSE 8444
 ENTRYPOINT ["/usr/local/bin/joy-connect-designer"]
 CMD ["serve", "--config", "/etc/joy-connect/designer.toml"]
 
-FROM gcr.io/distroless/static-debian12:nonroot AS viewer
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS viewer
 COPY --from=go-builder /out/joy-connect-viewer /usr/local/bin/joy-connect-viewer
-EXPOSE 8444
+EXPOSE 8445
 ENTRYPOINT ["/usr/local/bin/joy-connect-viewer"]
 CMD ["serve", "--config", "/etc/joy-connect/viewer.toml"]
 
-FROM gcr.io/distroless/static-debian12:nonroot AS mllp-proxy
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS mllp-proxy
 COPY --from=go-builder /out/joy-connect-mllp-proxy /usr/local/bin/joy-connect-mllp-proxy
 EXPOSE 6662
 ENTRYPOINT ["/usr/local/bin/joy-connect-mllp-proxy"]
-CMD ["serve", "--config", "/etc/joy-connect/mllp-proxy.toml"]
+CMD ["run", "--config", "/etc/joy-connect/mllp-proxy.toml"]

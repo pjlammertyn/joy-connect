@@ -22,6 +22,7 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/ids"
 	"github.com/pjlammertyn/joy-connect/internal/logging"
 	"github.com/pjlammertyn/joy-connect/internal/metrics"
+	"github.com/pjlammertyn/joy-connect/internal/ops"
 	"github.com/pjlammertyn/joy-connect/internal/telemetry"
 	"github.com/pjlammertyn/joy-connect/internal/version"
 )
@@ -41,10 +42,10 @@ type AuthContext struct {
 	stepUpFn    func(action string) error
 }
 
-// CheckStepUp enforces optional WebAuthn uv=required step-up for cookie-authenticated sessions.
+// CheckStepUp enforces optional WebAuthn uv=required step-up for sessions and fails closed for API tokens (H-5).
 func CheckStepUp(ctx context.Context, action string) error {
 	ac, ok := AuthFromContext(ctx)
-	if !ok || ac.AuthMethod != "session" || ac.stepUpFn == nil {
+	if !ok || ac.stepUpFn == nil {
 		return nil
 	}
 	return ac.stepUpFn(action)
@@ -69,6 +70,7 @@ type Dependencies struct {
 	Auth            *auth.Service
 	Authz           *authz.Evaluator
 	Audit           *audit.Store
+	Approvals       *ops.ApprovalStore
 	Idempotency     *IdempotencyStore
 	Limiter         *auth.Limiter
 	Logger          *slog.Logger
@@ -438,6 +440,12 @@ func wrapAuthentication(rt Route, deps Dependencies, trusted []netip.Prefix, nex
 				Principal:  principal,
 				Token:      &tok,
 				AuthMethod: "token",
+				stepUpFn: func(action string) error {
+					if deps.Auth != nil && deps.Auth.RequiresStepUp(action) {
+						return errs.New(errs.KindForbidden, "step_up_token_forbidden", fmt.Sprintf("API tokens cannot perform step-up protected action %s", action))
+					}
+					return nil
+				},
 			}
 		} else {
 			cookie, err := r.Cookie(auth.SessionCookieName)
@@ -451,7 +459,12 @@ func wrapAuthentication(rt Route, deps Dependencies, trusted []netip.Prefix, nex
 				WriteProblem(w, r, err)
 				return
 			}
-			if sess.Restricted && !rt.AllowRestricted {
+			if sess.MustChangePassword {
+				if rt.Pattern != "/api/v1/auth/me" && rt.Pattern != "/api/v1/auth/logout" && rt.Pattern != "/api/v1/me/password" {
+					WriteProblem(w, r, errs.New(errs.KindForbidden, "password_change_required", "password change required before accessing this resource"))
+					return
+				}
+			} else if sess.Restricted && !rt.AllowRestricted {
 				WriteProblem(w, r, errs.New(errs.KindForbidden, "mfa_enrollment_required", "restricted session requires MFA enrollment"))
 				return
 			}
@@ -567,10 +580,36 @@ func wrapAuthorization(rt Route, deps Dependencies, trusted []netip.Prefix, next
 			WriteProblem(w, r, err)
 			return
 		}
-		if stepAction := stepUpActionForRoute(rt); stepAction != "" {
+		for _, stepAction := range stepUpActionsForRoute(rt) {
 			if err := CheckStepUp(r.Context(), stepAction); err != nil {
 				WriteProblem(w, r, err)
 				return
+			}
+		}
+		if deps.Approvals != nil {
+			if action := fourEyesActionForRoute(deps.Authz, rt); action != "" {
+				var body []byte
+				if r.Body != nil {
+					var bErr error
+					body, bErr = readBoundedBody(r.Body, int64(deps.APIConfig.MaxBody))
+					if bErr != nil {
+						WriteProblem(w, r, bErr)
+						return
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
+				}
+				payloadHash := ops.PayloadSHA256(body)
+				if _, err := deps.Approvals.Consume(
+					r.Context(),
+					r.Header.Get("X-Approval-Id"),
+					action,
+					string(res.Kind),
+					res.FlowID,
+					payloadHash,
+				); err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
 			}
 		}
 
@@ -603,7 +642,7 @@ func wrapIdempotency(rt Route, deps Dependencies, next http.Handler) http.Handle
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		reqHash := HashIdempotentRequest(r.Method, r.URL.Path, body)
+		reqHash := HashIdempotentRequestWithQuery(r.Method, r.URL.Path, r.URL.RawQuery, body)
 
 		rec, found, err := deps.Idempotency.Lookup(r.Context(), ac.Principal.ID, rt.ID, key, reqHash)
 		if err != nil {
@@ -802,20 +841,41 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix) string {
 	if len(trusted) > 0 {
 		if addr, err := netip.ParseAddr(remote); err == nil {
 			addr = addr.Unmap()
-			for _, pfx := range trusted {
-				if pfx.Contains(addr) {
-					if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-						first, _, _ := strings.Cut(xff, ",")
-						if client := stripPort(first); client != "" {
-							return client
+			if ipInPrefixes(addr, trusted) {
+				var entries []string
+				for _, hdr := range r.Header.Values("X-Forwarded-For") {
+					for _, part := range strings.Split(hdr, ",") {
+						if s := strings.TrimSpace(part); s != "" {
+							entries = append(entries, s)
 						}
 					}
-					break
+				}
+				// Walk right-to-left skipping trusted proxy hops (H-1).
+				for i := len(entries) - 1; i >= 0; i-- {
+					cand := stripPort(entries[i])
+					parsed, pErr := netip.ParseAddr(cand)
+					if pErr != nil {
+						continue
+					}
+					parsed = parsed.Unmap()
+					if ipInPrefixes(parsed, trusted) {
+						continue
+					}
+					return parsed.String()
 				}
 			}
 		}
 	}
 	return remote
+}
+
+func ipInPrefixes(addr netip.Addr, prefixes []netip.Prefix) bool {
+	for _, pfx := range prefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func stripPort(raw string) string {
@@ -837,14 +897,53 @@ func isOriginAllowed(origin string, allowed []string) bool {
 }
 
 func stepUpActionForRoute(rt Route) string {
+	actions := stepUpActionsForRoute(rt)
+	if len(actions) > 0 {
+		return actions[0]
+	}
+	return ""
+}
+
+func stepUpActionsForRoute(rt Route) []string {
+	var out []string
+	seen := make(map[string]struct{}, 4)
+	add := func(a string) {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			return
+		}
+		if _, ok := seen[a]; !ok {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
 	switch rt.Permission {
 	case authz.PermMessageReadContent:
-		return "message:read_content"
+		add("message:read_content")
 	case authz.PermSecretWrite:
-		return "secrets:write"
+		add("secrets:write")
 	}
 	if rt.Pattern == "/api/v1/approvals/{id}/approve" || rt.Pattern == "/api/v1/approvals/{id}/reject" {
-		return "approvals"
+		add("approvals")
+	}
+	if rt.Permission != "" {
+		add(string(rt.Permission))
+	}
+	if rt.AuditAction != "" {
+		add(rt.AuditAction)
+	}
+	return out
+}
+
+func fourEyesActionForRoute(eval *authz.Evaluator, rt Route) string {
+	if eval == nil {
+		return ""
+	}
+	if rt.Permission != "" && eval.RequiresFourEyes(string(rt.Permission)) {
+		return string(rt.Permission)
+	}
+	if rt.AuditAction != "" && eval.RequiresFourEyes(rt.AuditAction) {
+		return rt.AuditAction
 	}
 	return ""
 }

@@ -4,14 +4,23 @@ package fhir
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	fhirmodel "github.com/pjlammertyn/joy-connect/internal/datatype/fhir"
+	"github.com/pjlammertyn/joy-connect/internal/httpx"
 	"github.com/pjlammertyn/joy-connect/internal/ids"
+)
+
+var (
+	validFHIRIDRe           = regexp.MustCompile(`^[A-Za-z0-9\-\.]{1,64}$`)
+	validFHIRResourceTypeRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,63}$`)
 )
 
 // IngestFunc handles a validated FHIR resource ingested via the write-only FHIR listener.
@@ -22,7 +31,12 @@ type ListenerConfig struct {
 	BasePath     string // e.g. "/fhir"
 	Version      fhirmodel.Version
 	MaxBodyBytes int64
-	AllowXML     bool // Phase 2 (M10): accept application/fhir+xml and application/xml
+	AllowXML     bool           // Phase 2 (M10): accept application/fhir+xml and application/xml
+	AuthType     httpx.AuthType // optional: "" | none | bearer | basic
+	Token        string
+	Username     string
+	Password     string
+	AuthFunc     func(r *http.Request) bool // optional custom auth verifier
 }
 
 // Listener serves a write-only FHIR REST endpoint (POST /{Type}, POST / Bundle, GET /metadata).
@@ -63,6 +77,10 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeOutcome(w, http.StatusMethodNotAllowed, "not-supported", "method not allowed")
 		return
 	}
+	if !l.authenticate(r) {
+		writeOutcome(w, http.StatusUnauthorized, "login", "unauthorized")
+		return
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(r.Body, l.cfg.MaxBodyBytes+1))
 	if err != nil {
@@ -88,7 +106,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		doc, err = fhirmodel.Parse(raw, fhirmodel.ParseOptions{Version: l.cfg.Version})
 	}
 	if err != nil {
-		writeOutcome(w, http.StatusBadRequest, "structure", err.Error())
+		writeOutcome(w, http.StatusBadRequest, "structure", "invalid FHIR resource payload")
 		return
 	}
 	if isXML {
@@ -105,23 +123,65 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if l.handler != nil {
 		if err := l.handler(r.Context(), doc.ResourceType(), raw); err != nil {
-			writeOutcome(w, http.StatusBadGateway, "exception", err.Error())
+			writeOutcome(w, http.StatusBadGateway, "exception", "resource ingestion failed")
 			return
 		}
 	}
 
 	assignedID := doc.ID()
+	if assignedID != "" && !validFHIRIDRe.MatchString(assignedID) {
+		writeOutcome(w, http.StatusBadRequest, "invalid", "invalid resource id format")
+		return
+	}
 	if assignedID == "" {
 		if uid, err := l.ids.New(); err == nil {
 			assignedID = uid.String()
 		}
 	}
 	w.Header().Set("Content-Type", "application/fhir+json")
-	if assignedID != "" {
+	if assignedID != "" && validFHIRIDRe.MatchString(assignedID) && validFHIRResourceTypeRe.MatchString(doc.ResourceType()) {
 		w.Header().Set("Location", fmt.Sprintf("%s/%s/%s/_history/1", strings.TrimRight(l.cfg.BasePath, "/"), doc.ResourceType(), assignedID))
 	}
 	w.WriteHeader(http.StatusCreated)
 	writeOutcomeBody(w, "information", "informational", "accepted")
+}
+
+func (l *Listener) authenticate(r *http.Request) bool {
+	if l.cfg.AuthFunc != nil && !l.cfg.AuthFunc(r) {
+		return false
+	}
+	switch l.cfg.AuthType {
+	case "", httpx.AuthNone:
+		return true
+	case httpx.AuthBearer:
+		if l.cfg.Token == "" {
+			return false
+		}
+		authz := r.Header.Get("Authorization")
+		const prefix = "Bearer "
+		if !strings.HasPrefix(authz, prefix) {
+			return false
+		}
+		tok := strings.TrimPrefix(authz, prefix)
+		return subtle.ConstantTimeCompare([]byte(tok), []byte(l.cfg.Token)) == 1
+	case httpx.AuthBasic:
+		if l.cfg.Username == "" || l.cfg.Password == "" {
+			return false
+		}
+		authz := r.Header.Get("Authorization")
+		const prefix = "Basic "
+		if !strings.HasPrefix(authz, prefix) {
+			return false
+		}
+		dec, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(authz, prefix))
+		if err != nil {
+			return false
+		}
+		expected := l.cfg.Username + ":" + l.cfg.Password
+		return subtle.ConstantTimeCompare(dec, []byte(expected)) == 1
+	default:
+		return false
+	}
 }
 
 func (l *Listener) writeCapabilityStatement(w http.ResponseWriter) {

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	lua "github.com/yuin/gopher-lua"
 	_ "modernc.org/sqlite"
@@ -19,13 +21,23 @@ import (
 const defaultMaxDBRows = 1000
 
 type dbHandle struct {
-	sqlDB   *sql.DB
-	prof    connections.Profile
-	flowID  string
-	reg     *Registry
-	cc      CallContext
-	budget  *CallBudget
-	maxRows int
+	sqlDB     *sql.DB
+	closeOnce sync.Once
+	prof      connections.Profile
+	flowID    string
+	reg       *Registry
+	cc        CallContext
+	budget    *CallBudget
+	maxRows   int
+}
+
+func (h *dbHandle) close() {
+	if h == nil || h.sqlDB == nil {
+		return
+	}
+	h.closeOnce.Do(func() {
+		_ = h.sqlDB.Close()
+	})
 }
 
 func (r *Registry) installDBModule(L *lua.LState, env *lua.LTable, cc CallContext, budget *CallBudget) {
@@ -97,9 +109,9 @@ func (r *Registry) installDBModule(L *lua.LState, env *lua.LTable, cc CallContex
 			return 2
 		}
 		stmt := L.CheckString(2)
-		if isDDLStatement(stmt) {
+		if err := validateSQLForExec(stmt); err != nil {
 			L.Push(lua.LNil)
-			L.Push(lua.LString("DDL statements are forbidden in scripts"))
+			L.Push(lua.LString(err.Error()))
 			return 2
 		}
 		args := collectSQLArgs(L, 3)
@@ -120,8 +132,8 @@ func (r *Registry) installDBModule(L *lua.LState, env *lua.LTable, cc CallContex
 
 	methods.RawSetString("close", L.NewFunction(func(L *lua.LState) int {
 		h := checkDBHandle(L)
-		if h != nil && h.sqlDB != nil {
-			_ = h.sqlDB.Close()
+		if h != nil {
+			h.close()
 		}
 		return 0
 	}))
@@ -162,8 +174,7 @@ func (r *Registry) installDBModule(L *lua.LState, env *lua.LTable, cc CallContex
 		sqldb.SetMaxIdleConns(2)
 		sqldb.SetConnMaxLifetime(30 * time.Minute)
 
-		ud := L.NewUserData()
-		ud.Value = &dbHandle{
+		h := &dbHandle{
 			sqlDB:   sqldb,
 			prof:    prof,
 			flowID:  cc.FlowID,
@@ -172,6 +183,12 @@ func (r *Registry) installDBModule(L *lua.LState, env *lua.LTable, cc CallContex
 			budget:  budget,
 			maxRows: defaultMaxDBRows,
 		}
+		if cc.OnCleanup != nil {
+			cc.OnCleanup(h.close)
+		}
+
+		ud := L.NewUserData()
+		ud.Value = h
 		L.SetMetatable(ud, mt)
 		L.Push(ud)
 		return 1
@@ -191,12 +208,18 @@ func checkDBHandle(L *lua.LState) *dbHandle {
 }
 
 func (h *dbHandle) execQuery(query string, args []any) ([]any, error) {
-	if isDDLStatement(query) {
-		return nil, fmt.Errorf("DDL statements are forbidden")
+	if err := validateSQLForQuery(query); err != nil {
+		return nil, err
 	}
 	qctx, cancel := context.WithTimeout(h.cc.Context, 5*time.Second)
 	defer cancel()
-	rows, err := h.sqlDB.QueryContext(qctx, query, args...)
+	tx, err := h.sqlDB.BeginTx(qctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(qctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -262,8 +285,17 @@ func (r *Registry) buildDBDSN(ctx context.Context, prof connections.Profile) (st
 		port = int(p)
 	}
 
+	readOnly := prof.ReadOnlyDB()
+	encryptDisabled := false
+	if enc, ok := prof.Config["encrypt"].(bool); ok && !enc {
+		encryptDisabled = true
+	}
+
 	switch drv {
 	case "sqlite":
+		if readOnly {
+			return "sqlite", sqliteReadOnlyDSN(database), nil
+		}
 		return "sqlite", database, nil
 	case "postgres":
 		if port == 0 {
@@ -277,8 +309,11 @@ func (r *Registry) buildDBDSN(ctx context.Context, prof connections.Profile) (st
 		}
 		q := u.Query()
 		q.Set("sslmode", "verify-full")
-		if enc, ok := prof.Config["encrypt"].(bool); ok && !enc {
+		if encryptDisabled {
 			q.Set("sslmode", "disable")
+		}
+		if readOnly {
+			q.Set("default_transaction_read_only", "on")
 		}
 		u.RawQuery = q.Encode()
 		return "pgx", u.String(), nil
@@ -286,7 +321,11 @@ func (r *Registry) buildDBDSN(ctx context.Context, prof connections.Profile) (st
 		if port == 0 {
 			port = 3306
 		}
-		return "mysql", fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true", user, pass, host, port, database), nil
+		dsn, err := formatMySQLDSN(user, pass, host, port, database, encryptDisabled)
+		if err != nil {
+			return "", "", err
+		}
+		return "mysql", dsn, nil
 	case "mssql":
 		if port == 0 {
 			port = 1433
@@ -325,12 +364,200 @@ func collectSQLArgs(L *lua.LState, startIdx int) []any {
 	return args
 }
 
-func isDDLStatement(q string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(q))
-	for _, pfx := range []string{"CREATE ", "DROP ", "ALTER ", "TRUNCATE ", "ATTACH ", "DETACH ", "PRAGMA "} {
-		if strings.HasPrefix(upper, pfx) {
-			return true
+func sqliteReadOnlyDSN(database string) string {
+	if database == ":memory:" {
+		return "file::memory:?mode=memory&_pragma=query_only(ON)"
+	}
+	if strings.HasPrefix(database, "file:") {
+		if u, err := url.Parse(database); err == nil {
+			q := u.Query()
+			q.Set("mode", "ro")
+			q.Add("_pragma", "query_only(ON)")
+			u.RawQuery = q.Encode()
+			return u.String()
 		}
 	}
-	return false
+	u := &url.URL{Scheme: "file", Path: database}
+	q := u.Query()
+	q.Set("mode", "ro")
+	q.Add("_pragma", "query_only(ON)")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+var forbiddenSQLKeywords = map[string]struct{}{
+	"CREATE":   {},
+	"DROP":     {},
+	"ALTER":    {},
+	"TRUNCATE": {},
+	"ATTACH":   {},
+	"DETACH":   {},
+	"PRAGMA":   {},
+	"VACUUM":   {},
+	"COPY":     {},
+	"DO":       {},
+	"GRANT":    {},
+	"REVOKE":   {},
+}
+
+var allowedQueryStartKeywords = map[string]struct{}{
+	"SELECT":  {},
+	"WITH":    {},
+	"EXPLAIN": {},
+}
+
+func validateSQLForQuery(q string) error {
+	tokens, err := tokenizeSQL(q)
+	if err != nil {
+		return err
+	}
+	if len(tokens) == 0 {
+		return fmt.Errorf("empty SQL query")
+	}
+	if _, ok := allowedQueryStartKeywords[tokens[0]]; !ok {
+		return fmt.Errorf("query must start with SELECT, WITH, or EXPLAIN (got %s)", tokens[0])
+	}
+	for _, tok := range tokens {
+		if _, blocked := forbiddenSQLKeywords[tok]; blocked {
+			return fmt.Errorf("forbidden SQL keyword %s in script query", tok)
+		}
+	}
+	return nil
+}
+
+func validateSQLForExec(q string) error {
+	tokens, err := tokenizeSQL(q)
+	if err != nil {
+		return err
+	}
+	if len(tokens) == 0 {
+		return fmt.Errorf("empty SQL statement")
+	}
+	for _, tok := range tokens {
+		if _, blocked := forbiddenSQLKeywords[tok]; blocked {
+			return fmt.Errorf("DDL/administrative SQL statement %s is forbidden in scripts", tok)
+		}
+	}
+	return nil
+}
+
+// isDDLStatement reports whether q fails script SQL DDL/multi-statement validation.
+func isDDLStatement(q string) bool {
+	return validateSQLForExec(q) != nil
+}
+
+// tokenizeSQL strips comments and string/identifier literals, rejects multi-statement semicolons,
+// and returns uppercase SQL keyword/identifier tokens.
+func tokenizeSQL(q string) ([]string, error) {
+	var tokens []string
+	seenSemicolon := false
+	n := len(q)
+	for i := 0; i < n; {
+		c := q[i]
+		if unicode.IsSpace(rune(c)) {
+			i++
+			continue
+		}
+		// Line comment: -- ...
+		if c == '-' && i+1 < n && q[i+1] == '-' {
+			i += 2
+			for i < n && q[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment: /* ... */
+		if c == '/' && i+1 < n && q[i+1] == '*' {
+			i += 2
+			closed := false
+			for i+1 < n {
+				if q[i] == '*' && q[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated SQL block comment")
+			}
+			continue
+		}
+		// Quoted strings/identifiers: '...', "...", `...`
+		if c == '\'' || c == '"' || c == '`' {
+			if seenSemicolon {
+				return nil, fmt.Errorf("multi-statement SQL is forbidden")
+			}
+			quote := c
+			i++
+			for i < n {
+				if q[i] == quote {
+					if i+1 < n && q[i+1] == quote {
+						i += 2 // escaped quote
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Postgres dollar-quoted strings: $tag$...$tag$
+		if c == '$' {
+			endTag := strings.IndexByte(q[i+1:], '$')
+			if endTag >= 0 {
+				tag := q[i : i+endTag+2]
+				validTag := true
+				for k := 1; k < len(tag)-1; k++ {
+					ch := tag[k]
+					if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
+						validTag = false
+						break
+					}
+				}
+				if validTag {
+					if seenSemicolon {
+						return nil, fmt.Errorf("multi-statement SQL is forbidden")
+					}
+					closeIdx := strings.Index(q[i+len(tag):], tag)
+					if closeIdx < 0 {
+						return nil, fmt.Errorf("unterminated SQL dollar-quoted string")
+					}
+					i = i + len(tag) + closeIdx + len(tag)
+					continue
+				}
+			}
+		}
+		if c == ';' {
+			if seenSemicolon {
+				return nil, fmt.Errorf("multi-statement SQL is forbidden")
+			}
+			seenSemicolon = true
+			i++
+			continue
+		}
+		if seenSemicolon {
+			return nil, fmt.Errorf("multi-statement SQL is forbidden")
+		}
+		if isSQLIdentStart(c) {
+			start := i
+			i++
+			for i < n && isSQLIdentPart(q[i]) {
+				i++
+			}
+			tokens = append(tokens, strings.ToUpper(q[start:i]))
+			continue
+		}
+		i++
+	}
+	return tokens, nil
+}
+
+func isSQLIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isSQLIdentPart(c byte) bool {
+	return isSQLIdentStart(c) || (c >= '0' && c <= '9')
 }

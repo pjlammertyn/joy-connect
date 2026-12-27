@@ -11,12 +11,16 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/pjlammertyn/joy-connect/internal/blob"
 	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
+
+// MaxHandoffHops is the hard upper bound on cross-flow handoff chain length.
+const MaxHandoffHops = 16
 
 // HandoffRequest carries a message handed off from a source flow-writer to a target flow-reader.
 type HandoffRequest struct {
@@ -56,6 +60,7 @@ type Router struct {
 	blobs     *blob.Store
 	submitter TargetSubmitter
 	clk       clock.Clock
+	mu        sync.RWMutex
 	policies  map[string][]string // targetFlowID -> allowed sourceFlowIDs (or "*")
 }
 
@@ -83,7 +88,9 @@ func NewRouter(db *sqlite.Store, blobs *blob.Store, submitter TargetSubmitter, c
 func (r *Router) RegisterTarget(targetFlowID string, acceptFrom []string) {
 	cp := make([]string, len(acceptFrom))
 	copy(cp, acceptFrom)
+	r.mu.Lock()
 	r.policies[targetFlowID] = cp
+	r.mu.Unlock()
 }
 
 // Handoff enforces accept_from, cycle detection, idempotency deduplication, target delivery, and blob linking.
@@ -103,6 +110,10 @@ func (r *Router) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 	if slices.Contains(chain, req.TargetFlowID) {
 		return HandoffResult{}, errs.New(errs.KindConflict, "flowconn.cycle_detected",
 			fmt.Sprintf("cross-flow cycle detected: %s -> %s", strings.Join(chain, " -> "), req.TargetFlowID))
+	}
+	if len(chain) >= MaxHandoffHops {
+		return HandoffResult{}, errs.New(errs.KindConflict, "flowconn.max_hops_exceeded",
+			fmt.Sprintf("cross-flow handoff chain exceeded maximum hop limit (%d)", MaxHandoffHops))
 	}
 
 	if req.IdempotencyKey != "" {
@@ -172,7 +183,9 @@ func (r *Router) Handoff(ctx context.Context, req HandoffRequest) (HandoffResult
 }
 
 func (r *Router) checkPolicy(sourceFlowID, targetFlowID string) error {
+	r.mu.RLock()
 	allowed, ok := r.policies[targetFlowID]
+	r.mu.RUnlock()
 	if !ok || len(allowed) == 0 {
 		return errs.New(errs.KindForbidden, "flowconn.accept_denied",
 			fmt.Sprintf("target flow %q has no accept_from policy allowing %q", targetFlowID, sourceFlowID))

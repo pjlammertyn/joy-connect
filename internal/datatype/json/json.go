@@ -22,6 +22,9 @@ import (
 const (
 	DefaultMaxDepth = 64
 	DefaultMaxSize  = 32 << 20
+	maxSetIndex     = 10_000
+	maxPathSteps    = 64
+	maxPathMatches  = 10_000
 )
 
 var (
@@ -484,6 +487,9 @@ func parsePath(raw string) ([]pathStep, error) {
 				return nil, fmt.Errorf("%w: %q", ErrBadPath, raw)
 			}
 			steps = append(steps, pathStep{kind: stepDescendant, key: key})
+			if len(steps) > maxPathSteps {
+				return nil, fmt.Errorf("%w: path exceeds max %d steps", ErrBadPath, maxPathSteps)
+			}
 			i = next
 			if i < len(s) && s[i] == '.' {
 				i++
@@ -506,6 +512,9 @@ func parsePath(raw string) ([]pathStep, error) {
 			}
 			steps = append(steps, st)
 			i = end + 1
+			if len(steps) > maxPathSteps {
+				return nil, fmt.Errorf("%w: path exceeds max %d steps", ErrBadPath, maxPathSteps)
+			}
 			continue
 		}
 		key, next, err := readIdent(s, i)
@@ -516,6 +525,9 @@ func parsePath(raw string) ([]pathStep, error) {
 			steps = append(steps, pathStep{kind: stepWildcard})
 		} else {
 			steps = append(steps, pathStep{kind: stepKey, key: key})
+		}
+		if len(steps) > maxPathSteps {
+			return nil, fmt.Errorf("%w: path exceeds max %d steps", ErrBadPath, maxPathSteps)
 		}
 		i = next
 	}
@@ -602,36 +614,59 @@ func (d *Document) resolveAll(steps []pathStep) []matchedRef {
 	cur := []matchedRef{{val: d.root, path: "$"}}
 	for _, st := range steps {
 		var next []matchedRef
+		seen := make(map[*value]struct{})
+		addMatch := func(mr matchedRef) {
+			if len(next) >= maxPathMatches {
+				return
+			}
+			if _, dup := seen[mr.val]; dup {
+				return
+			}
+			seen[mr.val] = struct{}{}
+			next = append(next, mr)
+		}
 		for _, m := range cur {
+			if len(next) >= maxPathMatches {
+				break
+			}
 			switch st.kind {
 			case stepKey:
 				if m.val.kind == kindObject {
 					if idx := m.val.fieldIndex(st.key); idx >= 0 {
-						next = append(next, matchedRef{val: m.val.fields[idx].val, path: m.path + "." + st.key})
+						addMatch(matchedRef{val: m.val.fields[idx].val, path: m.path + "." + st.key})
 					}
 				}
 			case stepIndex:
 				if m.val.kind == kindArray && st.index >= 0 && st.index < len(m.val.elems) {
-					next = append(next, matchedRef{val: m.val.elems[st.index], path: fmt.Sprintf("%s[%d]", m.path, st.index)})
+					addMatch(matchedRef{val: m.val.elems[st.index], path: fmt.Sprintf("%s[%d]", m.path, st.index)})
 				}
 			case stepWildcard:
 				if m.val.kind == kindArray {
 					for i, el := range m.val.elems {
-						next = append(next, matchedRef{val: el, path: fmt.Sprintf("%s[%d]", m.path, i)})
+						addMatch(matchedRef{val: el, path: fmt.Sprintf("%s[%d]", m.path, i)})
+						if len(next) >= maxPathMatches {
+							break
+						}
 					}
 				} else if m.val.kind == kindObject {
 					for _, f := range m.val.fields {
-						next = append(next, matchedRef{val: f.val, path: m.path + "." + f.key})
+						addMatch(matchedRef{val: f.val, path: m.path + "." + f.key})
+						if len(next) >= maxPathMatches {
+							break
+						}
 					}
 				}
 			case stepDescendant:
-				collectDescendant(m.val, m.path, st.key, &next)
+				collectDescendant(m.val, m.path, st.key, seen, &next, maxPathMatches)
 			case stepFilterEq:
 				if m.val.kind == kindArray {
 					for i, el := range m.val.elems {
 						if el.kind == kindObject {
 							if idx := el.fieldIndex(st.fKey); idx >= 0 && el.fields[idx].val.asScalarString() == st.fVal {
-								next = append(next, matchedRef{val: el, path: fmt.Sprintf("%s[%d]", m.path, i)})
+								addMatch(matchedRef{val: el, path: fmt.Sprintf("%s[%d]", m.path, i)})
+								if len(next) >= maxPathMatches {
+									break
+								}
 							}
 						}
 					}
@@ -646,22 +681,31 @@ func (d *Document) resolveAll(steps []pathStep) []matchedRef {
 	return cur
 }
 
-func collectDescendant(v *value, p, key string, out *[]matchedRef) {
-	if v == nil {
+func collectDescendant(v *value, p, key string, seen map[*value]struct{}, out *[]matchedRef, limit int) {
+	if v == nil || len(*out) >= limit {
 		return
 	}
 	switch v.kind {
 	case kindObject:
 		for _, f := range v.fields {
+			if len(*out) >= limit {
+				return
+			}
 			np := p + "." + f.key
 			if f.key == key {
-				*out = append(*out, matchedRef{val: f.val, path: np})
+				if _, dup := seen[f.val]; !dup {
+					seen[f.val] = struct{}{}
+					*out = append(*out, matchedRef{val: f.val, path: np})
+				}
 			}
-			collectDescendant(f.val, np, key, out)
+			collectDescendant(f.val, np, key, seen, out, limit)
 		}
 	case kindArray:
 		for i, el := range v.elems {
-			collectDescendant(el, fmt.Sprintf("%s[%d]", p, i), key, out)
+			if len(*out) >= limit {
+				return
+			}
+			collectDescendant(el, fmt.Sprintf("%s[%d]", p, i), key, seen, out, limit)
 		}
 	}
 }
@@ -823,6 +867,9 @@ func (d *Document) SetAny(path string, val any) error {
 				cur = child
 			}
 		case stepIndex:
+			if st.index > maxSetIndex {
+				return fmt.Errorf("%w: array index %d exceeds max %d", ErrBadPath, st.index, maxSetIndex)
+			}
 			if cur.kind != kindArray {
 				*cur = value{kind: kindArray}
 			}

@@ -207,6 +207,11 @@ func (s *Store) DeleteProfile(ctx context.Context, name string) error {
 
 // UpsertGrant creates or updates a flow's requested grant (unapproved by default unless ApproveGrant is called).
 func (s *Store) UpsertGrant(ctx context.Context, flowID, profileName string, capabilities []string) (Grant, error) {
+	return s.UpsertGrantBy(ctx, flowID, profileName, capabilities, "")
+}
+
+// UpsertGrantBy creates or updates a flow's requested grant recording requestedBy for four-eyes enforcement.
+func (s *Store) UpsertGrantBy(ctx context.Context, flowID, profileName string, capabilities []string, requestedBy string) (Grant, error) {
 	if strings.TrimSpace(flowID) == "" || strings.TrimSpace(profileName) == "" {
 		return Grant{}, errs.New(errs.KindValidation, "conn.invalid_grant", "flow_id and profile_name are required")
 	}
@@ -224,6 +229,7 @@ func (s *Store) UpsertGrant(ctx context.Context, flowID, profileName string, cap
 	if err != nil {
 		return Grant{}, err
 	}
+	reqBy := strings.TrimSpace(requestedBy)
 	nowNs := s.clk.Now().UTC().UnixNano()
 	var out Grant
 
@@ -242,12 +248,13 @@ func (s *Store) UpsertGrant(ctx context.Context, flowID, profileName string, cap
 					FlowID:       flowID,
 					ProfileName:  profileName,
 					Capabilities: caps,
+					RequestedBy:  reqBy,
 					CreatedAtNs:  nowNs,
 				}
 				_, err := tx.ExecContext(ctx,
-					`INSERT INTO connection_grants(id, flow_id, profile_name, capabilities_json, approved_by, created_at_ns)
-					 VALUES (?, ?, ?, ?, '', ?)`,
-					out.ID, flowID, profileName, string(capsBytes), nowNs,
+					`INSERT INTO connection_grants(id, flow_id, profile_name, capabilities_json, requested_by, approved_by, created_at_ns)
+					 VALUES (?, ?, ?, ?, ?, '', ?)`,
+					out.ID, flowID, profileName, string(capsBytes), reqBy, nowNs,
 				)
 				return err
 			}
@@ -259,11 +266,12 @@ func (s *Store) UpsertGrant(ctx context.Context, flowID, profileName string, cap
 				FlowID:       flowID,
 				ProfileName:  profileName,
 				Capabilities: caps,
+				RequestedBy:  reqBy,
 				CreatedAtNs:  nowNs,
 			}
 			_, err := tx.ExecContext(ctx,
-				`UPDATE connection_grants SET capabilities_json = ?, approved_by = '' WHERE id = ?`,
-				string(capsBytes), existingID,
+				`UPDATE connection_grants SET capabilities_json = ?, requested_by = ?, approved_by = '' WHERE id = ?`,
+				string(capsBytes), reqBy, existingID,
 			)
 			return err
 		},
@@ -274,31 +282,46 @@ func (s *Store) UpsertGrant(ctx context.Context, flowID, profileName string, cap
 	return out, nil
 }
 
-// ApproveGrant marks an existing grant as approved by approver.
+// ApproveGrant marks an existing grant as approved by approver, enforcing four-eyes (approver != requested_by).
 func (s *Store) ApproveGrant(ctx context.Context, grantID, approver string) (Grant, error) {
-	if strings.TrimSpace(grantID) == "" || strings.TrimSpace(approver) == "" {
+	approver = strings.TrimSpace(approver)
+	if strings.TrimSpace(grantID) == "" || approver == "" {
 		return Grant{}, errs.New(errs.KindValidation, "conn.invalid_approval", "grant id and approver are required")
 	}
-	var affected int64
 	err := s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_connections",
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			var reqBy string
+			qErr := tx.QueryRowContext(ctx,
+				`SELECT requested_by FROM connection_grants WHERE id = ?`, grantID,
+			).Scan(&reqBy)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return errs.New(errs.KindNotFound, "conn.grant_not_found", fmt.Sprintf("grant %q not found", grantID))
+			}
+			if qErr != nil {
+				return qErr
+			}
+			if rb := strings.TrimSpace(reqBy); rb != "" && strings.EqualFold(rb, approver) {
+				return errs.New(errs.KindForbidden, "conn.self_approval_forbidden", "requester cannot approve their own connection grant")
+			}
 			res, err := tx.ExecContext(ctx,
 				`UPDATE connection_grants SET approved_by = ? WHERE id = ?`, approver, grantID,
 			)
 			if err != nil {
 				return err
 			}
-			affected, _ = res.RowsAffected()
+			if n, _ := res.RowsAffected(); n == 0 {
+				return errs.New(errs.KindNotFound, "conn.grant_not_found", fmt.Sprintf("grant %q not found", grantID))
+			}
 			return nil
 		},
 	})
 	if err != nil {
+		if errs.HasKind(err, errs.KindNotFound) || errs.HasKind(err, errs.KindForbidden) || errs.HasKind(err, errs.KindValidation) {
+			return Grant{}, err
+		}
 		return Grant{}, errs.Wrap(errs.KindInternal, "conn.grant_approve_failed", "approve connection grant", err)
-	}
-	if affected == 0 {
-		return Grant{}, errs.New(errs.KindNotFound, "conn.grant_not_found", fmt.Sprintf("grant %q not found", grantID))
 	}
 	return s.GetGrant(ctx, grantID)
 }
@@ -310,9 +333,9 @@ func (s *Store) GetGrant(ctx context.Context, grantID string) (Grant, error) {
 		capsJSON string
 	)
 	err := s.db.Reader().QueryRowContext(ctx,
-		`SELECT id, flow_id, profile_name, capabilities_json, approved_by, created_at_ns
+		`SELECT id, flow_id, profile_name, capabilities_json, requested_by, approved_by, created_at_ns
 		   FROM connection_grants WHERE id = ?`, grantID,
-	).Scan(&g.ID, &g.FlowID, &g.ProfileName, &capsJSON, &g.ApprovedBy, &g.CreatedAtNs)
+	).Scan(&g.ID, &g.FlowID, &g.ProfileName, &capsJSON, &g.RequestedBy, &g.ApprovedBy, &g.CreatedAtNs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Grant{}, errs.New(errs.KindNotFound, "conn.grant_not_found", fmt.Sprintf("grant %q not found", grantID))
 	}
@@ -327,7 +350,7 @@ func (s *Store) GetGrant(ctx context.Context, grantID string) (Grant, error) {
 
 // ListGrants lists grants, optionally filtered by flowID or profileName.
 func (s *Store) ListGrants(ctx context.Context, flowID, profileName string) ([]Grant, error) {
-	query := `SELECT id, flow_id, profile_name, capabilities_json, approved_by, created_at_ns FROM connection_grants WHERE 1=1`
+	query := `SELECT id, flow_id, profile_name, capabilities_json, requested_by, approved_by, created_at_ns FROM connection_grants WHERE 1=1`
 	var args []any
 	if flowID != "" {
 		query += ` AND flow_id = ?`
@@ -351,7 +374,7 @@ func (s *Store) ListGrants(ctx context.Context, flowID, profileName string) ([]G
 			g        Grant
 			capsJSON string
 		)
-		if err := rows.Scan(&g.ID, &g.FlowID, &g.ProfileName, &capsJSON, &g.ApprovedBy, &g.CreatedAtNs); err != nil {
+		if err := rows.Scan(&g.ID, &g.FlowID, &g.ProfileName, &capsJSON, &g.RequestedBy, &g.ApprovedBy, &g.CreatedAtNs); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(capsJSON), &g.Capabilities); err != nil {

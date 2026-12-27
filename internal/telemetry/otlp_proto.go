@@ -104,8 +104,8 @@ func encodeSpanProto(sp *spanRecord) []byte {
 	}
 	if sp.StatusCode != 0 || sp.StatusMsg != "" {
 		var st []byte
-		if sp.StatusMsg != "" {
-			st = appendStringField(st, 2, sp.StatusMsg)
+		if msg := sanitizeStatusMessage(sp.StatusMsg); msg != "" {
+			st = appendStringField(st, 2, msg)
 		}
 		if sp.StatusCode != 0 {
 			st = appendVarintField(st, 3, uint64(sp.StatusCode))
@@ -182,7 +182,7 @@ func encodeMetricFamilyProto(fam metrics.MetricFamilySnapshot, nowNs uint64) []b
 
 func encodeNumberDataPointProto(labels map[string]string, nowNs uint64, fVal *float64, uVal *uint64) []byte {
 	var b []byte
-	for k, v := range labels {
+	for k, v := range FilterMetricLabels(labels) {
 		b = appendMessageField(b, 7, encodeKeyValueProto(Attribute{Key: k, Value: v}))
 	}
 	b = appendFixed64Field(b, 2, nowNs)
@@ -197,7 +197,7 @@ func encodeNumberDataPointProto(labels map[string]string, nowNs uint64, fVal *fl
 
 func encodeHistogramDataPointProto(pt metrics.HistogramPoint, nowNs uint64) []byte {
 	var b []byte
-	for k, v := range pt.Labels {
+	for k, v := range FilterMetricLabels(pt.Labels) {
 		b = appendMessageField(b, 9, encodeKeyValueProto(Attribute{Key: k, Value: v}))
 	}
 	b = appendFixed64Field(b, 2, nowNs)
@@ -317,7 +317,7 @@ func encodeExportTraceJSON(resourceAttrs []Attribute, scopeName, scopeVer string
 		if sp.StatusCode != 0 || sp.StatusMsg != "" {
 			m["status"] = map[string]any{
 				"code":    int(sp.StatusCode),
-				"message": sp.StatusMsg,
+				"message": sanitizeStatusMessage(sp.StatusMsg),
 			}
 		}
 		jSpans = append(jSpans, m)
@@ -359,8 +359,8 @@ func encodeExportMetricsJSON(resourceAttrs []Attribute, scopeName, scopeVer stri
 					"timeUnixNano":      nowStr,
 					"asInt":             strconv.FormatUint(pt.Value, 10),
 				}
-				if len(pt.Labels) > 0 {
-					dp["attributes"] = encodeLabelsJSON(pt.Labels)
+				if attrs := encodeLabelsJSON(pt.Labels); len(attrs) > 0 {
+					dp["attributes"] = attrs
 				}
 				dps = append(dps, dp)
 			}
@@ -384,8 +384,8 @@ func encodeExportMetricsJSON(resourceAttrs []Attribute, scopeName, scopeVer stri
 					"timeUnixNano":      nowStr,
 					"asDouble":          pt.Value,
 				}
-				if len(pt.Labels) > 0 {
-					dp["attributes"] = encodeLabelsJSON(pt.Labels)
+				if attrs := encodeLabelsJSON(pt.Labels); len(attrs) > 0 {
+					dp["attributes"] = attrs
 				}
 				dps = append(dps, dp)
 			}
@@ -414,8 +414,8 @@ func encodeExportMetricsJSON(resourceAttrs []Attribute, scopeName, scopeVer stri
 					"bucketCounts":      counts,
 					"explicitBounds":    pt.Bounds,
 				}
-				if len(pt.Labels) > 0 {
-					dp["attributes"] = encodeLabelsJSON(pt.Labels)
+				if attrs := encodeLabelsJSON(pt.Labels); len(attrs) > 0 {
+					dp["attributes"] = attrs
 				}
 				dps = append(dps, dp)
 			}
@@ -451,8 +451,12 @@ func encodeExportMetricsJSON(resourceAttrs []Attribute, scopeName, scopeVer stri
 }
 
 func encodeLabelsJSON(labels map[string]string) []map[string]any {
-	out := make([]map[string]any, 0, len(labels))
-	for k, v := range labels {
+	filtered := FilterMetricLabels(labels)
+	if len(filtered) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(filtered))
+	for k, v := range filtered {
 		out = append(out, map[string]any{
 			"key":   k,
 			"value": map[string]any{"stringValue": v},

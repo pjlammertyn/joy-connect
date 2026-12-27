@@ -5,6 +5,7 @@ package msglog
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,23 +23,27 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/secrets"
 )
 
+const encTextColPrefix = "JCEMSG02:"
+
 // WriteOptions controls formatting, encryption, and Bloom limits during Parquet file generation.
 type WriteOptions struct {
-	DataDir            string
-	EncryptContent     bool
-	EncryptMetadata    bool
-	KeyRing            *secrets.KeyRing
-	TrigramStages      []string
-	FieldBloomFPR      float64
-	TrigramBloomFPR    float64
-	MaxFieldBloomBytes int
-	MaxTrigramBytes    int
-	RowGroupRows       int64
-	GeneratorVersion   string
-	Clock              clock.Clock
-	IDGen              *ids.Generator
-	OverrideFileID     string
-	OverrideDateUTC    string
+	DataDir                   string
+	EncryptContent            bool
+	EncryptMetadata           bool
+	PreserveTokenizedMetadata bool
+	PreserveEncKeyID          uint32
+	KeyRing                   *secrets.KeyRing
+	TrigramStages             []string
+	FieldBloomFPR             float64
+	TrigramBloomFPR           float64
+	MaxFieldBloomBytes        int
+	MaxTrigramBytes           int
+	RowGroupRows              int64
+	GeneratorVersion          string
+	Clock                     clock.Clock
+	IDGen                     *ids.Generator
+	OverrideFileID            string
+	OverrideDateUTC           string
 }
 
 // PendingFile represents a fsynced `.tmp` Parquet file awaiting atomic Commit or Abort.
@@ -136,7 +141,7 @@ type parquetValueCell struct {
 	Bool bool
 }
 
-func buildParquetSchema(s Schema, encryptContent bool) (*parquet.Schema, error) {
+func buildParquetSchema(s Schema, encryptContent, encryptMetadata bool) (*parquet.Schema, error) {
 	group := parquet.Group{
 		"message_id":          parquet.Compressed(parquet.Encoded(parquet.Int(64), &parquet.DeltaBinaryPacked), &parquet.Zstd),
 		"node_seq":            parquet.Compressed(parquet.Encoded(parquet.Int(32), &parquet.RLEDictionary), &parquet.Zstd),
@@ -168,17 +173,21 @@ func buildParquetSchema(s Schema, encryptContent bool) (*parquet.Schema, error) 
 			return nil, errs.New(errs.KindValidation, "reserved_column", fmt.Sprintf("reserved field name %q", f.Name))
 		}
 		var n parquet.Node
-		switch f.Type {
-		case FieldInt:
-			n = parquet.Compressed(parquet.Optional(parquet.Int(64)), &parquet.Zstd)
-		case FieldDouble:
-			n = parquet.Compressed(parquet.Optional(parquet.Leaf(parquet.DoubleType)), &parquet.Zstd)
-		case FieldBool:
-			n = parquet.Compressed(parquet.Optional(parquet.Leaf(parquet.BooleanType)), &parquet.Zstd)
-		case FieldTimestamp:
-			n = parquet.Compressed(parquet.Optional(parquet.Timestamp(parquet.Nanosecond)), &parquet.Zstd)
-		default:
+		if encryptMetadata {
 			n = parquet.Compressed(parquet.Optional(parquet.String()), &parquet.Zstd)
+		} else {
+			switch f.Type {
+			case FieldInt:
+				n = parquet.Compressed(parquet.Optional(parquet.Int(64)), &parquet.Zstd)
+			case FieldDouble:
+				n = parquet.Compressed(parquet.Optional(parquet.Leaf(parquet.DoubleType)), &parquet.Zstd)
+			case FieldBool:
+				n = parquet.Compressed(parquet.Optional(parquet.Leaf(parquet.BooleanType)), &parquet.Zstd)
+			case FieldTimestamp:
+				n = parquet.Compressed(parquet.Optional(parquet.Timestamp(parquet.Nanosecond)), &parquet.Zstd)
+			default:
+				n = parquet.Compressed(parquet.Optional(parquet.String()), &parquet.Zstd)
+			}
 		}
 		group[f.Name] = n
 	}
@@ -188,8 +197,8 @@ func buildParquetSchema(s Schema, encryptContent bool) (*parquet.Schema, error) 
 // WriteFile sorts rows, writes a fsynced `.tmp` Parquet file with dynamic schema and Bloom stats,
 // and returns a PendingFile ready for Commit or Abort.
 func (c *ParquetCodec) WriteFile(ctx context.Context, s Schema, rows []Row, o WriteOptions) (*PendingFile, error) {
-	if s.FlowID == "" {
-		return nil, errs.New(errs.KindValidation, "invalid_flow_id", "flow_id is required")
+	if err := validatePathSegment("flow_id", s.FlowID); err != nil {
+		return nil, err
 	}
 	if len(rows) == 0 {
 		return nil, errs.New(errs.KindValidation, "empty_rows", "cannot write empty parquet file")
@@ -213,20 +222,32 @@ func (c *ParquetCodec) WriteFile(ctx context.Context, s Schema, rows []Row, o Wr
 		}
 		fileID = string(uid)
 	}
+	if err := validatePathSegment("file_id", fileID); err != nil {
+		return nil, err
+	}
 	now := clk.Now().UTC()
 	dateStr := o.OverrideDateUTC
 	if dateStr == "" {
 		dateStr = now.Format("2006-01-02")
 	}
+	if err := validatePathSegment("date", dateStr); err != nil {
+		return nil, err
+	}
 
 	relDir := filepath.Join("flow_id="+s.FlowID, "date="+dateStr)
-	absDir := filepath.Join(o.DataDir, relDir)
+	absDir, err := ensureContainedPath(o.DataDir, filepath.Join(o.DataDir, relDir))
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(absDir, 0o700); err != nil {
 		return nil, errs.Wrap(errs.KindInternal, "mkdir_parquet_failed", "create parquet partition dir", err)
 	}
 	fileName := fmt.Sprintf("part-%s.parquet", fileID)
 	relPath := filepath.ToSlash(filepath.Join(relDir, fileName))
-	finalPath := filepath.Join(absDir, fileName)
+	finalPath, err := ensureContainedPath(o.DataDir, filepath.Join(absDir, fileName))
+	if err != nil {
+		return nil, err
+	}
 	tmpPath := finalPath + ".tmp"
 
 	// Sort deterministically per msglog.md §3.4.
@@ -245,7 +266,7 @@ func (c *ParquetCodec) WriteFile(ctx context.Context, s Schema, rows []Row, o Wr
 		return strings.Compare(a.NodeID, b.NodeID)
 	})
 
-	pqSchema, err := buildParquetSchema(s, o.EncryptContent)
+	pqSchema, err := buildParquetSchema(s, o.EncryptContent, o.EncryptMetadata)
 	if err != nil {
 		return nil, err
 	}
@@ -278,9 +299,9 @@ func (c *ParquetCodec) WriteFile(ctx context.Context, s Schema, rows []Row, o Wr
 	minTs, maxTs, maxCompTs := sorted[0].TsNs, sorted[0].TsNs, sorted[0].CompletedTsNs
 	minMsgID, maxMsgID := sorted[0].MessageID, sorted[0].MessageID
 	distinctMsgs := make(map[int64]struct{}, len(sorted))
-	var statusMask uint32
+	statusMask := uint32(0)
 	hasErrors := false
-	var encKeyID uint32
+	encKeyID := o.PreserveEncKeyID
 
 	// Field stats accumulators for system + dynamic fields.
 	metaCols := make([]FieldDef, 0, 2+len(s.Fields))
@@ -381,7 +402,11 @@ func (c *ParquetCodec) WriteFile(ctx context.Context, s Schema, rows []Row, o Wr
 		for colIdx, path := range cols {
 			colName := path[0]
 			lc := colIdxMap[colName]
-			rowVals[colIdx] = cellToParquetValue(colName, lc, r, encodedPayloads, s, o, accum, &encKeyID)
+			val, err := cellToParquetValue(colName, lc, r, encodedPayloads, s, fileID, o, accum, &encKeyID)
+			if err != nil {
+				return nil, err
+			}
+			rowVals[colIdx] = val
 		}
 		pqRows = append(pqRows, rowVals)
 	}
@@ -461,6 +486,9 @@ func (c *ParquetCodec) WriteFile(ctx context.Context, s Schema, rows []Row, o Wr
 	if encKeyID != 0 {
 		kv["joyconnect.enc_key_id"] = strconv.FormatUint(uint64(encKeyID), 10)
 	}
+	if o.EncryptMetadata {
+		kv["joyconnect.enc_metadata"] = "1"
+	}
 	for k, v := range kv {
 		pqWriter.SetKeyValueMetadata(k, v)
 	}
@@ -502,60 +530,79 @@ func cellToParquetValue(
 	r Row,
 	payloads [7][]byte,
 	s Schema,
+	fileID string,
 	o WriteOptions,
 	accum map[string]*fieldStatsBuilder,
 	encKeyID *uint32,
-) parquet.Value {
+) (parquet.Value, error) {
 	def := lc.MaxDefinitionLevel
 	idx := lc.ColumnIndex
 	switch colName {
 	case "message_id":
-		return parquet.Int64Value(r.MessageID).Level(0, def, idx)
+		return parquet.Int64Value(r.MessageID).Level(0, def, idx), nil
 	case "node_seq":
-		return parquet.Int32Value(r.NodeSeq).Level(0, def, idx)
+		return parquet.Int32Value(r.NodeSeq).Level(0, def, idx), nil
 	case "node_id":
-		return parquet.ByteArrayValue([]byte(r.NodeID)).Level(0, def, idx)
+		return parquet.ByteArrayValue([]byte(r.NodeID)).Level(0, def, idx), nil
 	case "node_kind":
-		return parquet.ByteArrayValue([]byte(r.NodeKind)).Level(0, def, idx)
+		return parquet.ByteArrayValue([]byte(r.NodeKind)).Level(0, def, idx), nil
 	case "node_name":
-		return parquet.ByteArrayValue([]byte(valueOr(r.NodeName, r.NodeID))).Level(0, def, idx)
+		return parquet.ByteArrayValue([]byte(valueOr(r.NodeName, r.NodeID))).Level(0, def, idx), nil
 	case "ts_ns":
-		return parquet.Int64Value(r.TsNs).Level(0, def, idx)
+		return parquet.Int64Value(r.TsNs).Level(0, def, idx), nil
 	case "completed_ts_ns":
-		return parquet.Int64Value(r.CompletedTsNs).Level(0, def, idx)
+		return parquet.Int64Value(r.CompletedTsNs).Level(0, def, idx), nil
 	case "status":
-		return parquet.ByteArrayValue([]byte(r.Status)).Level(0, def, idx)
+		return parquet.ByteArrayValue([]byte(r.Status)).Level(0, def, idx), nil
 	case "message_type":
 		if r.MessageType == nil {
-			return parquet.NullValue().Level(0, 0, idx)
+			return parquet.NullValue().Level(0, 0, idx), nil
 		}
-		return parquet.ByteArrayValue([]byte(*r.MessageType)).Level(0, def, idx)
+		return parquet.ByteArrayValue([]byte(*r.MessageType)).Level(0, def, idx), nil
 	case "original_message_id":
 		if r.OriginalMessageID <= 0 {
-			return parquet.NullValue().Level(0, 0, idx)
+			return parquet.NullValue().Level(0, 0, idx), nil
 		}
-		return parquet.Int64Value(r.OriginalMessageID).Level(0, def, idx)
+		return parquet.Int64Value(r.OriginalMessageID).Level(0, def, idx), nil
 	case "send_attempts":
-		return parquet.Int32Value(r.SendAttempts).Level(0, def, idx)
+		return parquet.Int32Value(r.SendAttempts).Level(0, def, idx), nil
 	case "server_id":
-		return parquet.ByteArrayValue([]byte(r.ServerID)).Level(0, def, idx)
+		return parquet.ByteArrayValue([]byte(r.ServerID)).Level(0, def, idx), nil
 	case "error_trace":
 		if r.ErrorTrace == nil {
-			return parquet.NullValue().Level(0, 0, idx)
+			return parquet.NullValue().Level(0, 0, idx), nil
 		}
-		return parquet.ByteArrayValue([]byte(*r.ErrorTrace)).Level(0, def, idx)
+		val := *r.ErrorTrace
+		if o.EncryptContent {
+			sealed, kid, err := EncryptPayload(o.KeyRing, s.FlowID, fileID, "error_trace", r.MessageID, r.NodeID, []byte(val))
+			if err != nil {
+				return parquet.Value{}, err
+			}
+			*encKeyID = kid
+			val = encTextColPrefix + base64.StdEncoding.EncodeToString(sealed)
+		}
+		return parquet.ByteArrayValue([]byte(val)).Level(0, def, idx), nil
 	case "maps_json":
 		if r.MapsJSON == nil {
-			return parquet.NullValue().Level(0, 0, idx)
+			return parquet.NullValue().Level(0, 0, idx), nil
 		}
-		return parquet.ByteArrayValue([]byte(*r.MapsJSON)).Level(0, def, idx)
+		val := *r.MapsJSON
+		if o.EncryptContent {
+			sealed, kid, err := EncryptPayload(o.KeyRing, s.FlowID, fileID, "maps_json", r.MessageID, r.NodeID, []byte(val))
+			if err != nil {
+				return parquet.Value{}, err
+			}
+			*encKeyID = kid
+			val = encTextColPrefix + base64.StdEncoding.EncodeToString(sealed)
+		}
+		return parquet.ByteArrayValue([]byte(val)).Level(0, def, idx), nil
 	}
 
 	if sIdx := StageIndex(colName); sIdx >= 0 {
 		if payloads[sIdx] == nil {
-			return parquet.NullValue().Level(0, 0, idx)
+			return parquet.NullValue().Level(0, 0, idx), nil
 		}
-		return parquet.ByteArrayValue(payloads[sIdx]).Level(0, def, idx)
+		return parquet.ByteArrayValue(payloads[sIdx]).Level(0, def, idx), nil
 	}
 
 	// Dynamic metadata column
@@ -569,29 +616,39 @@ func cellToParquetValue(
 	v, ok := r.Meta[colName]
 	if !ok || v.Null {
 		accum[colName].Add(Value{Type: fd.Type, Null: true})
-		return parquet.NullValue().Level(0, 0, idx)
+		return parquet.NullValue().Level(0, 0, idx), nil
 	}
-	if o.EncryptMetadata && o.KeyRing != nil && (fd.Sensitive || o.EncryptMetadata) {
-		norm, ok := NormalizeFieldValue(v, fd.CaseInsens)
-		if ok {
-			if tok, kid, err := HMACMetadata(o.KeyRing, s.FlowID, colName, norm); err == nil {
-				*encKeyID = kid
-				accum[colName].AddToken(tok)
-				return parquet.ByteArrayValue([]byte(tok)).Level(0, def, idx)
-			}
+	if o.EncryptMetadata {
+		if o.PreserveTokenizedMetadata {
+			accum[colName].AddToken(v.S)
+			return parquet.ByteArrayValue([]byte(v.S)).Level(0, def, idx), nil
 		}
+		if o.KeyRing == nil {
+			return parquet.Value{}, ErrKeyUnavailable
+		}
+		norm, normOK := NormalizeFieldValue(v, fd.CaseInsens)
+		if !normOK {
+			return parquet.Value{}, errs.New(errs.KindValidation, "metadata_normalize_failed", fmt.Sprintf("cannot normalize metadata field %q for encryption", colName))
+		}
+		tok, kid, err := HMACMetadata(o.KeyRing, s.FlowID, colName, norm)
+		if err != nil {
+			return parquet.Value{}, err
+		}
+		*encKeyID = kid
+		accum[colName].AddToken(tok)
+		return parquet.ByteArrayValue([]byte(tok)).Level(0, def, idx), nil
 	}
 	accum[colName].Add(v)
 
 	switch fd.Type {
 	case FieldInt, FieldTimestamp:
-		return parquet.Int64Value(v.I).Level(0, def, idx)
+		return parquet.Int64Value(v.I).Level(0, def, idx), nil
 	case FieldDouble:
-		return parquet.DoubleValue(v.F).Level(0, def, idx)
+		return parquet.DoubleValue(v.F).Level(0, def, idx), nil
 	case FieldBool:
-		return parquet.BooleanValue(v.I != 0).Level(0, def, idx)
+		return parquet.BooleanValue(v.I != 0).Level(0, def, idx), nil
 	default:
-		return parquet.ByteArrayValue([]byte(v.S)).Level(0, def, idx)
+		return parquet.ByteArrayValue([]byte(v.S)).Level(0, def, idx), nil
 	}
 }
 
@@ -976,10 +1033,32 @@ func (h *parquetFileHandle) ReadAllRows(ctx context.Context, rowGroupIdx int, kr
 		}
 		if c, ok := rowMap["error_trace"]; ok && !c.Null {
 			s := c.S
+			if strings.HasPrefix(s, encTextColPrefix) {
+				raw, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, encTextColPrefix))
+				if decErr != nil {
+					return nil, errs.Wrap(errs.KindValidation, "invalid_encrypted_error_trace", "decode encrypted error_trace", decErr)
+				}
+				plain, pErr := DecryptPayload(kr, h.schema.FlowID, h.schema.FileID, "error_trace", r.MessageID, r.NodeID, raw)
+				if pErr != nil {
+					return nil, pErr
+				}
+				s = string(plain)
+			}
 			r.ErrorTrace = &s
 		}
 		if c, ok := rowMap["maps_json"]; ok && !c.Null {
 			s := c.S
+			if strings.HasPrefix(s, encTextColPrefix) {
+				raw, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, encTextColPrefix))
+				if decErr != nil {
+					return nil, errs.Wrap(errs.KindValidation, "invalid_encrypted_maps_json", "decode encrypted maps_json", decErr)
+				}
+				plain, pErr := DecryptPayload(kr, h.schema.FlowID, h.schema.FileID, "maps_json", r.MessageID, r.NodeID, raw)
+				if pErr != nil {
+					return nil, pErr
+				}
+				s = string(plain)
+			}
 			r.MapsJSON = &s
 		}
 		for idx, stName := range stageNames {
@@ -995,9 +1074,14 @@ func (h *parquetFileHandle) ReadAllRows(ctx context.Context, rowGroupIdx int, kr
 				r.Payloads[idx] = raw
 			}
 		}
+		encMeta := h.schema.KeyValues["joyconnect.enc_metadata"] == "1"
 		for _, f := range h.schema.Fields {
 			c, ok := rowMap[f.Name]
 			if !ok || c.Null {
+				continue
+			}
+			if encMeta {
+				r.Meta[f.Name] = Value{Type: FieldString, S: c.S}
 				continue
 			}
 			switch f.Type {

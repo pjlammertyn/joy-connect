@@ -170,7 +170,7 @@ func TestAlertStoreRulesEvaluatorCooldownAndWebhook(t *testing.T) {
 		Threshold:       3,
 		CooldownSeconds: 60,
 		Severity:        SeverityCritical,
-		WebhookURL:      "http://webhook.local/alert",
+		WebhookURL:      "https://webhook.example.org/alert",
 		CreatedBy:       "admin",
 	})
 	if err != nil {

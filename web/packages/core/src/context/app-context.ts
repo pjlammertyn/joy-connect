@@ -35,6 +35,8 @@ export function createAppServices(opts: {
   let routerRef: Router | null = null;
   const api = new ApiClient({
     onUnauthorized: () => {
+      events.disconnect();
+      flows.clear();
       session.clear();
       const loc =
         typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/";

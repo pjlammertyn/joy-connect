@@ -36,7 +36,14 @@ const ctx = await esbuild.context({
 });
 await ctx.watch();
 
+const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+
 const server = http.createServer((req, res) => {
+  const host = (req.headers.host || "").toLowerCase();
+  if (!allowedHosts.has(host)) {
+    res.writeHead(403, { "Content-Type": "text/plain" }).end("forbidden host");
+    return;
+  }
   const urlPath = (req.url || "/").split("?")[0];
   if (
     urlPath.startsWith("/api/") ||
@@ -65,7 +72,18 @@ const server = http.createServer((req, res) => {
   }
 
   if (urlPath.startsWith("/assets/")) {
-    const assetPath = path.join(tmpOut, urlPath);
+    let decoded;
+    try {
+      decoded = decodeURIComponent(urlPath);
+    } catch {
+      res.writeHead(400).end("bad request");
+      return;
+    }
+    const assetPath = path.resolve(tmpOut, `.${decoded}`);
+    if (!assetPath.startsWith(tmpOut + path.sep)) {
+      res.writeHead(403).end("forbidden");
+      return;
+    }
     if (fs.existsSync(assetPath) && fs.statSync(assetPath).isFile()) {
       const ct = assetPath.endsWith(".css")
         ? "text/css; charset=utf-8"

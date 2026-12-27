@@ -28,7 +28,7 @@ Isolation recommendations:
   - Never include `master.key` inside database backup directories (`joy-connect-engine backup` enforces separation and exits `2` on co-location; encrypted backups also reject reusing `master.key` as the backup key).
   - Startup sets `TMPDIR`/`TEMP`/`TMP` to a mode-`0700` confined `<data_dir>/tmp` directory and keeps cross-flow `ctx.global_map` disabled by default (`engine.allow_global_map = false`, prefer `ctx.global_flow_map`).
 - **Secret Rekeying**:
-  - Rotate the master key cleanly with zero plaintext exposure:
+  - Rotate the master key cleanly with zero plaintext exposure (provide a keyring JSON with an incremented `active` key ID retaining previous keys so historical encrypted archives and blobs remain decryptable, e.g. `{"active": 2, "keys": {"1": "<old-hex>", "2": "<new-hex>"}}`; replacing an existing key ID with different key material is rejected):
     ```sh
     joy-connect-engine secrets rekey --config /etc/joy-connect/joy-connect.toml --new-key-file /etc/joy-connect/master.key.next
     ```

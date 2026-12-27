@@ -73,7 +73,7 @@ RUN go install github.com/go-delve/delve/cmd/dlv@latest \
     && go clean -cache -modcache
 
 # Install gosec Go security scanner
-RUN go install github.com/securego/gosec/v2/cmd/gosec@latest \
+RUN go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0 \
     && go clean -cache -modcache
 
 # Install gopls Go language server
@@ -81,8 +81,8 @@ RUN go install golang.org/x/tools/gopls@latest \
     && go clean -cache -modcache
 
 # Install staticcheck and govulncheck (used by Joy Connect CI gates)
-RUN go install honnef.co/go/tools/cmd/staticcheck@latest \
-    && go install golang.org/x/vuln/cmd/govulncheck@latest \
+RUN go install honnef.co/go/tools/cmd/staticcheck@v0.8.2 \
+    && go install golang.org/x/vuln/cmd/govulncheck@v1.11.0 \
     && go clean -cache -modcache
 
 # Disable Git credential helper inside the container

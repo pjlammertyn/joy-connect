@@ -6,6 +6,7 @@ package mllpproxy
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -42,11 +44,16 @@ type TunnelTLSOverride struct {
 
 // Options configures a Proxy instance (optional test hooks, metrics registry, overrides).
 type Options struct {
-	Logger       *slog.Logger
-	Registry     *metrics.Registry
-	DialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
-	Listen       func(network, addr string) (net.Listener, error)
-	TLSOverrides map[string]TunnelTLSOverride
+	Logger        *slog.Logger
+	Registry      *metrics.Registry
+	DialContext   func(ctx context.Context, network, addr string) (net.Conn, error)
+	Listen        func(network, addr string) (net.Listener, error)
+	TLSOverrides  map[string]TunnelTLSOverride
+	AllowedCIDRs  []string
+	MaxConnsPerIP int
+	AdminToken    string // optional bearer token protecting /healthz and /metrics
+	IdleTimeout   time.Duration
+	WriteTimeout  time.Duration
 }
 
 type tunnelMetrics struct {
@@ -102,11 +109,15 @@ type TunnelStatus struct {
 
 // Tunnel runs a single local-loopback -> upstream TLS proxy tunnel.
 type Tunnel struct {
-	cfg      config.ProxyTunnelConfig
-	override TunnelTLSOverride
-	logger   *slog.Logger
-	metrics  *tunnelMetrics
-	dialFn   func(ctx context.Context, network, addr string) (net.Conn, error)
+	cfg           config.ProxyTunnelConfig
+	override      TunnelTLSOverride
+	logger        *slog.Logger
+	metrics       *tunnelMetrics
+	dialFn        func(ctx context.Context, network, addr string) (net.Conn, error)
+	cidrs         []netip.Prefix
+	maxConnsPerIP int
+	idleTimeout   time.Duration
+	writeTimeout  time.Duration
 
 	tlsCfg    atomic.Pointer[tls.Config]
 	openConns atomic.Int64
@@ -117,17 +128,19 @@ type Tunnel struct {
 	mu       sync.Mutex
 	ln       net.Listener
 	active   map[net.Conn]struct{}
+	ipCounts map[string]int
 	wg       sync.WaitGroup
 	stopping atomic.Bool
 }
 
 // Proxy orchestrates all configured MLLP proxy tunnels and the optional loopback admin server.
 type Proxy struct {
-	cfg      config.ProxyConfig
-	logger   *slog.Logger
-	registry *metrics.Registry
-	listenFn func(network, addr string) (net.Listener, error)
-	tunnels  []*Tunnel
+	cfg        config.ProxyConfig
+	logger     *slog.Logger
+	registry   *metrics.Registry
+	listenFn   func(network, addr string) (net.Listener, error)
+	adminToken string
+	tunnels    []*Tunnel
 
 	adminMu  sync.Mutex
 	adminSrv *http.Server
@@ -184,12 +197,34 @@ func New(cfg config.ProxyConfig, opts Options) (*Proxy, error) {
 		listenFn = net.Listen
 	}
 
+	cidrs := make([]netip.Prefix, 0, len(opts.AllowedCIDRs))
+	for _, s := range opts.AllowedCIDRs {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil {
+			return nil, fmt.Errorf("mllpproxy: invalid allowed_cidr %q: %w", s, err)
+		}
+		cidrs = append(cidrs, pfx)
+	}
+	maxPerIP := opts.MaxConnsPerIP
+	if maxPerIP <= 0 {
+		maxPerIP = 25
+	}
+	defIdle := opts.IdleTimeout
+	if defIdle <= 0 {
+		defIdle = 5 * time.Minute
+	}
+	defWrite := opts.WriteTimeout
+	if defWrite <= 0 {
+		defWrite = 30 * time.Second
+	}
+
 	p := &Proxy{
-		cfg:      cfg,
-		logger:   logger,
-		registry: reg,
-		listenFn: listenFn,
-		tunnels:  make([]*Tunnel, 0, len(cfg.Tunnels)),
+		cfg:        cfg,
+		logger:     logger,
+		registry:   reg,
+		listenFn:   listenFn,
+		adminToken: opts.AdminToken,
+		tunnels:    make([]*Tunnel, 0, len(cfg.Tunnels)),
 	}
 
 	for _, tc := range cfg.Tunnels {
@@ -207,12 +242,17 @@ func New(cfg config.ProxyConfig, opts Options) (*Proxy, error) {
 		}
 		ov := opts.TLSOverrides[tc.Name]
 		t := &Tunnel{
-			cfg:      tc,
-			override: ov,
-			logger:   logger.With("tunnel", tc.Name),
-			metrics:  newTunnelMetrics(reg, tc.Name),
-			dialFn:   dialFn,
-			active:   make(map[net.Conn]struct{}),
+			cfg:           tc,
+			override:      ov,
+			logger:        logger.With("tunnel", tc.Name),
+			metrics:       newTunnelMetrics(reg, tc.Name),
+			dialFn:        dialFn,
+			cidrs:         cidrs,
+			maxConnsPerIP: maxPerIP,
+			idleTimeout:   defIdle,
+			writeTimeout:  defWrite,
+			active:        make(map[net.Conn]struct{}),
+			ipCounts:      make(map[string]int),
 		}
 		if err := t.ReloadTLS(); err != nil {
 			return nil, fmt.Errorf("tunnel %q TLS config: %w", tc.Name, err)
@@ -316,7 +356,13 @@ func (p *Proxy) Start(ctx context.Context) error {
 			_ = p.Stop(context.Background())
 			return fmt.Errorf("listen admin on %s: %w", p.cfg.Admin.Listen, err)
 		}
-		srv := &http.Server{Handler: p.AdminHandler(), ReadHeaderTimeout: 5 * time.Second}
+		srv := &http.Server{
+			Handler:           p.AdminHandler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
 		p.adminMu.Lock()
 		p.adminSrv = srv
 		p.adminMu.Unlock()
@@ -373,6 +419,9 @@ func (p *Proxy) AdminHandler() http.Handler {
 			if !st.Listening {
 				allUp = false
 			}
+			if st.LastError != "" {
+				st.LastError = "error"
+			}
 			statuses = append(statuses, st)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -387,7 +436,18 @@ func (p *Proxy) AdminHandler() http.Handler {
 		})
 	})
 	mux.Handle("GET /metrics", p.registry.Handler())
-	return mux
+	if p.adminToken == "" {
+		return mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const prefix = "Bearer "
+		authz := r.Header.Get("Authorization")
+		if !strings.HasPrefix(authz, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(authz, prefix)), []byte(p.adminToken)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // TestTLS probes each configured upstream TLS target without listening locally.
@@ -435,8 +495,15 @@ func (t *Tunnel) Serve(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 
+		if !t.cidrAllowed(localConn.RemoteAddr()) {
+			t.metrics.connRejMax.Inc()
+			_ = localConn.Close()
+			continue
+		}
+
+		ip := extractProxyIP(localConn.RemoteAddr())
 		t.mu.Lock()
-		if t.stopping.Load() || int(t.openConns.Load()) >= maxConns {
+		if t.stopping.Load() || int(t.openConns.Load()) >= maxConns || (t.maxConnsPerIP > 0 && ip != "" && t.ipCounts[ip] >= t.maxConnsPerIP) {
 			t.mu.Unlock()
 			t.metrics.connRejMax.Inc()
 			_ = localConn.Close()
@@ -444,23 +511,35 @@ func (t *Tunnel) Serve(ctx context.Context, ln net.Listener) error {
 		}
 		t.openConns.Add(1)
 		t.metrics.connsOpen.Inc()
+		if t.ipCounts == nil {
+			t.ipCounts = make(map[string]int)
+		}
+		if ip != "" {
+			t.ipCounts[ip]++
+		}
 		t.active[localConn] = struct{}{}
 		t.mu.Unlock()
 
 		t.metrics.connAccepted.Inc()
 		t.wg.Add(1)
-		go func(c net.Conn) {
+		go func(c net.Conn, remoteIP string) {
 			defer t.wg.Done()
 			defer func() {
 				t.mu.Lock()
 				delete(t.active, c)
+				if remoteIP != "" && t.ipCounts[remoteIP] > 0 {
+					t.ipCounts[remoteIP]--
+					if t.ipCounts[remoteIP] == 0 {
+						delete(t.ipCounts, remoteIP)
+					}
+				}
 				t.mu.Unlock()
 				t.openConns.Add(-1)
 				t.metrics.connsOpen.Dec()
 				_ = c.Close()
 			}()
 			t.handleConn(runCtx, c)
-		}(localConn)
+		}(localConn, ip)
 	}
 }
 
@@ -550,6 +629,23 @@ func (t *Tunnel) pipeMLLP(ctx context.Context, localConn, upstreamConn net.Conn)
 		maxSize = mllp.DefaultMaxFrameSize
 	}
 	writeTimeout := time.Duration(t.cfg.WriteTimeout)
+	if writeTimeout <= 0 {
+		writeTimeout = t.writeTimeout
+		if writeTimeout <= 0 {
+			writeTimeout = 30 * time.Second
+		}
+	}
+	idleTimeout := time.Duration(t.cfg.IdleTimeout)
+	if idleTimeout <= 0 {
+		idleTimeout = t.idleTimeout
+		if idleTimeout <= 0 {
+			idleTimeout = 5 * time.Minute
+		}
+	}
+	recvTimeout := time.Duration(t.cfg.ReceiveTimeout)
+	if recvTimeout <= 0 {
+		recvTimeout = 30 * time.Second
+	}
 	respTimeout := time.Duration(t.cfg.ResponseTimeout)
 	if respTimeout <= 0 {
 		respTimeout = 30 * time.Second
@@ -558,8 +654,8 @@ func (t *Tunnel) pipeMLLP(ctx context.Context, localConn, upstreamConn net.Conn)
 	localReader := mllp.NewFrameReader(localConn, mllp.ReaderOptions{
 		Framing:        framing,
 		MaxFrameSize:   maxSize,
-		IdleTimeout:    time.Duration(t.cfg.IdleTimeout),
-		ReceiveTimeout: time.Duration(t.cfg.ReceiveTimeout),
+		IdleTimeout:    idleTimeout,
+		ReceiveTimeout: recvTimeout,
 	})
 	upReader := mllp.NewFrameReader(upstreamConn, mllp.ReaderOptions{
 		Framing:        framing,
@@ -617,6 +713,21 @@ func (t *Tunnel) pipeMLLP(ctx context.Context, localConn, upstreamConn net.Conn)
 }
 
 func (t *Tunnel) pipeTCP(localConn, upstreamConn net.Conn) {
+	idleTO := time.Duration(t.cfg.IdleTimeout)
+	if idleTO <= 0 {
+		idleTO = t.idleTimeout
+		if idleTO <= 0 {
+			idleTO = 5 * time.Minute
+		}
+	}
+	writeTO := time.Duration(t.cfg.WriteTimeout)
+	if writeTO <= 0 {
+		writeTO = t.writeTimeout
+		if writeTO <= 0 {
+			writeTO = 30 * time.Second
+		}
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -624,11 +735,13 @@ func (t *Tunnel) pipeTCP(localConn, upstreamConn net.Conn) {
 		defer wg.Done()
 		buf := make([]byte, 32<<10)
 		for {
+			_ = src.SetReadDeadline(time.Now().Add(idleTO))
 			n, err := src.Read(buf)
 			if n > 0 {
 				counter.Add(uint64(n))
 				written := 0
 				for written < n {
+					_ = dst.SetWriteDeadline(time.Now().Add(writeTO))
 					wn, wErr := dst.Write(buf[written:n])
 					written += wn
 					if wErr != nil {
@@ -649,6 +762,37 @@ func (t *Tunnel) pipeTCP(localConn, upstreamConn net.Conn) {
 	go copySide(upstreamConn, localConn, t.metrics.bytesOut)
 	go copySide(localConn, upstreamConn, t.metrics.bytesIn)
 	wg.Wait()
+}
+
+func (t *Tunnel) cidrAllowed(addr net.Addr) bool {
+	if len(t.cidrs) == 0 {
+		return true
+	}
+	if addr == nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(extractProxyIP(addr))
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, p := range t.cidrs {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractProxyIP(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	h, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return h
 }
 
 // CheckFilePermissions returns a warning message if keyPath is group/world readable on POSIX platforms.

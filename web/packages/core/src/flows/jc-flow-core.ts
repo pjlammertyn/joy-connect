@@ -681,14 +681,28 @@ export interface FlowFragment {
   edges: Edge[];
 }
 
-const SECRET_KEY_RE = /(password|secret|token|private_key|api_key|passcode)/i;
+const SECRET_KEY_RE =
+  /(password|passwd|passphrase|passcode|secret|token|private_key|api_key|apikey|dsn|authorization|cookie|credential)/i;
+
+function stripURLUserinfo(raw: string): string {
+  return raw.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1***@");
+}
 
 function scrubRawSecrets(obj: unknown): unknown {
-  if (!obj || typeof obj !== "object") return obj;
+  if (!obj || typeof obj !== "object") {
+    return typeof obj === "string" ? stripURLUserinfo(obj) : obj;
+  }
   if (Array.isArray(obj)) return obj.map(scrubRawSecrets);
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-    if (SECRET_KEY_RE.test(k) && typeof v === "string" && !v.startsWith("${secret:")) {
+    if (k.toLowerCase() === "headers" && v && typeof v === "object" && !Array.isArray(v)) {
+      const redactedHeaders: Record<string, unknown> = {};
+      for (const [hk, hv] of Object.entries(v as Record<string, unknown>)) {
+        redactedHeaders[hk] =
+          typeof hv === "string" && !hv.startsWith("${secret:") ? "${secret:REPLACE_ME}" : hv;
+      }
+      out[k] = redactedHeaders;
+    } else if (SECRET_KEY_RE.test(k) && typeof v === "string" && !v.startsWith("${secret:")) {
       out[k] = "${secret:REPLACE_ME}";
     } else {
       out[k] = scrubRawSecrets(v);

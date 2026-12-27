@@ -152,7 +152,10 @@ func runServe(args []string, stdout, stderr io.Writer, opts runOptions) int {
 			fmt.Fprintf(stderr, "resolve OIDC client secret: %v\n", rErr)
 			return 1
 		}
-		redirectURL := fmt.Sprintf("https://%s/api/v1/auth/oidc/callback", cfg.Server.HTTP.Listen)
+		redirectURL := strings.TrimSpace(cfg.Auth.OIDC.RedirectURL)
+		if redirectURL == "" {
+			redirectURL = fmt.Sprintf("https://%s/api/v1/auth/oidc/callback", cfg.Server.HTTP.Listen)
+		}
 		op, oErr := auth.NewOIDCAuthenticator(opts.ctx, cfg.Auth.OIDC, redirectURL, string(oidcSec), nil)
 		if oErr != nil {
 			fmt.Fprintf(stderr, "init OIDC authenticator: %v\n", oErr)
@@ -250,6 +253,65 @@ func buildServeHTTPHandler(
 		return nil, cleanup, fmt.Errorf("init opentelemetry provider: %w", err)
 	}
 	sseHub := api.NewSSEHub(cfg.API.SSE, eval, opts.clock, 15*time.Second)
+	sseHub.SetValidator(func(sessionHash, tokenID, principalID string) bool {
+		if principalID == "" {
+			return false
+		}
+		vCtx, vCancel := context.WithTimeout(opts.ctx, 2*time.Second)
+		defer vCancel()
+		nowNs := opts.clock.Now().UnixNano()
+		var status string
+		if err := cpDB.Reader().QueryRowContext(vCtx, `SELECT status FROM users WHERE id = ?`, principalID).Scan(&status); err != nil || status != "active" {
+			return false
+		}
+		if sessionHash != "" {
+			var expNs int64
+			if err := cpDB.Reader().QueryRowContext(vCtx, `SELECT expires_at_ns FROM sessions WHERE token_hash = ? AND user_id = ?`, sessionHash, principalID).Scan(&expNs); err != nil || expNs <= nowNs {
+				return false
+			}
+		}
+		if tokenID != "" {
+			var revNs, expNs int64
+			if err := cpDB.Reader().QueryRowContext(vCtx, `SELECT revoked_at_ns, expires_at_ns FROM api_tokens WHERE id = ? AND user_id = ?`, tokenID, principalID).Scan(&revNs, &expNs); err != nil || revNs != 0 || (expNs > 0 && expNs <= nowNs) {
+				return false
+			}
+		}
+		return true
+	})
+
+	bgCtx, bgCancel := context.WithCancel(opts.ctx)
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(bgCtx, 10*time.Second)
+				_, _ = idem.PruneExpired(pCtx)
+				pCancel()
+			}
+		}
+	}()
+	if cfg.Audit.Anchor.Daily {
+		go func() {
+			ticker := time.NewTicker(24 * time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-ticker.C:
+					aCtx, aCancel := context.WithTimeout(bgCtx, 10*time.Second)
+					if _, aErr := audStore.AnchorDailyHead(aCtx); aErr != nil {
+						logger.Error("daily audit anchor failed", "err", aErr)
+					}
+					aCancel()
+				}
+			}
+		}()
+	}
 
 	var clusterCoord *cluster.Coordinator
 	var stopClusterHB, stopClusterBridge func()
@@ -268,33 +330,77 @@ func buildServeHTTPHandler(
 			Logger:             logger,
 		})
 		if cErr != nil {
+			bgCancel()
 			sseHub.Close()
 			return nil, cleanup, fmt.Errorf("init cluster coordinator: %w", cErr)
 		}
 		stopClusterHB = clusterCoord.StartHeartbeat(opts.ctx, nil)
-		sseHub.SetClusterPublisher(func(topic, eventType, flowID, payloadJSON string) {
+		sseHub.SetClusterPublisherWithMeta(func(ev api.SSEEvent, payloadJSON string) {
+			if ev.OwnerPrincipalID != "" {
+				return
+			}
+			var tagsJSON string
+			if len(ev.FlowTags) > 0 {
+				if tb, mErr := json.Marshal(ev.FlowTags); mErr == nil {
+					tagsJSON = string(tb)
+				}
+			}
 			go func() {
 				pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				_, _ = clusterCoord.PublishEvent(pubCtx, topic, eventType, flowID, payloadJSON)
+				_, _ = clusterCoord.PublishEventWithMeta(pubCtx, cluster.ClusterEvent{
+					Topic:        ev.Topic,
+					EventType:    ev.EventType,
+					FlowID:       ev.FlowID,
+					PayloadJSON:  payloadJSON,
+					RequiredPerm: string(ev.RequiredPerm),
+					ResourceKind: string(ev.ResourceKind),
+					FlowTagsJSON: tagsJSON,
+					FlowGroup:    ev.FlowGroup,
+				})
 			}()
 		})
 		stopClusterBridge = clusterCoord.StartEventBridge(opts.ctx, func(ev cluster.ClusterEvent) {
+			if ev.OwnerPrincipalID != "" {
+				return
+			}
+			if ev.Topic == "roles" && ev.EventType == "roles.reloaded" {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if roles, lErr := azStore.ListRoles(rCtx); lErr == nil {
+					eval.SetCustomRoles(roles)
+				}
+				rCancel()
+			}
 			var data any
 			if err := json.Unmarshal([]byte(ev.PayloadJSON), &data); err != nil {
 				data = ev.PayloadJSON
+			}
+			var tags []string
+			if ev.FlowTagsJSON != "" {
+				_ = json.Unmarshal([]byte(ev.FlowTagsJSON), &tags)
+			}
+			reqPerm := authz.Perm(ev.RequiredPerm)
+			if reqPerm == "" {
+				reqPerm = authz.PermFlowRead
+			}
+			resKind := authz.ResourceKind(ev.ResourceKind)
+			if resKind == "" {
+				resKind = authz.ResourceFlow
 			}
 			sseHub.PublishLocal(api.SSEEvent{
 				Topic:        ev.Topic,
 				EventType:    ev.EventType,
 				FlowID:       ev.FlowID,
-				RequiredPerm: authz.PermFlowRead,
-				ResourceKind: authz.ResourceFlow,
+				FlowTags:     tags,
+				FlowGroup:    ev.FlowGroup,
+				RequiredPerm: reqPerm,
+				ResourceKind: resKind,
 				Data:         data,
 			})
 		})
 	}
 	stopCluster := func() {
+		bgCancel()
 		if stopClusterBridge != nil {
 			stopClusterBridge()
 		}
@@ -320,6 +426,7 @@ func buildServeHTTPHandler(
 		sseHub.Close()
 		return nil, cleanup, fmt.Errorf("init live store: %w", err)
 	}
+	liveStore.SetEncryption(ring, ring != nil)
 	vfsReg := vfs.NewRegistry(func(ctx context.Context, ref string) (string, error) {
 		b, rErr := secStore.Resolve(ctx, ref)
 		if rErr != nil {
@@ -328,12 +435,20 @@ func buildServeHTTPHandler(
 		return string(b), nil
 	})
 	dataDir := resolvedDataDir(cfg)
+	vfsReg.SetPolicy(vfs.Policy{
+		AllowedLocalRoots:      cfg.Security.AllowedLocalVFSRoots,
+		DeniedLocalPaths:       deniedLocalVFSPaths(cfg, dataDir),
+		EnforceLocalRoots:      true,
+		TOFUStateDir:           filepath.Join(dataDir, "sftp-tofu"),
+		AllowArbitraryKrb5Conf: false,
+	})
 	blStore, err := blob.NewStore(blob.StoreOptions{
-		RootDir: dataDir,
-		DB:      cpDB,
-		Ring:    ring,
-		Clock:   opts.clock,
-		IDs:     idg,
+		RootDir:        dataDir,
+		DB:             cpDB,
+		Ring:           ring,
+		EncryptContent: ring != nil,
+		Clock:          opts.clock,
+		IDs:            idg,
 	})
 	if err != nil {
 		stopCluster()
@@ -361,16 +476,16 @@ func buildServeHTTPHandler(
 	}
 	lookups := script.NewLookupStore()
 	engOpts := engine.Options{
-		Flows:          flowStore,
-		Live:           liveStore,
-		DB:             cpDB,
-		Cluster:        clusterCoord,
-		VFS:            vfsReg,
-		Lookups:        lookups,
-		Blobs:          blStore,
-		Connections:    connStore,
-		Libraries:      libStore,
-		SecretResolver: secResolve,
+		Flows:             flowStore,
+		Live:              liveStore,
+		DB:                cpDB,
+		Cluster:           clusterCoord,
+		VFS:               vfsReg,
+		Lookups:           lookups,
+		Blobs:             blStore,
+		Connections:       connStore,
+		Libraries:         libStore,
+		SecretResolver:    secResolve,
 		Clock:             opts.clock,
 		AllowGlobalMap:    cfg.Engine.AllowGlobalMap,
 		ScriptSandbox:     cfg.Engine.ScriptSandbox,
@@ -450,11 +565,13 @@ func buildServeHTTPHandler(
 		{"audit", func() error {
 			return api.RegisterAuditAndSystemInfoRoutes(reg, api.AuditRouteDeps{
 				Audit: audStore, Cluster: clusterCoord, DBBackend: cpDB.Dialect(), ReadyCheck: readyFn, ServerID: cfg.Server.ID,
+				TrustedProxies: cfg.Server.HTTP.TrustedProxies,
 			})
 		}},
 		{"runtime", func() error {
 			return api.RegisterRuntimeRoutes(reg, api.RuntimeRouteDeps{
 				Flows: flowStore, Live: liveStore, Engine: mgr, Authz: eval, Audit: audStore, SSE: sseHub, MaxBodySize: int64(cfg.API.MaxBody),
+				TrustedProxies: cfg.Server.HTTP.TrustedProxies,
 			})
 		}},
 		{"search/ops", func() error {
@@ -462,12 +579,14 @@ func buildServeHTTPHandler(
 				Flows: flowStore, Catalog: cat, Flusher: flusher, Compactor: compactor, Reader: codec, Searcher: searcher,
 				Secrets: secStore, KeyRing: ring, Approvals: approvals, Alerts: alerts,
 				Authz: eval, Audit: audStore, SSE: sseHub, MaxBodySize: int64(cfg.API.MaxBody), ServerID: cfg.Server.ID,
+				TrustedProxies: cfg.Server.HTTP.TrustedProxies,
 			})
 		}},
 		{"platform", func() error {
 			return api.RegisterPlatformRoutes(reg, api.PlatformRouteDeps{
 				Blobs: blStore, Connections: connStore, Libraries: libStore,
 				Authz: eval, Audit: audStore, MaxBodySize: int64(cfg.API.MaxBody),
+				TrustedProxies: cfg.Server.HTTP.TrustedProxies,
 			})
 		}},
 		{"gui", func() error {
@@ -485,7 +604,7 @@ func buildServeHTTPHandler(
 	}
 
 	handler, err := api.BuildHandler(reg, api.Dependencies{
-		Auth: authSvc, Authz: eval, Audit: audStore, Idempotency: idem, Logger: logger, Metrics: mreg, Telemetry: otelProv,
+		Auth: authSvc, Authz: eval, Audit: audStore, Approvals: approvals, Idempotency: idem, Logger: logger, Metrics: mreg, Telemetry: otelProv,
 		Clock: opts.clock, IDGen: idg, APIConfig: cfg.API, AllowedOrigins: cfg.API.CORS.AllowedOrigins,
 		TrustedProxies: cfg.Server.HTTP.TrustedProxies, TrustedBFFCerts: cfg.Server.HTTP.TrustedBFFCerts, Version: version.Version,
 	})
@@ -614,11 +733,17 @@ func runUserCreate(args []string, stdout, stderr io.Writer, opts runOptions) int
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to joy-connect.toml")
 	username := fs.String("username", "", "username")
-	password := fs.String("password", "", "initial password (for interactive users)")
+	password := fs.String("password", "", "initial password (deprecated: leaks via argv; prefer --password-stdin)")
+	passwordStdin := fs.Bool("password-stdin", false, "read initial password from stdin")
 	rolesCSV := fs.String("role", "", "comma-separated global RBAC role names")
 	ptype := fs.String("type", auth.PrincipalTypeUser, "principal type: user or service")
 	mustChange := fs.Bool("must-change", false, "require password change at first login")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	pw, err := resolveCLIPassword(*password, *passwordStdin, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "password input error: %v\n", err)
 		return 2
 	}
 	cfg, err := loadValidatedConfig(*configPath, opts.lookupEnv, stderr)
@@ -638,7 +763,7 @@ func runUserCreate(args []string, stdout, stderr io.Writer, opts runOptions) int
 	u, err := svc.CreateUser(opts.ctx, auth.CreateUserInput{
 		Username:           *username,
 		PrincipalType:      *ptype,
-		Password:           *password,
+		Password:           pw,
 		MustChangePassword: *mustChange,
 		CreatedBy:          "cli",
 	})
@@ -708,9 +833,15 @@ func runUserReset(args []string, stdout, stderr io.Writer, opts runOptions) int 
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to joy-connect.toml")
 	username := fs.String("username", "", "username")
-	password := fs.String("password", "", "new password")
+	password := fs.String("password", "", "new password (deprecated: leaks via argv; prefer --password-stdin)")
+	passwordStdin := fs.Bool("password-stdin", false, "read new password from stdin")
 	mustChange := fs.Bool("must-change", true, "require password change at next login")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	pw, err := resolveCLIPassword(*password, *passwordStdin, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "password input error: %v\n", err)
 		return 2
 	}
 	cfg, err := loadValidatedConfig(*configPath, opts.lookupEnv, stderr)
@@ -732,7 +863,7 @@ func runUserReset(args []string, stdout, stderr io.Writer, opts runOptions) int 
 		fmt.Fprintf(stderr, "lookup user failed: %v\n", err)
 		return 1
 	}
-	if err := svc.ResetPassword(opts.ctx, u.ID, *password, *mustChange, "cli"); err != nil {
+	if err := svc.ResetPassword(opts.ctx, u.ID, pw, *mustChange, "cli"); err != nil {
 		fmt.Fprintf(stderr, "reset password failed: %v\n", err)
 		return 1
 	}
@@ -863,7 +994,17 @@ func runSecrets(args []string, stdout, stderr io.Writer, opts runOptions) int {
 		fmt.Fprintf(stderr, "init secrets store: %v\n", err)
 		return 1
 	}
-	n, err := secStore.Rekey(opts.ctx, newRing.Active(), "cli")
+	curActive := curRing.Active()
+	defer curActive.Zero()
+	newActive := newRing.Active()
+	defer newActive.Zero()
+	if curActive.ID == newActive.ID && !secrets.Equal(curActive.Key[:], newActive.Key[:]) {
+		fmt.Fprintf(stderr, "rekey rejected: key id %d already exists with different key material; provide a keyring JSON with a new active key id (e.g. {\"active\": %d, \"keys\": {\"%d\": \"<old>\", \"%d\": \"<new>\"}}) so historical encrypted archives and blobs remain decryptable\n",
+			newActive.ID, curActive.ID+1, curActive.ID, curActive.ID+1)
+		return 1
+	}
+
+	n, err := secStore.Rekey(opts.ctx, newActive, "cli")
 	if err != nil {
 		fmt.Fprintf(stderr, "rekey failed: %v\n", err)
 		return 1
@@ -986,12 +1127,36 @@ func resolvedControlPlanePath(cfg *config.EngineConfig) string {
 	return p
 }
 
+func resolveCLIPassword(flagVal string, fromStdin bool, stderr io.Writer) (string, error) {
+	if fromStdin && flagVal != "" {
+		return "", fmt.Errorf("cannot combine --password and --password-stdin")
+	}
+	if fromStdin {
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		if err != nil {
+			return "", fmt.Errorf("read password from stdin: %w", err)
+		}
+		pw := strings.TrimRight(string(raw), "\r\n")
+		if pw == "" {
+			return "", fmt.Errorf("password read from stdin is empty")
+		}
+		return pw, nil
+	}
+	if flagVal != "" {
+		fmt.Fprintln(stderr, "warning: --password exposes credentials via process arguments; use --password-stdin instead")
+	}
+	return flagVal, nil
+}
+
 func resolvedAuditPath(cfg *config.EngineConfig) string {
 	p := strings.TrimSpace(cfg.Audit.DB)
 	if p == "" {
-		p = filepath.Join(cfg.Storage.DataDir, "audit.db")
+		return filepath.Join(cfg.Storage.DataDir, "audit.db")
 	}
-	return p
+	if strings.Contains(p, "${data_dir}") {
+		p = strings.ReplaceAll(p, "${data_dir}", cfg.Storage.DataDir)
+	}
+	return filepath.Clean(p)
 }
 
 func resolvedAuditPostgresDSN(cfg *config.EngineConfig) string {
@@ -1002,11 +1167,87 @@ func resolvedAuditPostgresDSN(cfg *config.EngineConfig) string {
 	return strings.TrimSpace(string(cfg.Storage.Postgres.DSN))
 }
 
+func deniedLocalVFSPaths(cfg *config.EngineConfig, dataDir string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	add(cfg.Storage.DataDir)
+	add(dataDir)
+	mk := strings.TrimSpace(cfg.Secrets.MasterKeyFile)
+	if mk == "" && cfg.Storage.DataDir != "" {
+		mk = filepath.Join(cfg.Storage.DataDir, "master.key")
+	}
+	if mk != "" {
+		add(filepath.Dir(mk))
+	}
+	if cp := resolvedControlPlanePath(cfg); cp != "" {
+		add(filepath.Dir(cp))
+	}
+	if ap := resolvedAuditPath(cfg); ap != "" && !strings.HasPrefix(ap, "postgres://") && !strings.HasPrefix(ap, "postgresql://") {
+		add(filepath.Dir(ap))
+	}
+	return out
+}
+
+func resolvePostgresDSN(pg config.PostgresConfig, lookup config.EnvLookup) (string, error) {
+	if fpath := strings.TrimSpace(pg.DSNFile); fpath != "" {
+		if err := checkFilePermissions(fpath, false); err != nil {
+			return "", fmt.Errorf("postgres dsn_file check failed: %w", err)
+		}
+		f, err := os.Open(fpath)
+		if err != nil {
+			return "", fmt.Errorf("open postgres dsn_file: %w", err)
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, 4096))
+		if err != nil {
+			return "", fmt.Errorf("read postgres dsn_file: %w", err)
+		}
+		dsn := strings.TrimSpace(string(raw))
+		if dsn == "" {
+			return "", fmt.Errorf("postgres dsn_file %q is empty", fpath)
+		}
+		return dsn, nil
+	}
+	if envName := strings.TrimSpace(pg.DSNEnv); envName != "" {
+		if lookup == nil {
+			lookup = os.LookupEnv
+		}
+		v, ok := lookup(envName)
+		if !ok || strings.TrimSpace(v) == "" {
+			return "", fmt.Errorf("postgres dsn_env %q is not set", envName)
+		}
+		return strings.TrimSpace(v), nil
+	}
+	return strings.TrimSpace(string(pg.DSN)), nil
+}
+
 func openControlPlane(ctx context.Context, cfg *config.EngineConfig, opts runOptions) (*sqlite.Store, error) {
 	if strings.EqualFold(strings.TrimSpace(cfg.Storage.Backend), sqlite.DialectPostgres) {
+		dsn, err := resolvePostgresDSN(cfg.Storage.Postgres, opts.lookupEnv)
+		if err != nil {
+			return nil, err
+		}
+		sslMode := strings.TrimSpace(cfg.Storage.Postgres.SSLMode)
+		if sslMode == "" {
+			sslMode = "verify-full"
+		}
 		return sqlite.Open(ctx, sqlite.Options{
 			Dialect:         sqlite.DialectPostgres,
-			PostgresDSN:     strings.TrimSpace(string(cfg.Storage.Postgres.DSN)),
+			PostgresDSN:     dsn,
+			SSLMode:         sslMode,
+			Schema:          strings.TrimSpace(cfg.Storage.Postgres.Schema),
 			MaxOpenConns:    cfg.Storage.Postgres.MaxOpenConns,
 			MaxIdleConns:    cfg.Storage.Postgres.MaxIdleConns,
 			ConnMaxLifetime: cfg.Storage.Postgres.ConnMaxLifetime.Std(),

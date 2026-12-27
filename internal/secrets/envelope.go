@@ -5,6 +5,8 @@ package secrets
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
@@ -38,6 +40,24 @@ func ZeroBytes(b []byte) {
 	}
 }
 
+// DeriveSubkey derives a domain-separated 256-bit subkey from mk using HKDF-SHA256.
+func DeriveSubkey(mk MasterKey, domain string) ([keySize]byte, error) {
+	var out [keySize]byte
+	if mk.ID == 0 {
+		return out, errs.New(errs.KindValidation, "invalid_key_id", "master key id must be > 0")
+	}
+	if domain == "" {
+		return out, errs.New(errs.KindValidation, "empty_hkdf_domain", "HKDF domain label must not be empty")
+	}
+	derived, err := hkdf.Key(sha256.New, mk.Key[:], []byte("joy-connect-hkdf-v1"), domain, keySize)
+	if err != nil {
+		return out, errs.Wrap(errs.KindInternal, "hkdf_derive_failed", "derive subkey", err)
+	}
+	copy(out[:], derived)
+	ZeroBytes(derived)
+	return out, nil
+}
+
 // Equal performs constant-time comparison of two secret byte slices.
 func Equal(a, b []byte) bool {
 	return subtle.ConstantTimeCompare(a, b) == 1
@@ -47,7 +67,12 @@ func Equal(a, b []byte) bool {
 type KeyRing struct {
 	mu     sync.RWMutex
 	active uint32
-	keys   map[uint32]MasterKey
+	keys   map[uint32]*MasterKey
+}
+
+func cloneMasterKey(k MasterKey) *MasterKey {
+	cp := k
+	return &cp
 }
 
 // NewKeyRing constructs a KeyRing with active as the encryption key and optional previous keys for decryption.
@@ -55,8 +80,8 @@ func NewKeyRing(active MasterKey, previous ...MasterKey) (*KeyRing, error) {
 	if active.ID == 0 {
 		return nil, errs.New(errs.KindValidation, "invalid_key_id", "active master key id must be > 0")
 	}
-	keys := make(map[uint32]MasterKey, 1+len(previous))
-	keys[active.ID] = active
+	keys := make(map[uint32]*MasterKey, 1+len(previous))
+	keys[active.ID] = cloneMasterKey(active)
 	for _, k := range previous {
 		if k.ID == 0 {
 			return nil, errs.New(errs.KindValidation, "invalid_key_id", "master key id must be > 0")
@@ -64,8 +89,10 @@ func NewKeyRing(active MasterKey, previous ...MasterKey) (*KeyRing, error) {
 		if _, dup := keys[k.ID]; dup && k.ID != active.ID {
 			return nil, errs.New(errs.KindConflict, "duplicate_key_id", fmt.Sprintf("duplicate key id %d", k.ID))
 		}
-		if _, exists := keys[k.ID]; !exists {
-			keys[k.ID] = k
+		if existing, exists := keys[k.ID]; !exists {
+			keys[k.ID] = cloneMasterKey(k)
+		} else if !Equal(existing.Key[:], k.Key[:]) {
+			return nil, errs.New(errs.KindConflict, "key_id_conflict", fmt.Sprintf("key id %d already exists with different key material", k.ID))
 		}
 	}
 	return &KeyRing{active: active.ID, keys: keys}, nil
@@ -75,7 +102,10 @@ func NewKeyRing(active MasterKey, previous ...MasterKey) (*KeyRing, error) {
 func (r *KeyRing) Active() MasterKey {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.keys[r.active]
+	if k := r.keys[r.active]; k != nil {
+		return *k
+	}
+	return MasterKey{}
 }
 
 // Get returns a copy of the MasterKey for id, if present.
@@ -83,17 +113,62 @@ func (r *KeyRing) Get(id uint32) (MasterKey, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	k, ok := r.keys[id]
-	return k, ok
+	if !ok || k == nil {
+		return MasterKey{}, false
+	}
+	return *k, true
+}
+
+// AddKey registers mk in the ring without changing the active key.
+// It rejects mk if mk.ID already exists with different key bytes.
+func (r *KeyRing) AddKey(mk MasterKey) error {
+	_, err := r.addKeyIfAbsent(mk)
+	return err
+}
+
+func (r *KeyRing) addKeyIfAbsent(mk MasterKey) (bool, error) {
+	if mk.ID == 0 {
+		return false, errs.New(errs.KindValidation, "invalid_key_id", "master key id must be > 0")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing, ok := r.keys[mk.ID]; ok && existing != nil {
+		if !Equal(existing.Key[:], mk.Key[:]) {
+			return false, errs.New(errs.KindConflict, "key_id_conflict", fmt.Sprintf("key id %d already exists with different key material", mk.ID))
+		}
+		return false, nil
+	}
+	r.keys[mk.ID] = cloneMasterKey(mk)
+	return true, nil
+}
+
+func (r *KeyRing) removeKey(id uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active == id {
+		return
+	}
+	if k := r.keys[id]; k != nil {
+		k.Zero()
+		delete(r.keys, id)
+	}
 }
 
 // SetActive adds newActive to the ring (preserving old keys) and sets it as the active wrapping key.
+// It fails closed if newActive.ID already exists with different key material.
 func (r *KeyRing) SetActive(newActive MasterKey) error {
 	if newActive.ID == 0 {
 		return errs.New(errs.KindValidation, "invalid_key_id", "master key id must be > 0")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.keys[newActive.ID] = newActive
+	if existing, ok := r.keys[newActive.ID]; ok && existing != nil {
+		if !Equal(existing.Key[:], newActive.Key[:]) {
+			return errs.New(errs.KindConflict, "key_id_conflict", fmt.Sprintf("key id %d already exists with different key material", newActive.ID))
+		}
+	} else {
+		r.keys[newActive.ID] = cloneMasterKey(newActive)
+	}
 	r.active = newActive.ID
 	return nil
 }
@@ -103,7 +178,9 @@ func (r *KeyRing) Zero() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, k := range r.keys {
-		k.Zero()
+		if k != nil {
+			k.Zero()
+		}
 		delete(r.keys, id)
 	}
 	r.active = 0

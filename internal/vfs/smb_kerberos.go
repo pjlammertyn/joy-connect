@@ -286,7 +286,7 @@ func newKerberosClientManager(ctx context.Context, cfg Config, secrets SecretRes
 
 	var cl *krbclient.Client
 	if hasKeytab {
-		cl = krbclient.NewWithKeytab(user, realm, kt, krbCfg, krbclient.DisablePAFXFAST(true))
+		cl = krbclient.NewWithKeytab(user, realm, kt, krbCfg, krbclient.DisablePAFXFAST(cfg.DisablePAFXFAST))
 	} else {
 		password, err := resolveSecretValue(ctx, cfg.Password, cfg.PasswordRef, secrets)
 		if err != nil {
@@ -295,7 +295,7 @@ func newKerberosClientManager(ctx context.Context, cfg Config, secrets SecretRes
 		if password == "" {
 			return nil, fmt.Errorf("%w: kerberos auth requires keytab_secret/keytab_base64 or password", ErrAuth)
 		}
-		cl = krbclient.NewWithPassword(user, realm, password, krbCfg, krbclient.DisablePAFXFAST(true))
+		cl = krbclient.NewWithPassword(user, realm, password, krbCfg, krbclient.DisablePAFXFAST(cfg.DisablePAFXFAST))
 	}
 
 	// Acquire initial TGT immediately; fail closed rather than falling back to NTLM.

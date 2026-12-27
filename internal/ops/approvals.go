@@ -6,7 +6,9 @@ package ops
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -30,19 +32,27 @@ const (
 
 // ApprovalRequest represents one dual-control (four-eyes) action awaiting or having a second-person decision.
 type ApprovalRequest struct {
-	ID           string `json:"id"`
-	Action       string `json:"action"`
-	ResourceKind string `json:"resource_kind"`
-	ResourceID   string `json:"resource_id,omitempty"`
-	PayloadJSON  string `json:"payload_json,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	Status       string `json:"status"`
-	RequestedBy  string `json:"requested_by"`
-	DecidedBy    string `json:"decided_by,omitempty"`
-	DecisionNote string `json:"decision_note,omitempty"`
-	CreatedAt    int64  `json:"created_at_ns"`
-	ExpiresAt    int64  `json:"expires_at_ns"`
-	DecidedAt    int64  `json:"decided_at_ns,omitempty"`
+	ID            string `json:"id"`
+	Action        string `json:"action"`
+	ResourceKind  string `json:"resource_kind"`
+	ResourceID    string `json:"resource_id,omitempty"`
+	PayloadJSON   string `json:"payload_json,omitempty"`
+	PayloadSHA256 string `json:"payload_sha256,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Status        string `json:"status"`
+	RequestedBy   string `json:"requested_by"`
+	DecidedBy     string `json:"decided_by,omitempty"`
+	DecisionNote  string `json:"decision_note,omitempty"`
+	CreatedAt     int64  `json:"created_at_ns"`
+	ExpiresAt     int64  `json:"expires_at_ns"`
+	DecidedAt     int64  `json:"decided_at_ns,omitempty"`
+	ConsumedAt    int64  `json:"consumed_at_ns,omitempty"`
+}
+
+// PayloadSHA256 returns the lowercase hex SHA-256 digest of payload bytes.
+func PayloadSHA256(payload []byte) string {
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // CreateApprovalInput submits a pending dual-control approval request.
@@ -126,17 +136,19 @@ func (s *ApprovalStore) Create(ctx context.Context, in CreateApprovalInput) (App
 	nowNs := now.UnixNano()
 	expNs := now.Add(ttl).UnixNano()
 
+	payloadHash := PayloadSHA256([]byte(payload))
 	req := ApprovalRequest{
-		ID:           string(uid),
-		Action:       action,
-		ResourceKind: resKind,
-		ResourceID:   strings.TrimSpace(in.ResourceID),
-		PayloadJSON:  payload,
-		Reason:       strings.TrimSpace(in.Reason),
-		Status:       ApprovalPending,
-		RequestedBy:  reqBy,
-		CreatedAt:    nowNs,
-		ExpiresAt:    expNs,
+		ID:            string(uid),
+		Action:        action,
+		ResourceKind:  resKind,
+		ResourceID:    strings.TrimSpace(in.ResourceID),
+		PayloadJSON:   payload,
+		PayloadSHA256: payloadHash,
+		Reason:        strings.TrimSpace(in.Reason),
+		Status:        ApprovalPending,
+		RequestedBy:   reqBy,
+		CreatedAt:     nowNs,
+		ExpiresAt:     expNs,
 	}
 
 	err = s.db.Submit(ctx, sqlite.Unit{
@@ -145,10 +157,10 @@ func (s *ApprovalStore) Create(ctx context.Context, in CreateApprovalInput) (App
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
 			_, execErr := tx.ExecContext(ctx, `
 				INSERT INTO approval_requests(
-					id, action, resource_kind, resource_id, payload_json, reason, status,
-					requested_by, decided_by, decision_note, created_at, expires_at, decided_at
-				) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, '', '', ?, ?, 0)`,
-				req.ID, req.Action, req.ResourceKind, req.ResourceID, req.PayloadJSON,
+					id, action, resource_kind, resource_id, payload_json, payload_sha256, reason, status,
+					requested_by, decided_by, decision_note, created_at, expires_at, decided_at, consumed_at_ns
+				) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, '', '', ?, ?, 0, 0)`,
+				req.ID, req.Action, req.ResourceKind, req.ResourceID, req.PayloadJSON, req.PayloadSHA256,
 				req.Reason, req.RequestedBy, req.CreatedAt, req.ExpiresAt)
 			return execErr
 		},
@@ -167,12 +179,12 @@ func (s *ApprovalStore) Get(ctx context.Context, id string) (ApprovalRequest, er
 	nowNs := s.clk.Now().UnixNano()
 	var req ApprovalRequest
 	err := s.db.Reader().QueryRowContext(ctx, `
-		SELECT id, action, resource_kind, resource_id, payload_json, reason, status,
-		       requested_by, decided_by, decision_note, created_at, expires_at, decided_at
+		SELECT id, action, resource_kind, resource_id, payload_json, payload_sha256, reason, status,
+		       requested_by, decided_by, decision_note, created_at, expires_at, decided_at, consumed_at_ns
 		FROM approval_requests WHERE id=?`, strings.TrimSpace(id)).Scan(
-		&req.ID, &req.Action, &req.ResourceKind, &req.ResourceID, &req.PayloadJSON, &req.Reason,
+		&req.ID, &req.Action, &req.ResourceKind, &req.ResourceID, &req.PayloadJSON, &req.PayloadSHA256, &req.Reason,
 		&req.Status, &req.RequestedBy, &req.DecidedBy, &req.DecisionNote,
-		&req.CreatedAt, &req.ExpiresAt, &req.DecidedAt,
+		&req.CreatedAt, &req.ExpiresAt, &req.DecidedAt, &req.ConsumedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ApprovalRequest{}, errs.New(errs.KindNotFound, "approval_not_found", "approval request not found")
@@ -206,8 +218,8 @@ func (s *ApprovalStore) List(ctx context.Context, statusFilter string, limit int
 	})
 
 	query := `
-		SELECT id, action, resource_kind, resource_id, payload_json, reason, status,
-		       requested_by, decided_by, decision_note, created_at, expires_at, decided_at
+		SELECT id, action, resource_kind, resource_id, payload_json, payload_sha256, reason, status,
+		       requested_by, decided_by, decision_note, created_at, expires_at, decided_at, consumed_at_ns
 		FROM approval_requests`
 	var args []any
 	if st := strings.TrimSpace(statusFilter); st != "" {
@@ -227,9 +239,9 @@ func (s *ApprovalStore) List(ctx context.Context, statusFilter string, limit int
 	for rows.Next() {
 		var r ApprovalRequest
 		if err := rows.Scan(
-			&r.ID, &r.Action, &r.ResourceKind, &r.ResourceID, &r.PayloadJSON, &r.Reason,
+			&r.ID, &r.Action, &r.ResourceKind, &r.ResourceID, &r.PayloadJSON, &r.PayloadSHA256, &r.Reason,
 			&r.Status, &r.RequestedBy, &r.DecidedBy, &r.DecisionNote,
-			&r.CreatedAt, &r.ExpiresAt, &r.DecidedAt,
+			&r.CreatedAt, &r.ExpiresAt, &r.DecidedAt, &r.ConsumedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -257,14 +269,18 @@ func (s *ApprovalStore) Decide(ctx context.Context, id, deciderID string, approv
 		Flow: "_ops",
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
-			err := tx.QueryRowContext(ctx, `
-				SELECT id, action, resource_kind, resource_id, payload_json, reason, status,
-				       requested_by, decided_by, decision_note, created_at, expires_at, decided_at
-				FROM approval_requests WHERE id=?`, strings.TrimSpace(id)).Scan(
+			selectSQL := `
+				SELECT id, action, resource_kind, resource_id, payload_json, payload_sha256, reason, status,
+				       requested_by, decided_by, decision_note, created_at, expires_at, decided_at, consumed_at_ns
+				FROM approval_requests WHERE id=?`
+			if s.db.IsPostgres() {
+				selectSQL += " FOR UPDATE"
+			}
+			err := tx.QueryRowContext(ctx, selectSQL, strings.TrimSpace(id)).Scan(
 				&updated.ID, &updated.Action, &updated.ResourceKind, &updated.ResourceID,
-				&updated.PayloadJSON, &updated.Reason, &updated.Status, &updated.RequestedBy,
+				&updated.PayloadJSON, &updated.PayloadSHA256, &updated.Reason, &updated.Status, &updated.RequestedBy,
 				&updated.DecidedBy, &updated.DecisionNote, &updated.CreatedAt, &updated.ExpiresAt,
-				&updated.DecidedAt,
+				&updated.DecidedAt, &updated.ConsumedAt,
 			)
 			if errors.Is(err, sql.ErrNoRows) {
 				return errs.New(errs.KindNotFound, "approval_not_found", "approval request not found")
@@ -283,12 +299,16 @@ func (s *ApprovalStore) Decide(ctx context.Context, id, deciderID string, approv
 				return errs.New(errs.KindConflict, "approval_expired", "approval request has expired")
 			}
 			noteTrim := strings.TrimSpace(note)
-			if _, err := tx.ExecContext(ctx, `
+			res, err := tx.ExecContext(ctx, `
 				UPDATE approval_requests
 				SET status=?, decided_by=?, decision_note=?, decided_at=?
 				WHERE id=? AND status='pending'`,
-				newStatus, decider, noteTrim, nowNs, updated.ID); err != nil {
+				newStatus, decider, noteTrim, nowNs, updated.ID)
+			if err != nil {
 				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return errs.New(errs.KindConflict, "approval_already_decided", "approval request is already finalized")
 			}
 			updated.Status = newStatus
 			updated.DecidedBy = decider
@@ -309,6 +329,85 @@ func (s *ApprovalStore) Decide(ctx context.Context, id, deciderID string, approv
 		"action": updated.Action, "requested_by": updated.RequestedBy, "note": updated.DecisionNote,
 	})
 	return updated, nil
+}
+
+// Consume atomically validates and marks an approved four-eyes request as consumed (single-use).
+func (s *ApprovalStore) Consume(ctx context.Context, id, action, resourceKind, resourceID, payloadSHA256 string) (ApprovalRequest, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ApprovalRequest{}, errs.New(errs.KindForbidden, "approval_required", "X-Approval-Id header is required for four-eyes action")
+	}
+	nowNs := s.clk.Now().UnixNano()
+	var req ApprovalRequest
+	err := s.db.Submit(ctx, sqlite.Unit{
+		Flow: "_ops",
+		Prio: sqlite.PrioHigh,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			selectSQL := `
+				SELECT id, action, resource_kind, resource_id, payload_json, payload_sha256, reason, status,
+				       requested_by, decided_by, decision_note, created_at, expires_at, decided_at, consumed_at_ns
+				FROM approval_requests WHERE id=?`
+			if s.db.IsPostgres() {
+				selectSQL += " FOR UPDATE"
+			}
+			err := tx.QueryRowContext(ctx, selectSQL, id).Scan(
+				&req.ID, &req.Action, &req.ResourceKind, &req.ResourceID,
+				&req.PayloadJSON, &req.PayloadSHA256, &req.Reason, &req.Status, &req.RequestedBy,
+				&req.DecidedBy, &req.DecisionNote, &req.CreatedAt, &req.ExpiresAt,
+				&req.DecidedAt, &req.ConsumedAt,
+			)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errs.New(errs.KindForbidden, "approval_not_found", "approval request not found")
+			}
+			if err != nil {
+				return err
+			}
+			if req.Status != ApprovalApproved {
+				return errs.New(errs.KindForbidden, "approval_not_approved", "approval request is not approved")
+			}
+			if req.ConsumedAt != 0 {
+				return errs.New(errs.KindConflict, "approval_already_consumed", "approval request has already been consumed")
+			}
+			if nowNs > req.ExpiresAt {
+				return errs.New(errs.KindConflict, "approval_expired", "approval request has expired")
+			}
+			if req.DecidedBy == "" || req.DecidedBy == req.RequestedBy {
+				return errs.New(errs.KindForbidden, "self_approval_forbidden", "approval lacks distinct second approver")
+			}
+			if strings.TrimSpace(action) != "" && req.Action != strings.TrimSpace(action) {
+				return errs.New(errs.KindForbidden, "approval_action_mismatch", "approval action does not match request")
+			}
+			if rk := strings.TrimSpace(resourceKind); rk != "" && req.ResourceKind != "" && req.ResourceKind != rk {
+				return errs.New(errs.KindForbidden, "approval_resource_mismatch", "approval resource_kind does not match request")
+			}
+			if rid := strings.TrimSpace(resourceID); req.ResourceID != "" && req.ResourceID != rid {
+				return errs.New(errs.KindForbidden, "approval_resource_mismatch", "approval resource_id does not match request")
+			}
+			if ph := strings.TrimSpace(payloadSHA256); ph != "" && req.PayloadSHA256 != "" && req.PayloadSHA256 != ph {
+				return errs.New(errs.KindForbidden, "approval_payload_mismatch", "approval payload digest does not match request body")
+			}
+			res, err := tx.ExecContext(ctx, `
+				UPDATE approval_requests
+				SET consumed_at_ns = ?
+				WHERE id = ? AND status = 'approved' AND consumed_at_ns = 0`,
+				nowNs, req.ID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return errs.New(errs.KindConflict, "approval_already_consumed", "approval request has already been consumed")
+			}
+			req.ConsumedAt = nowNs
+			return nil
+		},
+	})
+	if err != nil {
+		return ApprovalRequest{}, err
+	}
+	s.recordAudit(ctx, req.DecidedBy, "approval.consume", req.ID, map[string]any{
+		"action": req.Action, "resource_kind": req.ResourceKind, "resource_id": req.ResourceID,
+	})
+	return req, nil
 }
 
 func (s *ApprovalStore) markExpired(ctx context.Context, id string) error {

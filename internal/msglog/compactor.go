@@ -118,12 +118,34 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 	oldIDs := make([]string, 0, len(files))
 	oldPaths := make([]string, 0, len(files))
 
+	var hasEncryptedInput bool
+	var hasEncryptedMeta bool
+	var preserveEncKeyID uint32
+	for _, fi := range files {
+		if fi.EncKeyID != 0 {
+			hasEncryptedInput = true
+			if preserveEncKeyID == 0 {
+				preserveEncKeyID = fi.EncKeyID
+			}
+		}
+	}
+	if hasEncryptedInput {
+		// Fail-closed encryption monotonicity: never silently rewrite encrypted PHI in plaintext.
+		opts.EncryptContent = true
+		if opts.KeyRing == nil {
+			return CompactResult{}, ErrKeyUnavailable
+		}
+	}
+
 	for _, fi := range files {
 		oldIDs = append(oldIDs, fi.FileID)
 		oldPaths = append(oldPaths, fi.AbsPath)
 		fh, err := c.reader.Open(fi.AbsPath)
 		if err != nil {
 			return CompactResult{}, err
+		}
+		if fh.Schema().KeyValues["joyconnect.enc_metadata"] == "1" {
+			hasEncryptedMeta = true
 		}
 		for _, rg := range fh.RowGroups() {
 			rows, rErr := fh.ReadAllRows(ctx, rg.Index, opts.KeyRing)
@@ -147,6 +169,10 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 		_ = fh.Close()
 	}
 
+	if hasEncryptedMeta {
+		opts.EncryptMetadata = true
+	}
+
 	var replacement *FileInfo
 	if len(merged) > 0 {
 		trigrams := opts.TrigramStages
@@ -154,13 +180,15 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 			trigrams = []string{"raw"}
 		}
 		pending, err := c.writer.WriteFile(ctx, schema, merged, WriteOptions{
-			DataDir:         c.catalog.DataDir(),
-			EncryptContent:  opts.EncryptContent,
-			EncryptMetadata: opts.EncryptMetadata,
-			KeyRing:         opts.KeyRing,
-			TrigramStages:   trigrams,
-			Clock:           c.clk,
-			IDGen:           c.idg,
+			DataDir:                   c.catalog.DataDir(),
+			EncryptContent:            opts.EncryptContent,
+			EncryptMetadata:           opts.EncryptMetadata,
+			PreserveTokenizedMetadata: hasEncryptedMeta,
+			PreserveEncKeyID:          preserveEncKeyID,
+			KeyRing:                   opts.KeyRing,
+			TrigramStages:             trigrams,
+			Clock:                     c.clk,
+			IDGen:                     c.idg,
 		})
 		if err != nil {
 			return CompactResult{}, err
@@ -178,7 +206,9 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 	}
 	for _, p := range oldPaths {
 		if p != "" {
-			_ = os.Remove(p)
+			if contained, cErr := ensureContainedPath(c.catalog.DataDir(), p); cErr == nil {
+				_ = os.Remove(contained)
+			}
 		}
 	}
 	return CompactResult{
@@ -215,7 +245,9 @@ func (c *Compactor) EnforceRetention(ctx context.Context, flowID string, retenti
 	}
 	for _, p := range expiredPaths {
 		if p != "" {
-			_ = os.Remove(p)
+			if contained, cErr := ensureContainedPath(c.catalog.DataDir(), p); cErr == nil {
+				_ = os.Remove(contained)
+			}
 		}
 	}
 	return len(expiredIDs), nil
@@ -256,10 +288,14 @@ func (c *Compactor) EnforceContentRetention(ctx context.Context, flowID string, 
 			loadedSchema = true
 		}
 
+		if fi.EncKeyID != 0 && kr == nil {
+			return out, ErrKeyUnavailable
+		}
 		fh, err := c.reader.Open(fi.AbsPath)
 		if err != nil {
 			return out, err
 		}
+		hasEncMeta := fh.Schema().KeyValues["joyconnect.enc_metadata"] == "1"
 		var scrubbed []Row
 		for _, rg := range fh.RowGroups() {
 			rows, rErr := fh.ReadAllRows(ctx, rg.Index, kr)
@@ -271,6 +307,8 @@ func (c *Compactor) EnforceContentRetention(ctx context.Context, flowID string, 
 				for idx := range r.Payloads {
 					r.Payloads[idx] = nil
 				}
+				r.MapsJSON = nil
+				r.ErrorTrace = nil
 				scrubbed = append(scrubbed, r)
 			}
 		}
@@ -278,14 +316,20 @@ func (c *Compactor) EnforceContentRetention(ctx context.Context, flowID string, 
 
 		var replacement *FileInfo
 		if len(scrubbed) > 0 {
+			var preserveKID uint32
+			if hasEncMeta {
+				preserveKID = fi.EncKeyID
+			}
 			pending, wErr := c.writer.WriteFile(ctx, schema, scrubbed, WriteOptions{
-				DataDir:         c.catalog.DataDir(),
-				EncryptContent:  false,
-				EncryptMetadata: fi.EncKeyID != 0 && kr != nil,
-				KeyRing:         kr,
-				TrigramStages:   []string{},
-				Clock:           c.clk,
-				IDGen:           c.idg,
+				DataDir:                   c.catalog.DataDir(),
+				EncryptContent:            false,
+				EncryptMetadata:           hasEncMeta,
+				PreserveTokenizedMetadata: hasEncMeta,
+				PreserveEncKeyID:          preserveKID,
+				KeyRing:                   kr,
+				TrigramStages:             []string{},
+				Clock:                     c.clk,
+				IDGen:                     c.idg,
 			})
 			if wErr != nil {
 				return out, wErr
@@ -305,7 +349,9 @@ func (c *Compactor) EnforceContentRetention(ctx context.Context, flowID string, 
 			return out, repErr
 		}
 		if fi.AbsPath != "" {
-			_ = os.Remove(fi.AbsPath)
+			if contained, cErr := ensureContainedPath(c.catalog.DataDir(), fi.AbsPath); cErr == nil {
+				_ = os.Remove(contained)
+			}
 		}
 		if c.blobs != nil {
 			for _, r := range scrubbed {

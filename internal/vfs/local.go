@@ -27,11 +27,12 @@ func WithFollowSymlinks(follow bool) LocalOption {
 
 type localFS struct {
 	baseReal       string
+	root           *os.Root
 	followSymlinks bool
 	caps           Capabilities
 }
 
-// OpenLocal opens a confined local filesystem rooted at basePath.
+// OpenLocal opens a confined local filesystem rooted at basePath using os.Root for kernel-enforced containment.
 func OpenLocal(basePath string, opts ...LocalOption) (FS, error) {
 	trimmed := strings.TrimSpace(basePath)
 	if trimmed == "" {
@@ -52,9 +53,14 @@ func OpenLocal(basePath string, opts ...LocalOption) (FS, error) {
 	if err != nil {
 		return nil, mapLocalErr(err)
 	}
+	root, err := os.OpenRoot(realBase)
+	if err != nil {
+		return nil, mapLocalErr(err)
+	}
 
 	lfs := &localFS{
 		baseReal: realBase,
+		root:     root,
 		caps: Capabilities{
 			AtomicRenameReplace: true,
 			NoReplaceRename:     false,
@@ -74,31 +80,34 @@ func OpenLocal(basePath string, opts ...LocalOption) (FS, error) {
 
 func (l *localFS) Scheme() string             { return "local" }
 func (l *localFS) Capabilities() Capabilities { return l.caps }
-func (l *localFS) Close() error               { return nil }
+func (l *localFS) Close() error {
+	if l.root != nil {
+		return l.root.Close()
+	}
+	return nil
+}
 
-func (l *localFS) resolvePath(rel string, checkExistingSymlink bool) (string, error) {
+// resolveRel validates rel and checks symlink policy, returning a path relative to l.root.
+func (l *localFS) resolveRel(rel string, checkExistingSymlink bool) (string, error) {
 	cleanRel, err := CleanRelPath(rel)
 	if err != nil {
 		return "", err
 	}
 	if cleanRel == "" {
-		return l.baseReal, nil
+		return ".", nil
 	}
-	full := filepath.Join(l.baseReal, filepath.FromSlash(cleanRel))
-	if !isSubpath(l.baseReal, full) {
-		return "", fmt.Errorf("%w: %q escapes root", ErrInvalidPath, rel)
+	osRel := filepath.FromSlash(cleanRel)
+	if err := l.verifyAncestorsRel(osRel); err != nil {
+		return "", err
 	}
 	if !checkExistingSymlink {
-		// Check deepest existing ancestor does not escape baseReal via symlink.
-		if err := l.verifyAncestors(full); err != nil {
-			return "", err
-		}
-		return full, nil
+		return osRel, nil
 	}
-	if fi, err := os.Lstat(full); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	if fi, err := l.root.Lstat(osRel); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		if !l.followSymlinks {
 			return "", fmt.Errorf("%w: symlink not allowed at %q", ErrPermission, cleanRel)
 		}
+		full := filepath.Join(l.baseReal, osRel)
 		resolved, rErr := filepath.EvalSymlinks(full)
 		if rErr != nil {
 			return "", mapLocalErr(rErr)
@@ -106,36 +115,50 @@ func (l *localFS) resolvePath(rel string, checkExistingSymlink bool) (string, er
 		if !isSubpath(l.baseReal, resolved) {
 			return "", fmt.Errorf("%w: symlink target escapes base directory", ErrInvalidPath)
 		}
-		return resolved, nil
+		relToRoot, err := filepath.Rel(l.baseReal, resolved)
+		if err != nil || !isSubpath(l.baseReal, resolved) {
+			return "", fmt.Errorf("%w: symlink target escapes base directory", ErrInvalidPath)
+		}
+		return relToRoot, nil
 	}
-	if err := l.verifyAncestors(full); err != nil {
-		return "", err
-	}
-	return full, nil
+	return osRel, nil
 }
 
-func (l *localFS) verifyAncestors(full string) error {
-	cur := filepath.Dir(full)
-	for cur != "" && cur != l.baseReal && isSubpath(l.baseReal, cur) {
-		if fi, err := os.Lstat(cur); err == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				if !l.followSymlinks {
-					return fmt.Errorf("%w: parent symlink not allowed", ErrPermission)
-				}
-				resolved, rErr := filepath.EvalSymlinks(cur)
-				if rErr != nil {
-					return mapLocalErr(rErr)
-				}
-				if !isSubpath(l.baseReal, resolved) {
-					return fmt.Errorf("%w: parent symlink escapes root", ErrInvalidPath)
-				}
+func (l *localFS) verifyAncestorsRel(osRel string) error {
+	dir := filepath.Dir(osRel)
+	if dir == "." || dir == "" {
+		return nil
+	}
+	parts := strings.Split(dir, string(filepath.Separator))
+	cur := ""
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = filepath.Join(cur, seg)
+		}
+		fi, err := l.root.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if !l.followSymlinks {
+				return fmt.Errorf("%w: parent symlink not allowed", ErrPermission)
+			}
+			resolved, rErr := filepath.EvalSymlinks(filepath.Join(l.baseReal, cur))
+			if rErr != nil {
+				return mapLocalErr(rErr)
+			}
+			if !isSubpath(l.baseReal, resolved) {
+				return fmt.Errorf("%w: parent symlink escapes root", ErrInvalidPath)
 			}
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
 	}
 	return nil
 }
@@ -160,22 +183,27 @@ func (l *localFS) List(ctx context.Context, dir string, opts ListOptions) ([]Fil
 	if err != nil {
 		return nil, err
 	}
-	fullDir, err := l.resolvePath(cleanDir, true)
+	osDir, err := l.resolveRel(cleanDir, true)
 	if err != nil {
 		return nil, err
 	}
 	var out []FileInfo
-	if err := l.walkDir(ctx, fullDir, cleanDir, 1, opts, &out); err != nil {
+	if err := l.walkDir(ctx, osDir, cleanDir, 1, opts, &out); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (l *localFS) walkDir(ctx context.Context, fullDir, relDir string, depth int, opts ListOptions, out *[]FileInfo) error {
+func (l *localFS) walkDir(ctx context.Context, osDir, relDir string, depth int, opts ListOptions, out *[]FileInfo) error {
 	if err := ctx.Err(); err != nil {
 		return mapLocalErr(err)
 	}
-	entries, err := os.ReadDir(fullDir)
+	f, err := l.root.Open(osDir)
+	if err != nil {
+		return mapLocalErr(err)
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
 	if err != nil {
 		return mapLocalErr(err)
 	}
@@ -183,22 +211,31 @@ func (l *localFS) walkDir(ctx context.Context, fullDir, relDir string, depth int
 		if err := ctx.Err(); err != nil {
 			return mapLocalErr(err)
 		}
-		entryFull := filepath.Join(fullDir, de.Name())
-		lfi, lErr := os.Lstat(entryFull)
+		entryOS := de.Name()
+		if osDir != "." {
+			entryOS = filepath.Join(osDir, de.Name())
+		}
+		lfi, lErr := l.root.Lstat(entryOS)
 		if lErr != nil {
 			continue
 		}
 		isLink := lfi.Mode()&os.ModeSymlink != 0
+		nextOS := entryOS
 		if isLink {
 			if !l.followSymlinks {
 				continue
 			}
-			resolved, rErr := filepath.EvalSymlinks(entryFull)
+			resolved, rErr := filepath.EvalSymlinks(filepath.Join(l.baseReal, entryOS))
 			if rErr != nil || !isSubpath(l.baseReal, resolved) {
 				continue
 			}
-			if sfi, sErr := os.Stat(resolved); sErr == nil {
+			relTarget, relErr := filepath.Rel(l.baseReal, resolved)
+			if relErr != nil {
+				continue
+			}
+			if sfi, sErr := l.root.Stat(relTarget); sErr == nil {
 				lfi = sfi
+				nextOS = relTarget
 			}
 		}
 
@@ -218,7 +255,7 @@ func (l *localFS) walkDir(ctx context.Context, fullDir, relDir string, depth int
 			Mode:    lfi.Mode(),
 		})
 		if lfi.IsDir() && opts.Recursive && depth < opts.MaxDepth {
-			if err := l.walkDir(ctx, entryFull, entryRel, depth+1, opts, out); err != nil {
+			if err := l.walkDir(ctx, nextOS, entryRel, depth+1, opts, out); err != nil {
 				return err
 			}
 		}
@@ -234,11 +271,11 @@ func (l *localFS) Stat(ctx context.Context, p string) (FileInfo, error) {
 	if err != nil {
 		return FileInfo{}, err
 	}
-	full, err := l.resolvePath(cleanRel, true)
+	osRel, err := l.resolveRel(cleanRel, true)
 	if err != nil {
 		return FileInfo{}, err
 	}
-	fi, err := os.Stat(full)
+	fi, err := l.root.Stat(osRel)
 	if err != nil {
 		return FileInfo{}, mapLocalErr(err)
 	}
@@ -260,18 +297,18 @@ func (l *localFS) Open(ctx context.Context, p string) (io.ReadCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, mapLocalErr(err)
 	}
-	full, err := l.resolvePath(p, true)
+	osRel, err := l.resolveRel(p, true)
 	if err != nil {
 		return nil, err
 	}
-	fi, err := os.Stat(full)
+	fi, err := l.root.Stat(osRel)
 	if err != nil {
 		return nil, mapLocalErr(err)
 	}
 	if fi.IsDir() {
 		return nil, ErrIsDir
 	}
-	f, err := os.Open(full)
+	f, err := l.root.Open(osRel)
 	if err != nil {
 		return nil, mapLocalErr(err)
 	}
@@ -289,7 +326,7 @@ func (l *localFS) Create(ctx context.Context, p string, flags WriteFlags, perm f
 	if err != nil || cleanRel == "" {
 		return nil, fmt.Errorf("%w: invalid target path %q", ErrInvalidPath, p)
 	}
-	full, err := l.resolvePath(cleanRel, true)
+	osRel, err := l.resolveRel(cleanRel, true)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +343,7 @@ func (l *localFS) Create(ctx context.Context, p string, flags WriteFlags, perm f
 	if flags&FlagAppend != 0 {
 		osFlags |= os.O_APPEND
 	}
-	f, err := os.OpenFile(full, osFlags, perm)
+	f, err := l.root.OpenFile(osRel, osFlags, perm)
 	if err != nil {
 		return nil, mapLocalErr(err)
 	}
@@ -325,20 +362,20 @@ func (l *localFS) Rename(ctx context.Context, from, to string, mode RenameMode) 
 	if err != nil || toClean == "" {
 		return fmt.Errorf("%w: invalid destination path %q", ErrInvalidPath, to)
 	}
-	fullFrom, err := l.resolvePath(fromClean, true)
+	relFrom, err := l.resolveRel(fromClean, true)
 	if err != nil {
 		return err
 	}
-	fullTo, err := l.resolvePath(toClean, false)
+	relTo, err := l.resolveRel(toClean, false)
 	if err != nil {
 		return err
 	}
 	if mode == RenameFailIfExists {
-		if _, statErr := os.Lstat(fullTo); statErr == nil {
+		if _, statErr := l.root.Lstat(relTo); statErr == nil {
 			return ErrExist
 		}
 	}
-	if err := os.Rename(fullFrom, fullTo); err != nil {
+	if err := l.root.Rename(relFrom, relTo); err != nil {
 		return mapLocalErr(err)
 	}
 	return nil
@@ -352,14 +389,14 @@ func (l *localFS) Remove(ctx context.Context, p string) error {
 	if err != nil || cleanRel == "" {
 		return fmt.Errorf("%w: invalid remove path %q", ErrInvalidPath, p)
 	}
-	full, err := l.resolvePath(cleanRel, true)
+	osRel, err := l.resolveRel(cleanRel, true)
 	if err != nil {
 		return err
 	}
-	if fi, err := os.Lstat(full); err == nil && fi.IsDir() {
+	if fi, err := l.root.Lstat(osRel); err == nil && fi.IsDir() {
 		return ErrIsDir
 	}
-	if err := os.Remove(full); err != nil {
+	if err := l.root.Remove(osRel); err != nil {
 		return mapLocalErr(err)
 	}
 	return nil
@@ -376,14 +413,14 @@ func (l *localFS) MkdirAll(ctx context.Context, dir string, perm fs.FileMode) er
 	if cleanRel == "" {
 		return nil
 	}
-	full, err := l.resolvePath(cleanRel, false)
+	osRel, err := l.resolveRel(cleanRel, false)
 	if err != nil {
 		return err
 	}
 	if perm == 0 {
 		perm = 0o750
 	}
-	if err := os.MkdirAll(full, perm); err != nil {
+	if err := l.root.MkdirAll(osRel, perm); err != nil {
 		return mapLocalErr(err)
 	}
 	return nil
@@ -393,11 +430,11 @@ func (l *localFS) SetModTime(ctx context.Context, p string, t time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return mapLocalErr(err)
 	}
-	full, err := l.resolvePath(p, true)
+	osRel, err := l.resolveRel(p, true)
 	if err != nil {
 		return err
 	}
-	if err := os.Chtimes(full, t, t); err != nil {
+	if err := l.root.Chtimes(osRel, t, t); err != nil {
 		return mapLocalErr(err)
 	}
 	return nil
@@ -420,6 +457,9 @@ func mapLocalErr(err error) error {
 		return fmt.Errorf("%w: %v", ErrPermission, err)
 	default:
 		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "escapes from parent") {
+			return fmt.Errorf("%w: %v", ErrInvalidPath, err)
+		}
 		if strings.Contains(msg, "not a directory") {
 			return fmt.Errorf("%w: %v", ErrNotDir, err)
 		}

@@ -39,9 +39,18 @@ type EgressPolicy struct {
 	Resolver       IPResolver
 }
 
-var metadataIPs = []netip.Addr{
-	netip.MustParseAddr("169.254.169.254"),
-	netip.MustParseAddr("fd00:ec2::254"),
+var alwaysDeniedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),     // link-local & cloud metadata
+	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud metadata
+	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 metadata
+}
+
+var privateDeniedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"), // benchmarking (RFC 2544)
+	netip.MustParsePrefix("240.0.0.0/4"),   // reserved / future use
+	netip.MustParsePrefix("fe80::/10"),     // IPv6 link-local unicast
 }
 
 // ValidateURL checks scheme, length, userinfo, host allow-list, and port policy.
@@ -88,9 +97,9 @@ func (p EgressPolicy) ValidateIP(ip net.IP) error {
 	}
 	addr = addr.Unmap()
 
-	for _, md := range metadataIPs {
-		if addr == md {
-			return errs.New(errs.KindForbidden, "httpx.egress_denied", fmt.Sprintf("metadata endpoint %s denied", addr))
+	for _, pfx := range alwaysDeniedPrefixes {
+		if pfx.Contains(addr) {
+			return errs.New(errs.KindForbidden, "httpx.egress_denied", fmt.Sprintf("metadata/link-local address %s denied", addr))
 		}
 	}
 	if addr.IsUnspecified() || addr.IsMulticast() {
@@ -102,6 +111,11 @@ func (p EgressPolicy) ValidateIP(ip net.IP) error {
 	if !p.AllowPrivate {
 		if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
 			return errs.New(errs.KindForbidden, "httpx.egress_denied", fmt.Sprintf("private/loopback address %s denied by egress policy", addr))
+		}
+		for _, pfx := range privateDeniedPrefixes {
+			if pfx.Contains(addr) {
+				return errs.New(errs.KindForbidden, "httpx.egress_denied", fmt.Sprintf("non-public address %s denied by egress policy", addr))
+			}
 		}
 	}
 	return nil

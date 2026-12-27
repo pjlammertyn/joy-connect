@@ -20,7 +20,28 @@ import (
 const (
 	DefaultMaxDepth = 64
 	DefaultMaxSize  = 32 << 20
+	maxSetIndex     = 10_000
+	maxPathSteps    = 64
+	maxPathMatches  = 10_000
 )
+
+// IsValidNCName reports whether name is a safe XML NCName (^[A-Za-z_][A-Za-z0-9._-]*$).
+func IsValidNCName(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	c0 := name[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 var (
 	ErrInvalidXML = errors.New("xml: invalid XML syntax")
@@ -278,11 +299,19 @@ func (d *Document) SerializePretty(indent string) ([]byte, error) {
 			buf.WriteByte('\n')
 		}
 	}
-	writeElem(&buf, d.Root, indent, 0)
+	if err := writeElem(&buf, d.Root, indent, 0); err != nil {
+		return nil, err
+	}
 	return buf.Bytes(), nil
 }
 
-func writeElem(buf *bytes.Buffer, el *Element, indent string, depth int) {
+func writeElem(buf *bytes.Buffer, el *Element, indent string, depth int) error {
+	if !IsValidNCName(el.Local) {
+		return fmt.Errorf("%w: invalid XML element name %q", ErrInvalidXML, el.Local)
+	}
+	if el.Prefix != "" && !IsValidNCName(el.Prefix) {
+		return fmt.Errorf("%w: invalid XML namespace prefix %q", ErrInvalidXML, el.Prefix)
+	}
 	if indent != "" && depth > 0 {
 		buf.WriteByte('\n')
 		for i := 0; i < depth; i++ {
@@ -301,6 +330,9 @@ func writeElem(buf *bytes.Buffer, el *Element, indent string, depth int) {
 		buf.WriteByte('"')
 	}
 	for _, a := range el.Attrs {
+		if !IsValidNCName(a.Local) {
+			return fmt.Errorf("%w: invalid XML attribute name %q", ErrInvalidXML, a.Local)
+		}
 		buf.WriteByte(' ')
 		if a.Space != "" && a.Space == "xmlns" {
 			buf.WriteString("xmlns:")
@@ -314,7 +346,7 @@ func writeElem(buf *bytes.Buffer, el *Element, indent string, depth int) {
 	}
 	if len(el.Children) == 0 {
 		buf.WriteString("/>")
-		return
+		return nil
 	}
 	buf.WriteByte('>')
 	hasChildElem := false
@@ -322,16 +354,27 @@ func writeElem(buf *bytes.Buffer, el *Element, indent string, depth int) {
 		switch c.Kind {
 		case NodeElement:
 			hasChildElem = true
-			writeElem(buf, c.Elem, indent, depth+1)
+			if err := writeElem(buf, c.Elem, indent, depth+1); err != nil {
+				return err
+			}
 		case NodeText:
 			if indent == "" || strings.TrimSpace(c.Text) != "" {
 				_ = stdxml.EscapeText(buf, []byte(c.Text))
 			}
 		case NodeComment:
+			if strings.Contains(c.Text, "--") || strings.HasSuffix(c.Text, "-") {
+				return fmt.Errorf("%w: invalid XML comment containing '--'", ErrInvalidXML)
+			}
 			buf.WriteString("<!--")
 			buf.WriteString(c.Text)
 			buf.WriteString("-->")
 		case NodeProcInst:
+			if !IsValidNCName(c.ProcName) {
+				return fmt.Errorf("%w: invalid XML processing instruction target %q", ErrInvalidXML, c.ProcName)
+			}
+			if strings.Contains(c.Text, "?>") {
+				return fmt.Errorf("%w: invalid XML processing instruction containing '?>'", ErrInvalidXML)
+			}
 			buf.WriteString("<?")
 			buf.WriteString(c.ProcName)
 			if c.Text != "" {
@@ -354,6 +397,7 @@ func writeElem(buf *bytes.Buffer, el *Element, indent string, depth int) {
 	}
 	buf.WriteString(el.Local)
 	buf.WriteByte('>')
+	return nil
 }
 
 func hasXmlns(attrs []Attr, space string) bool {
@@ -454,6 +498,9 @@ func parseXPath(raw string) ([]xpStep, error) {
 			return nil, fmt.Errorf("%w: %v", ErrBadPath, err)
 		}
 		steps = append(steps, st)
+		if len(steps) > maxPathSteps {
+			return nil, fmt.Errorf("%w: path exceeds max %d steps", ErrBadPath, maxPathSteps)
+		}
 		i = end
 	}
 	return steps, nil
@@ -606,7 +653,11 @@ func (d *Document) evalSteps(steps []xpStep, rooted bool, nsMap map[string]strin
 	for i := startIdx; i < len(steps); i++ {
 		st := steps[i]
 		var next []xpMatch
+		seen := make(map[*Element]struct{})
 		for _, m := range cur {
+			if len(next) >= maxPathMatches {
+				break
+			}
 			if m.isValue || m.elem == nil {
 				continue
 			}
@@ -624,7 +675,7 @@ func (d *Document) evalSteps(steps []xpStep, rooted bool, nsMap map[string]strin
 
 			var candidates []*Element
 			if st.axis == axisDescendant {
-				collectDescendantElems(m.elem, st, nsMap, &candidates)
+				collectDescendantElems(m.elem, st, nsMap, &candidates, maxPathMatches)
 			} else {
 				for _, ch := range m.elem.Children {
 					if ch.Kind == NodeElement && matchName(ch.Elem, st, nsMap) {
@@ -642,11 +693,21 @@ func (d *Document) evalSteps(steps []xpStep, rooted bool, nsMap map[string]strin
 			if st.predPos > 0 {
 				if st.predPos <= len(filtered) {
 					el := filtered[st.predPos-1]
-					next = append(next, xpMatch{elem: el, path: fmt.Sprintf("%s/%s[%d]", m.path, el.Local, st.predPos)})
+					if _, dup := seen[el]; !dup {
+						seen[el] = struct{}{}
+						next = append(next, xpMatch{elem: el, path: fmt.Sprintf("%s/%s[%d]", m.path, el.Local, st.predPos)})
+					}
 				}
 			} else {
 				for idx, el := range filtered {
+					if _, dup := seen[el]; dup {
+						continue
+					}
+					seen[el] = struct{}{}
 					next = append(next, xpMatch{elem: el, path: fmt.Sprintf("%s/%s[%d]", m.path, el.Local, idx+1)})
+					if len(next) >= maxPathMatches {
+						break
+					}
 				}
 			}
 		}
@@ -658,13 +719,19 @@ func (d *Document) evalSteps(steps []xpStep, rooted bool, nsMap map[string]strin
 	return cur
 }
 
-func collectDescendantElems(el *Element, st xpStep, nsMap map[string]string, out *[]*Element) {
+func collectDescendantElems(el *Element, st xpStep, nsMap map[string]string, out *[]*Element, limit int) {
+	if len(*out) >= limit {
+		return
+	}
 	if matchName(el, st, nsMap) {
 		*out = append(*out, el)
 	}
 	for _, ch := range el.Children {
+		if len(*out) >= limit {
+			return
+		}
 		if ch.Kind == NodeElement {
-			collectDescendantElems(ch.Elem, st, nsMap, out)
+			collectDescendantElems(ch.Elem, st, nsMap, out, limit)
 		}
 	}
 }
@@ -811,6 +878,9 @@ func (d *Document) Set(path, value string) error {
 			if i != len(steps)-1 {
 				return fmt.Errorf("%w: attribute must be terminal step", ErrBadPath)
 			}
+			if !IsValidNCName(st.name) {
+				return fmt.Errorf("%w: invalid attribute name %q", ErrBadPath, st.name)
+			}
 			cur.SetAttr(st.name, value)
 			return nil
 		}
@@ -818,10 +888,16 @@ func (d *Document) Set(path, value string) error {
 			setElementDirectText(cur, value)
 			return nil
 		}
+		if !IsValidNCName(st.name) {
+			return fmt.Errorf("%w: invalid element name %q", ErrBadPath, st.name)
+		}
 		// Find matching child (with optional 1-based pos) or create
 		pos := st.predPos
 		if pos <= 0 {
 			pos = 1
+		}
+		if pos > maxSetIndex {
+			return fmt.Errorf("%w: element position %d exceeds max %d", ErrBadPath, pos, maxSetIndex)
 		}
 		var matched []*Element
 		for _, ch := range cur.Children {
@@ -856,6 +932,9 @@ func setElementDirectText(el *Element, val string) {
 
 // SetAttr sets attribute `name` on all elements matched by `path`.
 func (d *Document) SetAttr(path, name, value string) error {
+	if !IsValidNCName(name) {
+		return fmt.Errorf("%w: invalid attribute name %q", ErrBadPath, name)
+	}
 	steps, err := parseXPath(path)
 	if err != nil {
 		return err

@@ -22,7 +22,7 @@ const DESIGNER_NAV: NavItem[] = [
   { id: "gallery", path: "/dev/gallery", icon: "dashboard", labelKey: "nav.gallery" },
 ];
 
-const PUBLIC_ROUTES = new Set(["login", "setup", "gallery"]);
+const PUBLIC_ROUTES = new Set(["login", "setup"]);
 
 export class JcDesignerApp extends SignalWatcher(LitElement) {
   private readonly services: AppServices;

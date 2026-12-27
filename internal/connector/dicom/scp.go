@@ -4,12 +4,19 @@ package dicom
 
 import (
 	"context"
+	"crypto/tls"
+	"fmt"
 	"net"
+	"slices"
+	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/blob"
 	dicomdt "github.com/pjlammertyn/joy-connect/internal/datatype/dicom"
 	dicomnet "github.com/pjlammertyn/joy-connect/internal/dicom"
+	"github.com/pjlammertyn/joy-connect/internal/errs"
 )
+
+const defaultMaxReverseCommitWorkers = 16
 
 // ReceivedObject describes a DICOM SOP instance accepted by SCP.
 type ReceivedObject struct {
@@ -24,36 +31,43 @@ type ReceivedObject struct {
 
 // SCPConfig configures a DICOM Storage/Verification/Q-R/MWL/Commit/MPPS SCP listener.
 type SCPConfig struct {
-	CalledAEs         []string
-	MaxPDU            uint32
-	SupportedSOPs     map[string][]string
-	WorklistProvider  bool
-	WorklistStore     *WorklistStore
-	WorklistFlowID    string
-	WorklistMaxRes    int
-	StorageCommitment bool
-	CommitStore       *StorageCommitmentStore
-	CommitFlowID      string
-	CommitVerifier    CommitVerifier
-	ReverseAEResolver ReverseAEResolver
-	Dial              dicomnet.DialFunc
-	OnCommitReport    func(context.Context, CommitResult)
-	MPPSProvider      bool
-	MPPSStore         *MPPSStore
-	MPPSFlowID        string
-	OnMPPSEvent       func(context.Context, MPPSEvent)
+	CalledAEs               []string
+	AllowedCallingAEs       []string
+	TLSConfig               *tls.Config
+	MaxPDU                  uint32
+	MaxReverseCommitWorkers int
+	SupportedSOPs           map[string][]string
+	WorklistProvider        bool
+	WorklistStore           *WorklistStore
+	WorklistFlowID          string
+	WorklistMaxRes          int
+	StorageCommitment       bool
+	CommitStore             *StorageCommitmentStore
+	CommitFlowID            string
+	CommitVerifier          CommitVerifier
+	ReverseAEResolver       ReverseAEResolver
+	Dial                    dicomnet.DialFunc
+	OnCommitReport          func(context.Context, CommitResult)
+	MPPSProvider            bool
+	MPPSStore               *MPPSStore
+	MPPSFlowID              string
+	OnMPPSEvent             func(context.Context, MPPSEvent)
 }
 
 // SCP accepts incoming DICOM associations and dispatches DIMSE services.
 type SCP struct {
-	cfg   SCPConfig
-	blobs *blob.Store
+	cfg    SCPConfig
+	blobs  *blob.Store
+	revSem chan struct{}
 }
 
 // NewSCP creates a DICOM SCP instance.
 func NewSCP(cfg SCPConfig, blobs *blob.Store) *SCP {
 	if cfg.MaxPDU == 0 {
 		cfg.MaxPDU = dicomnet.DefaultMaxPDU
+	}
+	if cfg.MaxReverseCommitWorkers <= 0 {
+		cfg.MaxReverseCommitWorkers = defaultMaxReverseCommitWorkers
 	}
 	if len(cfg.SupportedSOPs) == 0 {
 		cfg.SupportedSOPs = map[string][]string{
@@ -79,15 +93,41 @@ func NewSCP(cfg SCPConfig, blobs *blob.Store) *SCP {
 			cfg.SupportedSOPs[dicomnet.SOPMPPS] = []string{dicomnet.TSExplicitVRLE, dicomnet.TSImplicitVRLE}
 		}
 	}
-	return &SCP{cfg: cfg, blobs: blobs}
+	return &SCP{
+		cfg:    cfg,
+		blobs:  blobs,
+		revSem: make(chan struct{}, cfg.MaxReverseCommitWorkers),
+	}
 }
 
 // ServeConn handles a single accepted DICOM transport connection until release or error.
 func (s *SCP) ServeConn(ctx context.Context, conn net.Conn, onStore func(context.Context, ReceivedObject) error, customHandlers *dicomnet.Handlers) error {
 	defer func() { _ = conn.Close() }()
+	if s.cfg.TLSConfig != nil {
+		tlsConn := tls.Server(conn, s.cfg.TLSConfig)
+		hsCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := tlsConn.HandshakeContext(hsCtx)
+		cancel()
+		if err != nil {
+			return err
+		}
+		conn = tlsConn
+	}
 	assoc, err := dicomnet.Accept(ctx, conn, s.cfg.CalledAEs, s.cfg.SupportedSOPs, s.cfg.MaxPDU)
 	if err != nil {
 		return err
+	}
+	if err := dicomnet.ValidateAETitle(assoc.CallingAE); err != nil {
+		_ = assoc.Abort(2)
+		return err
+	}
+	if err := dicomnet.ValidateAETitle(assoc.CalledAE); err != nil {
+		_ = assoc.Abort(2)
+		return err
+	}
+	if len(s.cfg.AllowedCallingAEs) > 0 && !slices.Contains(s.cfg.AllowedCallingAEs, assoc.CallingAE) {
+		_ = assoc.Abort(2)
+		return errs.New(errs.KindForbidden, "dicom.calling_ae_denied", fmt.Sprintf("calling AE %q not allowed", assoc.CallingAE))
 	}
 
 	var h dicomnet.Handlers
@@ -184,7 +224,15 @@ func (s *SCP) ServeConn(ctx context.Context, conn net.Conn, onStore func(context
 					s.cfg.OnCommitReport(ctx, res)
 				}
 				if hasReverse {
+					select {
+					case s.revSem <- struct{}{}:
+					default:
+						return
+					}
 					go func(ep ReverseEndpoint, result CommitResult, ds []byte) {
+						defer func() { <-s.revSem }()
+						revCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+						defer cancel()
 						callingAE := ep.CallingAE
 						if callingAE == "" {
 							callingAE = assoc.CalledAE
@@ -194,7 +242,7 @@ func (s *SCP) ServeConn(ctx context.Context, conn net.Conn, onStore func(context
 							calledAE = req.CallingAE
 						}
 						revAssoc, aErr := dicomnet.AssociateWithRoles(
-							context.Background(), s.cfg.Dial, ep.Addr, callingAE, calledAE,
+							revCtx, s.cfg.Dial, ep.Addr, callingAE, calledAE,
 							[]dicomnet.PresentationContextSpec{{
 								ID:               1,
 								AbstractSyntax:   dicomnet.SOPStorageCommitmentPushModel,
@@ -212,7 +260,7 @@ func (s *SCP) ServeConn(ctx context.Context, conn net.Conn, onStore func(context
 						}
 						defer func() { _ = revAssoc.Release() }()
 						_, _ = dicomnet.NEventReport(
-							context.Background(), revAssoc,
+							revCtx, revAssoc,
 							dicomnet.SOPStorageCommitmentPushModel,
 							dicomnet.SOPStorageCommitmentPushModelInstance,
 							result.EventTypeID, ds,

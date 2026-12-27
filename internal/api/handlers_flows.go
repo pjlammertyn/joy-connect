@@ -256,6 +256,13 @@ func RegisterFlowRoutes(reg *Registry, deps FlowRouteDeps) error {
 					WriteProblem(w, r, err)
 					return
 				}
+				if deps.Authz != nil {
+					targetRes := authz.Resource{Kind: authz.ResourceFlow, FlowID: cur.ID, FlowGroup: req.Group, FlowTags: req.Tags}
+					if err := deps.Authz.Authorize(ac.Principal, authz.PermFlowWrite, targetRes); err != nil {
+						WriteProblem(w, r, err)
+						return
+					}
+				}
 				updated, err := deps.Store.Update(r.Context(), id, cur.Revision, flows.UpdateInput{
 					Name:        req.Name,
 					Description: req.Description,

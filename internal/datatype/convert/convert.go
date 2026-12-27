@@ -15,6 +15,12 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/datatype/xml"
 )
 
+const (
+	maxHL7FieldPos = hl7v2.DefaultMaxFields // 10,000
+	maxHL7CompPos  = 1_000
+	maxHL7SubPos   = 1_000
+)
+
 // HL7ToXML renders an HL7 v2 message into Mirth-style XML (`<HL7Message><MSH><MSH.1>...</MSH.1>...</MSH></HL7Message>`).
 func HL7ToXML(m *hl7v2.Message) (*xml.Document, error) {
 	if m == nil {
@@ -149,10 +155,16 @@ func XMLToHL7(doc *xml.Document) (*hl7v2.Message, error) {
 			if !ok {
 				continue
 			}
+			if pos > maxHL7FieldPos {
+				return nil, fmt.Errorf("XMLToHL7: field index %d exceeds max %d", pos, maxHL7FieldPos)
+			}
 			if pos > maxPos {
 				maxPos = pos
 			}
-			val := encodeXMLField(fCh.Elem, segName, pos, d)
+			val, err := encodeXMLField(fCh.Elem, segName, pos, d)
+			if err != nil {
+				return nil, err
+			}
 			byPos[pos] = append(byPos[pos], val)
 		}
 
@@ -198,9 +210,9 @@ func trailingFieldIndex(tag, segName string) (int, bool) {
 	return n, true
 }
 
-func encodeXMLField(el *xml.Element, segName string, fieldPos int, d hl7v2.Delimiters) string {
+func encodeXMLField(el *xml.Element, segName string, fieldPos int, d hl7v2.Delimiters) (string, error) {
 	if segName == "MSH" && (fieldPos == 1 || fieldPos == 2) {
-		return el.DirectText()
+		return el.DirectText(), nil
 	}
 	hasElemChild := false
 	for _, c := range el.Children {
@@ -210,7 +222,7 @@ func encodeXMLField(el *xml.Element, segName string, fieldPos int, d hl7v2.Delim
 		}
 	}
 	if !hasElemChild {
-		return hl7v2.Escape(el.DirectText(), d)
+		return hl7v2.Escape(el.DirectText(), d), nil
 	}
 	byComp := make(map[int]string)
 	maxComp := 0
@@ -226,19 +238,26 @@ func encodeXMLField(el *xml.Element, segName string, fieldPos int, d hl7v2.Delim
 		if err != nil || cIdx < 1 {
 			continue
 		}
+		if cIdx > maxHL7CompPos {
+			return "", fmt.Errorf("XMLToHL7: component index %d exceeds max %d", cIdx, maxHL7CompPos)
+		}
 		if cIdx > maxComp {
 			maxComp = cIdx
 		}
-		byComp[cIdx] = encodeXMLComp(c.Elem, compPrefix+strconv.Itoa(cIdx)+".", d)
+		encoded, err := encodeXMLComp(c.Elem, compPrefix+strconv.Itoa(cIdx)+".", d)
+		if err != nil {
+			return "", err
+		}
+		byComp[cIdx] = encoded
 	}
 	out := make([]string, maxComp)
 	for i := 1; i <= maxComp; i++ {
 		out[i-1] = byComp[i]
 	}
-	return strings.Join(out, string(d.Component))
+	return strings.Join(out, string(d.Component)), nil
 }
 
-func encodeXMLComp(el *xml.Element, subPrefix string, d hl7v2.Delimiters) string {
+func encodeXMLComp(el *xml.Element, subPrefix string, d hl7v2.Delimiters) (string, error) {
 	hasElem := false
 	for _, c := range el.Children {
 		if c.Kind == xml.NodeElement {
@@ -247,7 +266,7 @@ func encodeXMLComp(el *xml.Element, subPrefix string, d hl7v2.Delimiters) string
 		}
 	}
 	if !hasElem {
-		return hl7v2.Escape(el.DirectText(), d)
+		return hl7v2.Escape(el.DirectText(), d), nil
 	}
 	bySub := make(map[int]string)
 	maxSub := 0
@@ -259,6 +278,9 @@ func encodeXMLComp(el *xml.Element, subPrefix string, d hl7v2.Delimiters) string
 		if err != nil || sIdx < 1 {
 			continue
 		}
+		if sIdx > maxHL7SubPos {
+			return "", fmt.Errorf("XMLToHL7: subcomponent index %d exceeds max %d", sIdx, maxHL7SubPos)
+		}
 		if sIdx > maxSub {
 			maxSub = sIdx
 		}
@@ -268,7 +290,7 @@ func encodeXMLComp(el *xml.Element, subPrefix string, d hl7v2.Delimiters) string
 	for i := 1; i <= maxSub; i++ {
 		out[i-1] = bySub[i]
 	}
-	return strings.Join(out, string(d.Subcomponent))
+	return strings.Join(out, string(d.Subcomponent)), nil
 }
 
 // HL7ToJSON encodes an HL7 v2 message into a hierarchical JSON object (`segments` + per-segment map).
@@ -338,43 +360,68 @@ func JSONToXML(doc *json.Document) (*xml.Document, error) {
 	if doc == nil {
 		return nil, json.ErrInvalidJSON
 	}
-	root := anyToXMLElem("root", doc.ToAny())
+	rootName := "root"
+	rootVal := doc.ToAny()
 	if m, ok := doc.ToAny().(map[string]any); ok && len(m) == 1 {
 		for k, v := range m {
 			if !strings.HasPrefix(k, "@") && k != "#text" {
-				root = anyToXMLElem(k, v)
+				rootName = k
+				rootVal = v
 			}
 		}
+	}
+	root, err := anyToXMLElem(rootName, rootVal)
+	if err != nil {
+		return nil, err
 	}
 	return &xml.Document{Root: root}, nil
 }
 
-func anyToXMLElem(name string, v any) *xml.Element {
+func anyToXMLElem(name string, v any) (*xml.Element, error) {
+	if !xml.IsValidNCName(name) {
+		return nil, fmt.Errorf("%w: invalid XML element name %q", xml.ErrInvalidXML, name)
+	}
 	el := &xml.Element{Local: name}
 	switch x := v.(type) {
 	case nil:
 	case map[string]any:
 		for k, val := range x {
 			if strings.HasPrefix(k, "@") {
-				el.SetAttr(k[1:], fmt.Sprint(val))
+				attrName := k[1:]
+				if !xml.IsValidNCName(attrName) {
+					return nil, fmt.Errorf("%w: invalid XML attribute name %q", xml.ErrInvalidXML, attrName)
+				}
+				el.SetAttr(attrName, fmt.Sprint(val))
 			} else if k == "#text" {
 				el.Children = append(el.Children, xml.Node{Kind: xml.NodeText, Text: fmt.Sprint(val)})
 			} else if arr, ok := val.([]any); ok {
 				for _, item := range arr {
-					el.Children = append(el.Children, xml.Node{Kind: xml.NodeElement, Elem: anyToXMLElem(k, item)})
+					child, err := anyToXMLElem(k, item)
+					if err != nil {
+						return nil, err
+					}
+					el.Children = append(el.Children, xml.Node{Kind: xml.NodeElement, Elem: child})
 				}
 			} else {
-				el.Children = append(el.Children, xml.Node{Kind: xml.NodeElement, Elem: anyToXMLElem(k, val)})
+				child, err := anyToXMLElem(k, val)
+				if err != nil {
+					return nil, err
+				}
+				el.Children = append(el.Children, xml.Node{Kind: xml.NodeElement, Elem: child})
 			}
 		}
 	case []any:
 		for _, item := range x {
-			el.Children = append(el.Children, xml.Node{Kind: xml.NodeElement, Elem: anyToXMLElem("item", item)})
+			child, err := anyToXMLElem("item", item)
+			if err != nil {
+				return nil, err
+			}
+			el.Children = append(el.Children, xml.Node{Kind: xml.NodeElement, Elem: child})
 		}
 	default:
 		el.Children = append(el.Children, xml.Node{Kind: xml.NodeText, Text: fmt.Sprint(x)})
 	}
-	return el
+	return el, nil
 }
 
 // FHIRToXML converts a FHIR JSON document into FHIR XML bytes (M10).

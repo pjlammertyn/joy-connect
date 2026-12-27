@@ -31,9 +31,22 @@ type subprocFrame struct {
 	Result   *WireRunResponse  `json:"result,omitempty"`
 }
 
+const maxSubprocFrameBytes = 32 << 20 // 32 MiB
+
 func readSubprocFrame(r *bufio.Reader) (subprocFrame, error) {
-	line, err := r.ReadBytes('\n')
-	if err != nil {
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(line)+len(frag) > maxSubprocFrameBytes {
+			return subprocFrame{}, fmt.Errorf("subprocess frame exceeds %d bytes", maxSubprocFrameBytes)
+		}
+		line = append(line, frag...)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
 		return subprocFrame{}, err
 	}
 	var f subprocFrame
@@ -183,6 +196,7 @@ func executeSubprocRun(req WireRunRequest, r *bufio.Reader, sendFrame func(subpr
 		GlobalFlowBackend: &subprocMapBackend{scope: "global_flow", r: r, sendFrame: sendFrame},
 		GlobalBackend:     &subprocMapBackend{scope: "global", r: r, sendFrame: sendFrame},
 		DisableGlobalMap:  req.DisableGlobal,
+		DryRun:            req.DryRun,
 		MetadataSchema:    req.MetaSchema,
 		Limits:            &req.Limits,
 	}
@@ -323,7 +337,11 @@ func newSubprocessSandbox(opts EngineOptions, e *Engine) (*subprocessSandbox, er
 func (s *subprocessSandbox) spawnWorker() (*subprocWorker, error) {
 	cmd := exec.Command(s.binary, "script-worker")
 	// Stripped environment for zero ambient secret/credential leakage.
-	cmd.Env = []string{}
+	if s.engine.opts.MaxMemoryMB > 0 {
+		cmd.Env = []string{fmt.Sprintf("GOMEMLIMIT=%dMiB", s.engine.opts.MaxMemoryMB)}
+	} else {
+		cmd.Env = []string{}
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -444,6 +462,19 @@ func (s *subprocessSandbox) RunDebug(ctx context.Context, req DebugRunRequest) (
 	}
 	if _, err := debugEntryName(req.Source, req.Target); err != nil {
 		return Output{}, &Error{Kind: ErrDeploy, Script: req.Source.Name, Message: err.Error(), Cause: err}
+	}
+	if s.closed.Load() {
+		return Output{}, &Error{Kind: ErrInternal, Script: req.Source.Name, Message: "subprocess sandbox is closed"}
+	}
+	waitTimer := time.NewTimer(s.engine.poolOpts.AcquireWait)
+	defer waitTimer.Stop()
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	case <-ctx.Done():
+		return Output{}, &Error{Kind: ErrTimeout, Script: req.Source.Name, Message: "cancelled while waiting for debug worker slot", Cause: ctx.Err()}
+	case <-waitTimer.C:
+		return Output{}, &Error{Kind: ErrBusy, Script: req.Source.Name, Message: "subprocess worker pool busy"}
 	}
 	w, err := s.spawnWorker()
 	if err != nil {

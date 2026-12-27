@@ -40,15 +40,16 @@ func TestInteropGRPCUnaryLoopback(t *testing.T) {
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Stop()
 
-	opts := httpconn.GRPCClientOptions{Target: target}
+	opts := httpconn.GRPCClientOptions{
+		Target: target,
+		DialOpts: []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	}
 	if dialFn != nil {
 		opts.Target = ""
 		opts.Dialer = func(ctx context.Context, addr string) (net.Conn, error) {
 			return dialFn(ctx, "tcp", addr)
-		}
-	} else {
-		opts.DialOpts = []grpc.DialOption{
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
 		}
 	}
 	cl, err := httpconn.NewGRPCClient(opts)

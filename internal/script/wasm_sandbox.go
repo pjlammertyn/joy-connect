@@ -35,19 +35,20 @@ const (
 type wasmInvCtxKey struct{}
 
 type wasmInvocation struct {
-	globalFlow  MapBackend
-	global      MapBackend
-	ctrl        *DebugController
-	ctx         context.Context
-	pendingEval *evalRequest
+	globalFlow    MapBackend
+	global        MapBackend
+	disableGlobal bool
+	ctrl          *DebugController
+	ctx           context.Context
+	pendingEval   *evalRequest
 }
 
 type wasmInstance struct {
-	mod    api.Module
-	alloc  api.Function
-	free   api.Function
-	jcRun  api.Function
-	uses   int
+	mod   api.Module
+	alloc api.Function
+	free  api.Function
+	jcRun api.Function
+	uses  int
 }
 
 func (w *wasmInstance) close(ctx context.Context) {
@@ -346,9 +347,14 @@ func (s *wasmSandbox) RunDebug(ctx context.Context, req DebugRunRequest) (Output
 	}
 
 	// Dedicated single-use WASM reactor instance for interactive debug (never pooled).
+	if s.closed.Load() {
+		return Output{}, &Error{Kind: ErrInternal, Script: req.Source.Name, Message: "wasm sandbox is closed"}
+	}
+	sem := s.sem
 	compiled := s.compiled
 	label := "guest.wasm"
 	if NormalizeLanguage(req.Source.Language) == LangJS {
+		sem = s.semJS
 		label = "guest_js.wasm"
 		var cErr error
 		compiled, cErr = s.ensureJSCompiled(context.Background(), req.Source.Name)
@@ -359,6 +365,16 @@ func (s *wasmSandbox) RunDebug(ctx context.Context, req DebugRunRequest) (Output
 			}
 			return Output{}, &Error{Kind: ErrInternal, Script: req.Source.Name, Message: cErr.Error(), Cause: cErr}
 		}
+	}
+	waitTimer := time.NewTimer(s.engine.poolOpts.AcquireWait)
+	defer waitTimer.Stop()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return Output{}, &Error{Kind: ErrTimeout, Script: req.Source.Name, Message: "cancelled while waiting for WASM debug slot", Cause: ctx.Err()}
+	case <-waitTimer.C:
+		return Output{}, &Error{Kind: ErrBusy, Script: req.Source.Name, Message: "WASM VM pool busy"}
 	}
 	inst, err := s.newInstanceFor(context.Background(), compiled, label)
 	if err != nil {
@@ -385,11 +401,15 @@ func newWasmInvocation(ctx context.Context, in Input, ctrl *DebugController) *wa
 	if gm == nil && in.GlobalMap != nil {
 		gm = in.GlobalMap
 	}
+	if in.DisableGlobalMap {
+		gm = nil
+	}
 	return &wasmInvocation{
-		globalFlow: gfm,
-		global:     gm,
-		ctrl:       ctrl,
-		ctx:        ctx,
+		globalFlow:    gfm,
+		global:        gm,
+		disableGlobal: in.DisableGlobalMap,
+		ctrl:          ctrl,
+		ctx:           ctx,
 	}
 }
 
@@ -506,6 +526,9 @@ func handleHostMapCall(inv *wasmInvocation, req WireHostCallReq) WireHostCallRes
 	case "global_flow":
 		target = inv.globalFlow
 	case "global":
+		if inv.disableGlobal {
+			return WireHostCallResp{Error: "global_map is disabled (engine.allow_global_map = false); use ctx.global_flow_map instead"}
+		}
 		target = inv.global
 	default:
 		return WireHostCallResp{Error: fmt.Sprintf("unknown map scope %q", req.Scope)}

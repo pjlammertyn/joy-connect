@@ -20,6 +20,7 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/config"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/guibff"
+	"github.com/pjlammertyn/joy-connect/internal/hardening"
 	"github.com/pjlammertyn/joy-connect/internal/logging"
 	"github.com/pjlammertyn/joy-connect/internal/version"
 )
@@ -82,6 +83,11 @@ func runServe(args []string, _, stderr io.Writer, opts runOptions) int {
 	configPath := fsFlags.String("config", "", "path to designer.toml")
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
+	}
+
+	if err := hardening.HardenProcess(); err != nil {
+		fmt.Fprintf(stderr, "process hardening failed: %v\n", err)
+		return 1
 	}
 
 	cfg, err := loadValidatedConfig(*configPath, opts.lookupEnv, stderr)

@@ -180,9 +180,13 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:    map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
-				if err := deps.Auth.DeleteUser(r.Context(), r.PathValue("id"), ac.Principal.ID); err != nil {
+				targetID := r.PathValue("id")
+				if err := deps.Auth.DeleteUser(r.Context(), targetID, ac.Principal.ID); err != nil {
 					WriteProblem(w, r, err)
 					return
+				}
+				if deps.SSE != nil {
+					deps.SSE.DropByPrincipal(targetID)
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}),
@@ -200,9 +204,14 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			RateClass:    RateDefault,
 			Responses:    map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if err := deps.Auth.SetUserStatus(r.Context(), r.PathValue("id"), auth.StatusDisabled); err != nil {
+				ac, _ := AuthFromContext(r.Context())
+				targetID := r.PathValue("id")
+				if err := deps.Auth.SetUserStatusWithActor(r.Context(), targetID, auth.StatusDisabled, ac.Principal.ID, ac.Principal.Name); err != nil {
 					WriteProblem(w, r, err)
 					return
+				}
+				if deps.SSE != nil {
+					deps.SSE.DropByPrincipal(targetID)
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}),
@@ -220,7 +229,8 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			RateClass:    RateDefault,
 			Responses:    map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if err := deps.Auth.SetUserStatus(r.Context(), r.PathValue("id"), auth.StatusActive); err != nil {
+				ac, _ := AuthFromContext(r.Context())
+				if err := deps.Auth.SetUserStatusWithActor(r.Context(), r.PathValue("id"), auth.StatusActive, ac.Principal.ID, ac.Principal.Name); err != nil {
 					WriteProblem(w, r, err)
 					return
 				}
@@ -240,7 +250,8 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			RateClass:    RateDefault,
 			Responses:    map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if err := deps.Auth.UnlockUser(r.Context(), r.PathValue("id")); err != nil {
+				ac, _ := AuthFromContext(r.Context())
+				if err := deps.Auth.UnlockUserWithActor(r.Context(), r.PathValue("id"), ac.Principal.ID, ac.Principal.Name); err != nil {
 					WriteProblem(w, r, err)
 					return
 				}
@@ -297,6 +308,9 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 					WriteProblem(w, r, err)
 					return
 				}
+				if deps.SSE != nil {
+					deps.SSE.DropByPrincipal(targetID)
+				}
 				w.WriteHeader(http.StatusNoContent)
 			}),
 		},
@@ -333,6 +347,9 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 				if err := deps.Auth.RevokeAllSessions(r.Context(), targetID, ac.Principal.ID); err != nil {
 					WriteProblem(w, r, err)
 					return
+				}
+				if deps.SSE != nil {
+					deps.SSE.DropByPrincipal(targetID)
 				}
 				WriteJSON(w, http.StatusOK, RevokeAllResponse{
 					SessionsRevoked: true,
@@ -411,7 +428,7 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 						WriteProblem(w, r, err)
 						return
 					}
-					if err := checkPermissionsSubset(deps.Authz, ac.Principal, role.Permissions); err != nil {
+					if err := checkPermissionsSubsetForBinding(deps.Authz, ac.Principal, role.Permissions, b); err != nil {
 						WriteProblem(w, r, err)
 						return
 					}
@@ -419,6 +436,9 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 				if err := deps.AuthzStore.PutBindings(r.Context(), targetID, req.Bindings, ac.Principal.ID); err != nil {
 					WriteProblem(w, r, err)
 					return
+				}
+				if deps.SSE != nil {
+					deps.SSE.DropByPrincipal(targetID)
 				}
 				updated, err := deps.AuthzStore.ListBindings(r.Context(), targetID)
 				if err != nil {
@@ -649,7 +669,6 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Tags:         []string{"tokens"},
 			Permission:   authz.PermTokenAny,
 			ResourceKind: authz.ResourceUser,
-			Idempotent:   true,
 			Audit:        AuditSyncFailClosed,
 			AuditAction:  "token.create_admin",
 			RateClass:    RateDefault,
@@ -701,9 +720,13 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:    map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
-				if err := deps.Auth.RevokeAPIToken(r.Context(), r.PathValue("id"), ac.Principal.ID); err != nil {
+				tokID := r.PathValue("id")
+				if err := deps.Auth.RevokeAPIToken(r.Context(), tokID, ac.Principal.ID); err != nil {
 					WriteProblem(w, r, err)
 					return
+				}
+				if deps.SSE != nil {
+					deps.SSE.DropByToken(tokID)
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}),
@@ -737,7 +760,7 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Summary:     "Approve a pending four-eyes request (scheduled M5)",
 			Tags:        []string{"approvals"},
 			Permission:  authz.PermGrantApprove,
-			Audit:       AuditSync,
+			Audit:       AuditSyncFailClosed,
 			AuditAction: "approval.approve",
 			RateClass:   RateDefault,
 			Handler:     makeApprovalDecisionHandler(deps, true),
@@ -749,7 +772,7 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Summary:     "Reject a pending four-eyes request (scheduled M5)",
 			Tags:        []string{"approvals"},
 			Permission:  authz.PermGrantApprove,
-			Audit:       AuditSync,
+			Audit:       AuditSyncFailClosed,
 			AuditAction: "approval.reject",
 			RateClass:   RateDefault,
 			Handler:     makeApprovalDecisionHandler(deps, false),
@@ -766,6 +789,56 @@ func checkPermissionsSubset(eval *authz.Evaluator, caller authz.Principal, perms
 	for _, p := range perms {
 		if !eval.HoldsPermission(caller, p) {
 			return errs.New(errs.KindForbidden, "privilege_escalation", "cannot assign permission not held by caller")
+		}
+	}
+	return nil
+}
+
+// checkPermissionsSubsetForBinding verifies caller's scope strictly subsumes the requested binding scope
+// for every permission p granted by the role (H-6).
+func checkPermissionsSubsetForBinding(eval *authz.Evaluator, caller authz.Principal, perms []authz.Perm, b authz.Binding) error {
+	if eval == nil {
+		return nil
+	}
+	scopeKind := b.ScopeKind
+	if scopeKind == "" {
+		scopeKind = authz.ScopeGlobal
+	}
+	for _, p := range perms {
+		sf := eval.ScopeFilter(caller, p)
+		switch scopeKind {
+		case authz.ScopeGlobal:
+			if !sf.Allows("__global_probe__", nil, "") {
+				// Fallback: check global effective permissions explicitly for non-flow/global perms.
+				eff := eval.EffectivePermissions(caller, authz.Resource{Kind: authz.ResourceGlobal})
+				if _, ok := eff[p]; !ok {
+					return errs.New(errs.KindForbidden, "privilege_escalation", "caller lacks global scope for permission "+string(p))
+				}
+			}
+		case authz.ScopeFlows:
+			ids := b.FlowIDs
+			if len(ids) == 0 && b.ScopeValue != "" {
+				for _, part := range strings.Split(b.ScopeValue, ",") {
+					if s := strings.TrimSpace(part); s != "" {
+						ids = append(ids, s)
+					}
+				}
+			}
+			for _, fid := range ids {
+				if !sf.Allows(fid, nil, "") {
+					return errs.New(errs.KindForbidden, "privilege_escalation", "caller lacks scope for requested flow binding")
+				}
+			}
+		case authz.ScopeTag:
+			if !sf.Allows("", []string{b.ScopeValue}, "") {
+				return errs.New(errs.KindForbidden, "privilege_escalation", "caller lacks scope for requested tag binding")
+			}
+		case authz.ScopeGroup:
+			if !sf.Allows("", nil, b.ScopeValue) {
+				return errs.New(errs.KindForbidden, "privilege_escalation", "caller lacks scope for requested group binding")
+			}
+		default:
+			return errs.New(errs.KindValidation, "invalid_scope_kind", "unsupported binding scope_kind")
 		}
 	}
 	return nil
@@ -806,5 +879,17 @@ func reloadCustomRoles(ctx context.Context, deps AuthRouteDeps) error {
 	if err != nil {
 		return err
 	}
-	return deps.Authz.SetCustomRoles(roles)
+	if err := deps.Authz.SetCustomRoles(roles); err != nil {
+		return err
+	}
+	if deps.SSE != nil {
+		deps.SSE.Publish(SSEEvent{
+			Topic:        "roles",
+			EventType:    "roles.reloaded",
+			RequiredPerm: authz.PermUserRead,
+			ResourceKind: authz.ResourceUser,
+			Data:         map[string]any{"count": len(roles)},
+		})
+	}
+	return nil
 }

@@ -29,6 +29,9 @@ type Source struct {
 	nodeID      string
 	checkpoints *CheckpointStore
 	registry    *modules.Registry
+	sandboxMode string
+	maxMemoryMB int
+	limits      script.Limits
 }
 
 // NewSource constructs a script Source connector.
@@ -39,6 +42,13 @@ func NewSource(flowID, nodeID string, cp *CheckpointStore, reg *modules.Registry
 		checkpoints: cp,
 		registry:    reg,
 	}
+}
+
+// SetSandboxOptions configures optional sandbox mode, memory cap, and execution limits.
+func (s *Source) SetSandboxOptions(mode string, maxMemoryMB int, limits script.Limits) {
+	s.sandboxMode = mode
+	s.maxMemoryMB = maxMemoryMB
+	s.limits = limits
 }
 
 // PollOnce runs code's `poll(ctx)` entry point, delivers emitted messages, and saves committed cursor.
@@ -58,6 +68,9 @@ func (s *Source) PollOnce(ctx context.Context, code string, emit EmitFunc) (int,
 	)
 
 	eng := script.NewEngine(script.EngineOptions{
+		SandboxMode: s.sandboxMode,
+		MaxMemoryMB: s.maxMemoryMB,
+		Limits:      s.limits,
 		ExtraBaseInstaller: func(L *lua.LState, base *lua.LTable) {
 			if s.registry != nil {
 				s.registry.InstallBase(L, base)
@@ -84,13 +97,19 @@ func (s *Source) PollOnce(ctx context.Context, code string, emit EmitFunc) (int,
 			}))
 			pctx.RawSetString("commit", L.NewFunction(func(L *lua.LState) int {
 				tbl := L.CheckTable(1)
-				committed = luaTableToMap(tbl)
+				m, err := luaTableToMap(tbl, make(map[*lua.LTable]bool), 0)
+				if err != nil {
+					L.RaiseError("%v", err)
+					return 0
+				}
+				committed = m
 				hasCommit = true
 				return 0
 			}))
 			env.RawSetString("_poll_ctx", pctx)
 		},
 	})
+	defer func() { _ = eng.Close() }()
 
 	wrapped := code + "\nfunction transform(msg, ctx)\n  if type(poll) ~= 'function' then error('poll(ctx) function not defined') end\n  poll(_poll_ctx)\n  return msg\nend\n"
 	comp, err := eng.Compile(ctx, script.Source{
@@ -159,9 +178,24 @@ func goMapToLua(L *lua.LState, m map[string]any) *lua.LTable {
 	return t
 }
 
-func luaTableToMap(t *lua.LTable) map[string]any {
+const maxLuaTableDepth = 64
+
+func luaTableToMap(t *lua.LTable, seen map[*lua.LTable]bool, depth int) (map[string]any, error) {
+	if depth >= maxLuaTableDepth {
+		return nil, fmt.Errorf("limit exceeded: cursor table nesting depth > %d", maxLuaTableDepth)
+	}
+	if seen[t] {
+		return nil, fmt.Errorf("cycle detected in cursor table")
+	}
+	seen[t] = true
+	defer delete(seen, t)
+
 	out := make(map[string]any)
+	var convErr error
 	t.ForEach(func(k, v lua.LValue) {
+		if convErr != nil {
+			return
+		}
 		switch x := v.(type) {
 		case lua.LBool:
 			out[k.String()] = bool(x)
@@ -170,8 +204,16 @@ func luaTableToMap(t *lua.LTable) map[string]any {
 		case lua.LString:
 			out[k.String()] = string(x)
 		case *lua.LTable:
-			out[k.String()] = luaTableToMap(x)
+			sub, err := luaTableToMap(x, seen, depth+1)
+			if err != nil {
+				convErr = err
+				return
+			}
+			out[k.String()] = sub
 		}
 	})
-	return out
+	if convErr != nil {
+		return nil, convErr
+	}
+	return out, nil
 }

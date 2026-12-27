@@ -501,3 +501,93 @@ func TestFlowCLIMirthImport(t *testing.T) {
 		t.Fatalf("missing migration-report.json: %v", err)
 	}
 }
+
+func TestBackupVerifyRejectsTraversalNestedMasterKeyAndSymlinks(t *testing.T) {
+	fc := clock.NewFake(time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
+	opts := runOptions{ctx: context.Background(), clock: fc, argon2Override: &cliFastArgon2}
+	runCLI := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := runWithOptions(args, &out, &errBuf, opts)
+		return code, out.String(), errBuf.String()
+	}
+
+	// Bad manifest entry paths (traversal, absolute, backslash, drive letter)
+	for _, badName := range []string{"../escape.txt", "sub/../../escape.txt", "/etc/passwd", `sub\file`, "C:file", "master.key", "nested/master.key"} {
+		bkDir := t.TempDir()
+		man := backupManifest{
+			CreatedAt:         fc.Now().UTC(),
+			EngineVersion:     "test",
+			MasterKeyExcluded: true,
+			Files:             []backupFileEntry{{Name: badName, SizeBytes: 1, SHA256: strings.Repeat("0", 64)}},
+		}
+		b, _ := json.Marshal(man)
+		if err := os.WriteFile(filepath.Join(bkDir, "manifest.json"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, _ := runCLI("backup", "verify", "--in", bkDir); code != 1 {
+			t.Errorf("expected verify to reject manifest path %q, got code=%d", badName, code)
+		}
+	}
+
+	// Nested master.key anywhere under backup dir must fail verify.
+	bkNested := t.TempDir()
+	man := backupManifest{CreatedAt: fc.Now().UTC(), EngineVersion: "test", MasterKeyExcluded: true}
+	b, _ := json.Marshal(man)
+	_ = os.WriteFile(filepath.Join(bkNested, "manifest.json"), b, 0o600)
+	_ = os.MkdirAll(filepath.Join(bkNested, "sub", "deep"), 0o700)
+	_ = os.WriteFile(filepath.Join(bkNested, "sub", "deep", "master.key"), []byte("secret"), 0o600)
+	if code, _, errStr := runCLI("backup", "verify", "--in", bkNested); code != 1 || !strings.Contains(errStr, "master.key") {
+		t.Fatalf("expected nested master.key to fail verify, got code=%d err=%q", code, errStr)
+	}
+
+	// Symlink entry inside backup dir must fail verify.
+	bkSym := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	_ = os.WriteFile(outside, []byte("secret"), 0o600)
+	linkPath := filepath.Join(bkSym, "control-plane.db")
+	if err := os.Symlink(outside, linkPath); err == nil {
+		entry, _ := hashFileEntry("control-plane.db", outside)
+		manSym := backupManifest{CreatedAt: fc.Now().UTC(), EngineVersion: "test", MasterKeyExcluded: true, Files: []backupFileEntry{entry}}
+		bs, _ := json.Marshal(manSym)
+		_ = os.WriteFile(filepath.Join(bkSym, "manifest.json"), bs, 0o600)
+		if code, _, _ := runCLI("backup", "verify", "--in", bkSym); code != 1 {
+			t.Fatalf("expected symlink manifest entry to fail verify, got code=%d", code)
+		}
+	}
+}
+
+func TestEncryptedBackupLeavesNoPlaintextInOutOrTmp(t *testing.T) {
+	cfgPath, dataDir, _ := writeCLITestEnv(t)
+	fc := clock.NewFake(time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
+	opts := runOptions{ctx: context.Background(), clock: fc, argon2Override: &cliFastArgon2}
+	var out, errBuf bytes.Buffer
+	if code := runWithOptions([]string{"migrate", "--config", cfgPath}, &out, &errBuf, opts); code != 0 {
+		t.Fatalf("migrate failed: %s", errBuf.String())
+	}
+	bkKey := filepath.Join(t.TempDir(), "bk.key")
+	raw := make([]byte, 32)
+	_, _ = rand.Read(raw)
+	_ = os.WriteFile(bkKey, []byte(hex.EncodeToString(raw)), 0o600)
+	encDir := filepath.Join(t.TempDir(), "enc-out")
+	out.Reset()
+	errBuf.Reset()
+	if code := runWithOptions([]string{"backup", "--config", cfgPath, "--out", encDir, "--encrypt", "--backup-key-file", bkKey}, &out, &errBuf, opts); code != 0 {
+		t.Fatalf("encrypted backup failed: code=%d err=%s", code, errBuf.String())
+	}
+	entries, err := os.ReadDir(encDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".plain") || strings.HasSuffix(e.Name(), ".db") {
+			t.Fatalf("unexpected plaintext file %q in encrypted backup dir", e.Name())
+		}
+	}
+	if tmpEntries, err := os.ReadDir(filepath.Join(dataDir, "tmp")); err == nil {
+		for _, e := range tmpEntries {
+			if strings.HasSuffix(e.Name(), ".plain") {
+				t.Fatalf("leftover plaintext staging file %q in data_dir/tmp", e.Name())
+			}
+		}
+	}
+}

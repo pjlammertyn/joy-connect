@@ -23,7 +23,7 @@ const VIEWER_NAV: NavItem[] = [
   { id: "gallery", path: "/dev/gallery", icon: "settings", labelKey: "nav.gallery" },
 ];
 
-const PUBLIC_ROUTES = new Set(["login", "gallery"]);
+const PUBLIC_ROUTES = new Set(["login"]);
 
 export class JcViewerApp extends SignalWatcher(LitElement) {
   private readonly services: AppServices;

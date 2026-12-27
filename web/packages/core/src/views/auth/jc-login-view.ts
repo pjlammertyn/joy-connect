@@ -113,6 +113,9 @@ export class JcLoginView extends SignalWatcher(LitElement) {
         return;
       }
 
+      this.password = "";
+      this.totpCode = "";
+      this.recoveryCode = "";
       s.events.connect();
       void s.flows.list().catch(() => undefined);
       if (res.restricted || s.session.restricted.get()) {
@@ -127,6 +130,12 @@ export class JcLoginView extends SignalWatcher(LitElement) {
       await s.router.navigate(target, true);
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : "Authentication failed.";
+      if (this.mfaRequired) {
+        this.totpCode = "";
+        this.recoveryCode = "";
+      } else {
+        this.password = "";
+      }
     } finally {
       this.submitting = false;
     }

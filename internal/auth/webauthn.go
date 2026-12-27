@@ -21,23 +21,26 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
 
-const webauthnChallengeTTL = 5 * time.Minute
+const (
+	webauthnChallengeTTL  = 5 * time.Minute
+	maxWebAuthnChallenges = 4096
+)
 
 // WebAuthnCredentialView is the API-safe summary of a registered passkey/security key.
 type WebAuthnCredentialView struct {
-	ID             string    `json:"id"`
-	UserID         string    `json:"user_id"`
-	Name           string    `json:"name"`
-	CredentialID   string    `json:"credential_id"`
-	AttestationTyp string    `json:"attestation_type"`
-	AAGUID         string    `json:"aaguid"`
-	SignCount      uint32    `json:"sign_count"`
-	Transports     []string  `json:"transports"`
-	BackupEligible bool      `json:"backup_eligible"`
-	BackupState    bool      `json:"backup_state"`
-	Discoverable   bool      `json:"discoverable"`
-	CloneWarning   bool      `json:"clone_warning"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	Name           string     `json:"name"`
+	CredentialID   string     `json:"credential_id"`
+	AttestationTyp string     `json:"attestation_type"`
+	AAGUID         string     `json:"aaguid"`
+	SignCount      uint32     `json:"sign_count"`
+	Transports     []string   `json:"transports"`
+	BackupEligible bool       `json:"backup_eligible"`
+	BackupState    bool       `json:"backup_state"`
+	Discoverable   bool       `json:"discoverable"`
+	CloneWarning   bool       `json:"clone_warning"`
+	CreatedAt      time.Time  `json:"created_at"`
 	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
 }
 
@@ -150,8 +153,8 @@ func newWebAuthnManager(cfg config.WebAuthnConfig) *webauthnManager {
 		RPID:          cfg.RPID,
 		RPOrigins:     cfg.RPOrigins,
 		AuthenticatorSelection: protocol.AuthenticatorSelection{
-			ResidentKey:        protocol.ResidentKeyRequirementPreferred,
-			UserVerification:   uv,
+			ResidentKey:      protocol.ResidentKeyRequirementPreferred,
+			UserVerification: uv,
 		},
 		AttestationPreference: protocol.PreferNoAttestation,
 	})
@@ -168,6 +171,20 @@ func (m *webauthnManager) putChallenge(id string, ch webauthnChallenge) {
 		if now.After(v.expiresAt) {
 			delete(m.challenges, k)
 		}
+	}
+	for len(m.challenges) >= maxWebAuthnChallenges {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range m.challenges {
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(m.challenges, oldestKey)
 	}
 	m.challenges[id] = ch
 }
@@ -201,19 +218,26 @@ func (s *Service) WebAuthnEnabled() bool {
 	return s.webauthn != nil && s.webauthn.cfg.Enabled && s.webauthn.wa != nil
 }
 
-// CheckStepUp enforces an active uv=required WebAuthn step-up assertion when action is configured in auth.webauthn.step_up_required.
-func (s *Service) CheckStepUp(sess *Session, action string) error {
+// RequiresStepUp reports whether action is configured in auth.webauthn.step_up_required.
+func (s *Service) RequiresStepUp(action string) bool {
 	if s == nil || !s.WebAuthnEnabled() {
-		return nil
+		return false
 	}
-	required := false
+	want := strings.TrimSpace(action)
+	if want == "" {
+		return false
+	}
 	for _, a := range s.cfg.WebAuthn.StepUpRequired {
-		if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(action)) {
-			required = true
-			break
+		if strings.EqualFold(strings.TrimSpace(a), want) {
+			return true
 		}
 	}
-	if !required {
+	return false
+}
+
+// CheckStepUp enforces an active uv=required WebAuthn step-up assertion when action is configured in auth.webauthn.step_up_required.
+func (s *Service) CheckStepUp(sess *Session, action string) error {
+	if !s.RequiresStepUp(action) {
 		return nil
 	}
 	if sess == nil || sess.StepUpAt == nil {
@@ -515,7 +539,7 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, challengeID, app, ip,
 		t := now
 		stepUpAt = &t
 	}
-	sess, err := s.createSessionWithStepUp(ctx, u.ID, app, "webauthn", true, false, stepUpAt, normalizeIP(ip), userAgent)
+	sess, err := s.createSessionWithStepUp(ctx, u.ID, app, "webauthn", userVerified, false, stepUpAt, normalizeIP(ip), userAgent)
 	if err != nil {
 		return LoginResult{}, err
 	}

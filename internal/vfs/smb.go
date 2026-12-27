@@ -122,7 +122,7 @@ func ValidateSMBConfig(cfg Config) ([]uint16, bool, error) {
 
 	minDialect := strings.TrimSpace(cfg.MinDialect)
 	if minDialect == "" {
-		minDialect = "2.1"
+		minDialect = "3.0.2"
 	}
 	var allowed []uint16
 	switch minDialect {
@@ -141,6 +141,9 @@ func ValidateSMBConfig(cfg Config) ([]uint16, bool, error) {
 	requireSigning := true
 	if cfg.RequireSigning != nil {
 		requireSigning = *cfg.RequireSigning
+		if !requireSigning && !cfg.IUnderstand {
+			return nil, false, fmt.Errorf("%w: disabling smb require_signing requires i_understand=true", ErrProtocol)
+		}
 	}
 	return allowed, requireSigning, nil
 }
@@ -344,6 +347,41 @@ func (s *smbFS) resolveSharePath(rel string) (string, error) {
 	return strings.ReplaceAll(confined, "/", "\\"), nil
 }
 
+// verifySMBNoReparse checks ancestors and leaf (when checkLeaf is true) for SMB reparse points/symlinks.
+func (s *smbFS) verifySMBNoReparse(sh smbShare, sharePath string, checkLeaf bool) error {
+	if sharePath == "" || sharePath == "." {
+		return nil
+	}
+	norm := strings.ReplaceAll(sharePath, "\\", "/")
+	parts := strings.Split(norm, "/")
+	cur := ""
+	for i, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if i == len(parts)-1 && !checkLeaf {
+			break
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "\\" + seg
+		}
+		fi, err := sh.Lstat(cur)
+		if err != nil {
+			mapped := mapSMBErr(err)
+			if errors.Is(mapped, ErrNotExist) {
+				break
+			}
+			return mapped
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: smb reparse point/symlink not allowed at %q", ErrPermission, cur)
+		}
+	}
+	return nil
+}
+
 func (s *smbFS) List(ctx context.Context, dir string, opts ListOptions) ([]FileInfo, error) {
 	opts = normalizeListOpts(opts)
 	cleanDir, err := CleanRelPath(dir)
@@ -469,6 +507,10 @@ func (s *smbFS) Open(ctx context.Context, p string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.verifySMBNoReparse(sh, sharePath, true); err != nil {
+		s.dropOnConnErr(err)
+		return nil, err
+	}
 	f, err := sh.Open(sharePath)
 	if err != nil {
 		mapped := mapSMBErr(err)
@@ -495,6 +537,10 @@ func (s *smbFS) Create(ctx context.Context, p string, flags WriteFlags, perm fs.
 
 	sh, err := s.ensureShare(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.verifySMBNoReparse(sh, sharePath, true); err != nil {
+		s.dropOnConnErr(err)
 		return nil, err
 	}
 	if perm == 0 {
@@ -543,6 +589,14 @@ func (s *smbFS) Rename(ctx context.Context, from, to string, mode RenameMode) er
 	if err != nil {
 		return err
 	}
+	if err := s.verifySMBNoReparse(sh, rFrom, true); err != nil {
+		s.dropOnConnErr(err)
+		return err
+	}
+	if err := s.verifySMBNoReparse(sh, rTo, true); err != nil {
+		s.dropOnConnErr(err)
+		return err
+	}
 	err = sh.Rename(rFrom, rTo)
 	if err != nil && mode == RenameOverwrite {
 		mapped := mapSMBErr(err)
@@ -575,6 +629,10 @@ func (s *smbFS) Remove(ctx context.Context, p string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.verifySMBNoReparse(sh, sharePath, true); err != nil {
+		s.dropOnConnErr(err)
+		return err
+	}
 	if err := sh.Remove(sharePath); err != nil {
 		mapped := mapSMBErr(err)
 		s.dropOnConnErr(mapped)
@@ -602,6 +660,10 @@ func (s *smbFS) MkdirAll(ctx context.Context, dir string, perm fs.FileMode) erro
 	if err != nil {
 		return err
 	}
+	if err := s.verifySMBNoReparse(sh, sharePath, true); err != nil {
+		s.dropOnConnErr(err)
+		return err
+	}
 	if perm == 0 {
 		perm = 0o750
 	}
@@ -623,6 +685,10 @@ func (s *smbFS) SetModTime(ctx context.Context, p string, t time.Time) error {
 
 	sh, err := s.ensureShare(ctx)
 	if err != nil {
+		return err
+	}
+	if err := s.verifySMBNoReparse(sh, sharePath, true); err != nil {
+		s.dropOnConnErr(err)
 		return err
 	}
 	if err := sh.Chtimes(sharePath, t, t); err != nil {

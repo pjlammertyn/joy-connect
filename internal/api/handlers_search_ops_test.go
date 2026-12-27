@@ -591,7 +591,7 @@ func TestSearchOpsUnconfigured501Branches(t *testing.T) {
 	}
 
 	// Verify projectsAnyPayload directly + 501 reject branch
-	if projectsAnyPayload(nil) || projectsAnyPayload([]string{"status"}) || !projectsAnyPayload([]string{"ENCODED"}) {
+	if projectsAnyPayload(nil) || projectsAnyPayload([]string{""}) || projectsAnyPayload([]string{"   "}) || projectsAnyPayload([]string{"status"}) || !projectsAnyPayload([]string{"ENCODED"}) {
 		t.Fatalf("projectsAnyPayload unexpected result")
 	}
 	reqRej := httptest.NewRequest(http.MethodPost, "/api/v1/approvals/a1/reject", strings.NewReader(`{}`))
@@ -601,5 +601,167 @@ func TestSearchOpsUnconfigured501Branches(t *testing.T) {
 	h.ServeHTTP(recRej, reqRej)
 	if recRej.Code != http.StatusNotImplemented {
 		t.Fatalf("POST reject 501 = %d, want 501", recRej.Code)
+	}
+}
+
+func TestSearchEmptyProjectCannotBypassPHIAuthz(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "c1api.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	aud, err := audit.Open(ctx, audit.Options{DBPath: filepath.Join(tmp, "c1aud.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = aud.Close() })
+
+	azStore, _ := authz.NewStore(db, clk, idg)
+	_ = azStore.SeedBuiltInRoles(ctx)
+	roles, _ := azStore.ListRoles(ctx)
+	eval, _ := authz.NewEvaluator(roles, authz.PolicyConfig{SeparatePHIDuty: true, RequireAccessReason: true})
+
+	authSvc, _ := auth.NewService(auth.Options{
+		DB: db, Authz: azStore, Audit: aud, Config: config.DefaultEngineConfig().Auth, Clock: clk, IDGen: idg,
+		Argon2Override: &auth.Argon2Params{MemoryKiB: 1024, Iterations: 1, Parallelism: 1, SaltLen: 16, KeyLen: 32},
+	})
+	bt, _, _ := authSvc.EnsureBootstrapToken(ctx)
+	adm, err := authSvc.CompleteBootstrap(ctx, bt, "adm", "StrongPass-2026-1!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := authSvc.CreateUser(ctx, auth.CreateUserInput{Username: "viewer1", Password: "StrongPass-2026-2!", CreatedBy: adm.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := azStore.PutBindings(ctx, viewer.ID, []authz.Binding{{PrincipalID: viewer.ID, RoleName: "viewer", ScopeKind: authz.ScopeGlobal}}, adm.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	tokAdm, err := authSvc.CreateAPIToken(ctx, auth.CreateTokenInput{
+		UserID: adm.ID, Name: "adm-tok", CreatedBy: adm.ID,
+		Scopes: []authz.Perm{authz.PermMessageReadMeta, authz.PermMessageReadContent},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokViewer, err := authSvc.CreateAPIToken(ctx, auth.CreateTokenInput{
+		UserID: viewer.ID, Name: "viewer-tok", CreatedBy: adm.ID,
+		Scopes: []authz.Perm{authz.PermMessageReadMeta},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	flStore, _ := flows.NewStore(db, clk, idg, nil)
+	ls, _ := livestore.New(db, clk, idg)
+	cat, _ := msglog.NewCatalog(db, clk, filepath.Join(tmp, "msglog"))
+	codec := msglog.NewParquetCodec()
+	flusher, _ := msglog.NewFlusher(db, cat, codec, clk, idg)
+	searcher, _ := search.NewSearcher(db, cat, codec, nil)
+	mgr, _ := engine.NewManager(engine.Options{Flows: flStore, Live: ls, DB: db, Clock: clk})
+	t.Cleanup(func() { _ = mgr.Shutdown(context.Background()) })
+
+	idem, _ := NewIdempotencyStore(db, clk, time.Hour)
+	mreg, _ := metrics.NewRegistry()
+	hub := NewSSEHub(config.SSEConfig{}, eval, clk, 50*time.Millisecond)
+	t.Cleanup(hub.Close)
+
+	reg := NewRegistry()
+	if err := RegisterSearchOpsRoutes(reg, SearchOpsRouteDeps{
+		Flows: flStore, Catalog: cat, Flusher: flusher, Reader: codec,
+		Searcher: searcher, Authz: eval, Audit: aud, SSE: hub, ServerID: "srv-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := BuildHandler(reg, Dependencies{
+		Auth: authSvc, Authz: eval, Audit: aud, Idempotency: idem, Metrics: mreg, Clock: clk, IDGen: idg,
+		APIConfig: config.APIConfig{MaxBody: 1 << 20},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fl, _ := flStore.Create(ctx, flows.CreateInput{
+		Name: "c1flow", Enabled: true, ActorID: adm.ID,
+		Definition: flows.Definition{
+			Storage: flows.StorageConfig{Preset: flows.PresetProduction},
+			Nodes: []flows.Node{
+				{ID: "in1", Kind: flows.NodeInput, Type: "memory", InboundType: "hl7v2"},
+				{ID: "out1", Kind: flows.NodeOutput, Type: "memory", OutboundType: "hl7v2", Queue: &flows.QueueConfig{Mode: "never"}},
+			},
+			Edges: []flows.Edge{{From: "in1", To: "out1"}},
+		},
+	})
+	_, _ = mgr.DeployFlow(ctx, fl.ID)
+	if _, err := mgr.SubmitMessage(ctx, fl.ID, "in1", []byte("MSH|^~\\&|A|B|C|D|2025||ADT^A01|1|P|2.5.1\rPID|1||PAT_C1_ARCHIVE\r"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := flusher.FlushFlow(ctx, fl.ID, msglog.FlushOptions{Preset: flows.PresetProduction}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	if _, err := mgr.SubmitMessage(ctx, fl.ID, "in1", []byte("MSH|^~\\&|A|B|C|D|2025||ADT^A01|2|P|2.5.1\rPID|1||PAT_C1_LIVE\r"), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	postSearch := func(tok string, project []string) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(search.Query{Project: project, Limit: 10})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/flows/"+fl.ID+"/search", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, actor := range []struct {
+		name, tok string
+	}{
+		{"viewer", tokViewer.Plaintext},
+		{"separated_admin", tokAdm.Plaintext},
+	} {
+		for _, proj := range [][]string{{""}, {"   "}} {
+			rec := postSearch(actor.tok, proj)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s project=%q: got %d (%s), want 200", actor.name, proj, rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, `"payloads"`) || strings.Contains(body, `MSH|`) {
+				t.Fatalf("%s project=%q leaked PHI payload: %s", actor.name, proj, body)
+			}
+			var res search.Result
+			if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if res.Stats.PayloadBytesDecompressed != 0 {
+				t.Fatalf("%s project=%q decompressed %d payload bytes, want 0", actor.name, proj, res.Stats.PayloadBytesDecompressed)
+			}
+			if len(res.Rows) != 4 {
+				t.Fatalf("%s project=%q returned %d rows, want 4 (in1+out1 for archive+live)", actor.name, proj, len(res.Rows))
+			}
+			var sawLive, sawArchive bool
+			for _, h := range res.Rows {
+				if h.Source == "live" {
+					sawLive = true
+				} else if h.Source == "archive" {
+					sawArchive = true
+				}
+				if len(h.Payloads) != 0 {
+					t.Fatalf("%s project=%q returned payloads %+v", actor.name, proj, h.Payloads)
+				}
+			}
+			if !sawLive || !sawArchive {
+				t.Fatalf("%s project=%q missing sources: live=%v archive=%v", actor.name, proj, sawLive, sawArchive)
+			}
+		}
+		if rec := postSearch(actor.tok, []string{"", "raw"}); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s project=['','raw'] = %d, want 403 (%s)", actor.name, rec.Code, rec.Body.String())
+		}
 	}
 }

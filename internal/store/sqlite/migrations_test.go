@@ -91,22 +91,22 @@ func TestControlPlaneMigrationsAndIdempotency(t *testing.T) {
 		t.Fatalf("replay applied = %d, want 0", applied)
 	}
 
-	// Applying v13 succeeds; attempting out-of-order v12 behind v13 is rejected by goose.
-	fs13, err := MigrationsFS([]Migration{
-		{Version: 13, Name: "thirteen", SQL: "CREATE TABLE t13(x INT);"},
+	// Applying v14 succeeds; attempting out-of-order v13 behind v14 is rejected by goose.
+	fs14, err := MigrationsFS([]Migration{
+		{Version: 14, Name: "fourteen", SQL: "CREATE TABLE t14(x INT);"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := MigrateFS(ctx, st.writerDB, fs13); err != nil || n != 1 {
-		t.Fatalf("apply v13 = (%d, %v), want (1, nil)", n, err)
+	if n, err := MigrateFS(ctx, st.writerDB, fs14); err != nil || n != 1 {
+		t.Fatalf("apply v14 = (%d, %v), want (1, nil)", n, err)
 	}
 
 	fsOutOfOrder := fstest.MapFS{
-		"0012_twelve.sql": {Data: []byte("-- +goose Up\nCREATE TABLE t12(x INT);\n")},
+		"0013_thirteen.sql": {Data: []byte("-- +goose Up\nCREATE TABLE t13(x INT);\n")},
 	}
 	if _, err := MigrateFS(ctx, st.writerDB, fsOutOfOrder); !errs.HasKind(err, errs.KindConflict) {
-		t.Fatalf("expected conflict for out-of-order v12 behind v13, got %v", err)
+		t.Fatalf("expected conflict for out-of-order v13 behind v14, got %v", err)
 	}
 }
 

@@ -224,6 +224,77 @@ func (s *sftpFS) resolveRemote(rel string) (string, error) {
 	return ConfinePath(s.basePosix, rel)
 }
 
+func isSFTPNotExist(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	var st *sftp.StatusError
+	return errors.As(err, &st) && st.Code == 2
+}
+
+// verifyRemotePath enforces ancestor and optional leaf symlink checks with RealPath containment
+// against s.basePosix, returning the confined remote path to operate on.
+func (s *sftpFS) verifyRemotePath(c *sftp.Client, rel string, checkLeaf bool) (string, error) {
+	cleanRel, err := CleanRelPath(rel)
+	if err != nil {
+		return "", err
+	}
+	remote, err := s.resolveRemote(cleanRel)
+	if err != nil {
+		return "", err
+	}
+	if cleanRel == "" {
+		return remote, nil
+	}
+	parts := strings.Split(cleanRel, "/")
+	cur := s.basePosix
+	for i, seg := range parts {
+		if i == len(parts)-1 && !checkLeaf {
+			break
+		}
+		if cur == "/" {
+			cur = "/" + seg
+		} else if cur == "" || cur == "." {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		lfi, lErr := c.Lstat(cur)
+		if lErr != nil {
+			if isSFTPNotExist(lErr) {
+				break
+			}
+			return "", mapSFTPErr(lErr)
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			if !s.cfg.FollowSymlinks {
+				return "", fmt.Errorf("%w: symlink not allowed at %q", ErrPermission, cleanRel)
+			}
+			realP, rErr := c.RealPath(cur)
+			if rErr != nil {
+				return "", mapSFTPErr(rErr)
+			}
+			cleanReal := path.Clean(realP)
+			if cleanReal != s.basePosix && !strings.HasPrefix(cleanReal, s.basePosix+"/") {
+				return "", fmt.Errorf("%w: symlink escapes base path", ErrInvalidPath)
+			}
+			cur = cleanReal
+		}
+	}
+	if !checkLeaf {
+		// Still ensure the target parent resolved inside basePosix and append leaf segment.
+		leaf := parts[len(parts)-1]
+		if cur == "/" {
+			return "/" + leaf, nil
+		}
+		return cur + "/" + leaf, nil
+	}
+	return remote, nil
+}
+
 func (s *sftpFS) List(ctx context.Context, dir string, opts ListOptions) ([]FileInfo, error) {
 	opts = normalizeListOpts(opts)
 	cleanDir, err := CleanRelPath(dir)
@@ -309,8 +380,7 @@ func (s *sftpFS) Stat(ctx context.Context, p string) (FileInfo, error) {
 	if err != nil {
 		return FileInfo{}, err
 	}
-	remote, err := s.resolveRemote(cleanRel)
-	if err != nil {
+	if _, err := s.resolveRemote(cleanRel); err != nil {
 		return FileInfo{}, err
 	}
 	s.mu.Lock()
@@ -318,6 +388,11 @@ func (s *sftpFS) Stat(ctx context.Context, p string) (FileInfo, error) {
 
 	c, err := s.ensureClient(ctx)
 	if err != nil {
+		return FileInfo{}, err
+	}
+	remote, err := s.verifyRemotePath(c, cleanRel, true)
+	if err != nil {
+		s.dropOnConnErr(err)
 		return FileInfo{}, err
 	}
 	lfi, err := c.Lstat(remote)
@@ -358,8 +433,11 @@ func (s *sftpFS) Stat(ctx context.Context, p string) (FileInfo, error) {
 }
 
 func (s *sftpFS) Open(ctx context.Context, p string) (io.ReadCloser, error) {
-	remote, err := s.resolveRemote(p)
+	cleanRel, err := CleanRelPath(p)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := s.resolveRemote(cleanRel); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -367,6 +445,11 @@ func (s *sftpFS) Open(ctx context.Context, p string) (io.ReadCloser, error) {
 
 	c, err := s.ensureClient(ctx)
 	if err != nil {
+		return nil, err
+	}
+	remote, err := s.verifyRemotePath(c, cleanRel, true)
+	if err != nil {
+		s.dropOnConnErr(err)
 		return nil, err
 	}
 	fi, err := c.Stat(remote)
@@ -395,8 +478,7 @@ func (s *sftpFS) Create(ctx context.Context, p string, flags WriteFlags, perm fs
 	if err != nil || cleanRel == "" {
 		return nil, fmt.Errorf("%w: invalid path %q", ErrInvalidPath, p)
 	}
-	remote, err := s.resolveRemote(cleanRel)
-	if err != nil {
+	if _, err := s.resolveRemote(cleanRel); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -404,6 +486,11 @@ func (s *sftpFS) Create(ctx context.Context, p string, flags WriteFlags, perm fs
 
 	c, err := s.ensureClient(ctx)
 	if err != nil {
+		return nil, err
+	}
+	remote, err := s.verifyRemotePath(c, cleanRel, true)
+	if err != nil {
+		s.dropOnConnErr(err)
 		return nil, err
 	}
 	osFlags := os.O_WRONLY | os.O_CREATE
@@ -429,7 +516,12 @@ func (s *sftpFS) Create(ctx context.Context, p string, flags WriteFlags, perm fs
 		}
 	}
 	if perm != 0 {
-		_ = c.Chmod(remote, perm)
+		if chErr := c.Chmod(remote, perm); chErr != nil {
+			_ = f.Close()
+			mapped := mapSFTPErr(chErr)
+			s.dropOnConnErr(mapped)
+			return nil, mapped
+		}
 	}
 	return &sftpFileWrapper{fs: s, f: f}, nil
 }
@@ -443,12 +535,10 @@ func (s *sftpFS) Rename(ctx context.Context, from, to string, mode RenameMode) e
 	if err != nil || toClean == "" {
 		return fmt.Errorf("%w: invalid to path %q", ErrInvalidPath, to)
 	}
-	rFrom, err := s.resolveRemote(fromClean)
-	if err != nil {
+	if _, err := s.resolveRemote(fromClean); err != nil {
 		return err
 	}
-	rTo, err := s.resolveRemote(toClean)
-	if err != nil {
+	if _, err := s.resolveRemote(toClean); err != nil {
 		return err
 	}
 
@@ -457,6 +547,16 @@ func (s *sftpFS) Rename(ctx context.Context, from, to string, mode RenameMode) e
 
 	c, err := s.ensureClient(ctx)
 	if err != nil {
+		return err
+	}
+	rFrom, err := s.verifyRemotePath(c, fromClean, true)
+	if err != nil {
+		s.dropOnConnErr(err)
+		return err
+	}
+	rTo, err := s.verifyRemotePath(c, toClean, false)
+	if err != nil {
+		s.dropOnConnErr(err)
 		return err
 	}
 	if mode == RenameOverwrite {
@@ -489,8 +589,7 @@ func (s *sftpFS) Remove(ctx context.Context, p string) error {
 	if err != nil || cleanRel == "" {
 		return fmt.Errorf("%w: invalid remove path %q", ErrInvalidPath, p)
 	}
-	remote, err := s.resolveRemote(cleanRel)
-	if err != nil {
+	if _, err := s.resolveRemote(cleanRel); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -498,6 +597,11 @@ func (s *sftpFS) Remove(ctx context.Context, p string) error {
 
 	c, err := s.ensureClient(ctx)
 	if err != nil {
+		return err
+	}
+	remote, err := s.verifyRemotePath(c, cleanRel, true)
+	if err != nil {
+		s.dropOnConnErr(err)
 		return err
 	}
 	if fi, stErr := c.Lstat(remote); stErr == nil && fi.IsDir() {
@@ -519,8 +623,7 @@ func (s *sftpFS) MkdirAll(ctx context.Context, dir string, perm fs.FileMode) err
 	if cleanRel == "" {
 		return nil
 	}
-	remote, err := s.resolveRemote(cleanRel)
-	if err != nil {
+	if _, err := s.resolveRemote(cleanRel); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -528,6 +631,11 @@ func (s *sftpFS) MkdirAll(ctx context.Context, dir string, perm fs.FileMode) err
 
 	c, err := s.ensureClient(ctx)
 	if err != nil {
+		return err
+	}
+	remote, err := s.verifyRemotePath(c, cleanRel, true)
+	if err != nil {
+		s.dropOnConnErr(err)
 		return err
 	}
 	if err := c.MkdirAll(remote); err != nil {
@@ -536,14 +644,21 @@ func (s *sftpFS) MkdirAll(ctx context.Context, dir string, perm fs.FileMode) err
 		return mapped
 	}
 	if perm != 0 {
-		_ = c.Chmod(remote, perm)
+		if chErr := c.Chmod(remote, perm); chErr != nil {
+			mapped := mapSFTPErr(chErr)
+			s.dropOnConnErr(mapped)
+			return mapped
+		}
 	}
 	return nil
 }
 
 func (s *sftpFS) SetModTime(ctx context.Context, p string, t time.Time) error {
-	remote, err := s.resolveRemote(p)
+	cleanRel, err := CleanRelPath(p)
 	if err != nil {
+		return err
+	}
+	if _, err := s.resolveRemote(cleanRel); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -551,6 +666,11 @@ func (s *sftpFS) SetModTime(ctx context.Context, p string, t time.Time) error {
 
 	c, err := s.ensureClient(ctx)
 	if err != nil {
+		return err
+	}
+	remote, err := s.verifyRemotePath(c, cleanRel, true)
+	if err != nil {
+		s.dropOnConnErr(err)
 		return err
 	}
 	if err := c.Chtimes(remote, t, t); err != nil {
@@ -698,20 +818,36 @@ func buildHostKeyCallback(ctx context.Context, cfg Config, secrets SecretResolve
 		}, nil
 
 	case "tofu":
-		if strings.TrimSpace(cfg.TOFUFile) == "" {
+		tofuPath := strings.TrimSpace(cfg.TOFUFile)
+		if tofuPath == "" {
 			return nil, fmt.Errorf("%w: tofu_file is required when host_key_verification=tofu", ErrHostKey)
 		}
-		return makeTOFUCallback(cfg.TOFUFile, cfg.TOFUAutoAccept), nil
+		if !filepath.IsAbs(tofuPath) {
+			for _, seg := range strings.Split(filepath.ToSlash(tofuPath), "/") {
+				if seg == ".." {
+					return nil, fmt.Errorf("%w: relative tofu_file must not contain '..' traversal", ErrInvalidPath)
+				}
+			}
+		}
+		return makeTOFUCallback(tofuPath, cfg.TOFUAutoAccept), nil
 
 	default:
 		return nil, fmt.Errorf("%w: unsupported host_key_verification mode %q", ErrHostKey, mode)
 	}
 }
 
+var tofuFileMu sync.Mutex
+
 func makeTOFUCallback(tofuFile string, autoAccept bool) ssh.HostKeyCallback {
 	return func(hostname string, _ net.Addr, key ssh.PublicKey) error {
+		tofuFileMu.Lock()
+		defer tofuFileMu.Unlock()
+
 		fp := ssh.FingerprintSHA256(key)
-		_ = os.MkdirAll(filepath.Dir(tofuFile), 0o750)
+		dir := filepath.Dir(tofuFile)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("%w: create tofu dir: %v", ErrHostKey, err)
+		}
 		data, err := os.ReadFile(tofuFile)
 		if err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
@@ -750,7 +886,7 @@ func makeTOFUCallback(tofuFile string, autoAccept bool) ssh.HostKeyCallback {
 			out.WriteString(trimmed + "\n")
 		}
 		out.WriteString(hostname + " " + statusVal + "\n")
-		if err := os.WriteFile(tofuFile, out.Bytes(), 0o600); err != nil {
+		if err := writeFileAtomic(tofuFile, out.Bytes(), 0o600); err != nil {
 			return fmt.Errorf("%w: persist tofu entry: %v", ErrHostKey, err)
 		}
 		if !autoAccept {
@@ -758,6 +894,41 @@ func makeTOFUCallback(tofuFile string, autoAccept bool) ssh.HostKeyCallback {
 		}
 		return nil
 	}
+}
+
+func writeFileAtomic(target string, data []byte, perm fs.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".tofu-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func mapSFTPErr(err error) error {

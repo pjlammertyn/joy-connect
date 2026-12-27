@@ -10,20 +10,30 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 )
 
 const (
-	SOPVerification                      = "1.2.840.10008.1.1"
-	SOPCTImageStorage                    = "1.2.840.10008.5.1.4.1.1.2"
-	SOPStudyRootFind                     = "1.2.840.10008.5.1.4.1.2.2.1"
-	SOPStudyRootMove                     = "1.2.840.10008.5.1.4.1.2.2.2"
-	SOPStudyRootGet                      = "1.2.840.10008.5.1.4.1.2.2.3"
-	SOPModalityWorklistFind              = "1.2.840.10008.5.1.4.31"
-	SOPStorageCommitmentPushModel        = "1.2.840.10008.1.20.1"
+	DefaultMaxCommandBytes = 64 << 10  // 64 KiB
+	DefaultMaxDatasetBytes = 128 << 20 // 128 MiB
+	DefaultAssocTimeout    = 30 * time.Second
+	DefaultReadTimeout     = 60 * time.Second
+	DefaultWriteTimeout    = 30 * time.Second
+	DefaultIdleTimeout     = 5 * time.Minute
+)
+
+const (
+	SOPVerification                       = "1.2.840.10008.1.1"
+	SOPCTImageStorage                     = "1.2.840.10008.5.1.4.1.1.2"
+	SOPStudyRootFind                      = "1.2.840.10008.5.1.4.1.2.2.1"
+	SOPStudyRootMove                      = "1.2.840.10008.5.1.4.1.2.2.2"
+	SOPStudyRootGet                       = "1.2.840.10008.5.1.4.1.2.2.3"
+	SOPModalityWorklistFind               = "1.2.840.10008.5.1.4.31"
+	SOPStorageCommitmentPushModel         = "1.2.840.10008.1.20.1"
 	SOPStorageCommitmentPushModelInstance = "1.2.840.10008.1.20.1.1"
-	SOPMPPS                              = "1.2.840.10008.3.1.2.3.3"
+	SOPMPPS                               = "1.2.840.10008.3.1.2.3.3"
 
 	TSImplicitVRLE = "1.2.840.10008.1.2"
 	TSExplicitVRLE = "1.2.840.10008.1.2.1"
@@ -51,13 +61,34 @@ type NegotiatedContext struct {
 
 // Association manages an active DICOM PS3.8 Upper Layer session.
 type Association struct {
-	conn      net.Conn
-	CallingAE string
-	CalledAE  string
-	MaxPDU    uint32
-	Contexts  map[uint8]NegotiatedContext
-	Roles     map[string]RoleSelectionSpec
-	writeMu   sync.Mutex
+	conn            net.Conn
+	CallingAE       string
+	CalledAE        string
+	MaxPDU          uint32
+	Contexts        map[uint8]NegotiatedContext
+	Roles           map[string]RoleSelectionSpec
+	MaxCommandBytes int
+	MaxDatasetBytes int
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
+	IdleTimeout     time.Duration
+	writeMu         sync.Mutex
+}
+
+func effectiveDeadline(ctx context.Context, fallback time.Duration) time.Time {
+	now := time.Now()
+	dl := now.Add(fallback)
+	if fallback <= 0 {
+		dl = time.Time{}
+	}
+	if ctx != nil {
+		if ctxDL, ok := ctx.Deadline(); ok {
+			if dl.IsZero() || ctxDL.Before(dl) {
+				dl = ctxDL
+			}
+		}
+	}
+	return dl
 }
 
 // DialFunc dials a transport connection for an outbound DICOM association.
@@ -102,6 +133,9 @@ func AssociateWithRoles(ctx context.Context, dialFn DialFunc, addr, callingAE, c
 			MaxPDULength:   maxPDU,
 		},
 	}
+	_ = conn.SetDeadline(effectiveDeadline(ctx, DefaultAssocTimeout))
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+
 	if err := WritePDU(conn, req); err != nil {
 		_ = conn.Close()
 		return nil, errs.Wrap(errs.KindBusy, "dicom.assoc_write_failed", "send A-ASSOCIATE-RQ", err)
@@ -158,10 +192,13 @@ func AssociateWithRoles(ctx context.Context, dialFn DialFunc, addr, callingAE, c
 }
 
 // Accept reads A-ASSOCIATE-RQ from conn, negotiates presentation contexts, and sends A-ASSOCIATE-AC or A-ASSOCIATE-RJ.
-func Accept(_ context.Context, conn net.Conn, allowedCalledAEs []string, supported map[string][]string, maxPDU uint32) (*Association, error) {
+func Accept(ctx context.Context, conn net.Conn, allowedCalledAEs []string, supported map[string][]string, maxPDU uint32) (*Association, error) {
 	if maxPDU == 0 {
 		maxPDU = DefaultMaxPDU
 	}
+	_ = conn.SetDeadline(effectiveDeadline(ctx, DefaultAssocTimeout))
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+
 	pdu, err := ReadPDU(conn, MaxAllowedPDULen)
 	if err != nil {
 		return nil, err
@@ -171,6 +208,14 @@ func Accept(_ context.Context, conn net.Conn, allowedCalledAEs []string, support
 		return nil, errs.New(errs.KindValidation, "dicom.expected_associate_rq", "expected A-ASSOCIATE-RQ")
 	}
 	rq := pdu.Associate
+	if err := ValidateAETitle(rq.CalledAE); err != nil {
+		_ = WritePDU(conn, PDU{Type: PDUTypeAssociateRJ, Reject: &RejectPDU{Result: 1, Source: 1, Reason: 7}})
+		return nil, err
+	}
+	if err := ValidateAETitle(rq.CallingAE); err != nil {
+		_ = WritePDU(conn, PDU{Type: PDUTypeAssociateRJ, Reject: &RejectPDU{Result: 1, Source: 1, Reason: 3}})
+		return nil, err
+	}
 	if len(allowedCalledAEs) > 0 && !slices.Contains(allowedCalledAEs, rq.CalledAE) {
 		_ = WritePDU(conn, PDU{Type: PDUTypeAssociateRJ, Reject: &RejectPDU{Result: 1, Source: 1, Reason: 7}})
 		return nil, errs.New(errs.KindForbidden, "dicom.unknown_called_ae", fmt.Sprintf("called AE %q rejected", rq.CalledAE))
@@ -273,6 +318,12 @@ func (a *Association) SendPData(pcID uint8, isCommand bool, data []byte) error {
 	}
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
+	wt := a.WriteTimeout
+	if wt <= 0 {
+		wt = DefaultWriteTimeout
+	}
+	_ = a.conn.SetWriteDeadline(time.Now().Add(wt))
+	defer func() { _ = a.conn.SetWriteDeadline(time.Time{}) }()
 
 	if len(data) == 0 {
 		return WritePDU(a.conn, PDU{
@@ -304,12 +355,55 @@ func (a *Association) SendPData(pcID uint8, isCommand bool, data []byte) error {
 
 // ReceiveMessage reassembles fragments until a PDV with IsLast=true arrives, returning (pcID, isCommand, bytes).
 func (a *Association) ReceiveMessage() (uint8, bool, []byte, error) {
+	return a.ReceiveMessageContext(context.Background())
+}
+
+// ReceiveMessageContext reassembles fragments enforcing command/dataset byte caps,
+// PDV consistency, unknown PDU rejection, and ctx/idle/read deadlines.
+func (a *Association) ReceiveMessageContext(ctx context.Context) (uint8, bool, []byte, error) {
+	maxCmd := a.MaxCommandBytes
+	if maxCmd <= 0 {
+		maxCmd = DefaultMaxCommandBytes
+	}
+	maxDS := a.MaxDatasetBytes
+	if maxDS <= 0 {
+		maxDS = DefaultMaxDatasetBytes
+	}
+	idleTO := a.IdleTimeout
+	if idleTO <= 0 {
+		idleTO = DefaultIdleTimeout
+	}
+	readTO := a.ReadTimeout
+	if readTO <= 0 {
+		readTO = DefaultReadTimeout
+	}
+
+	defer func() { _ = a.conn.SetReadDeadline(time.Time{}) }()
+
 	var buf bytes.Buffer
 	var pcID uint8
 	var isCommand bool
 	started := false
+	var msgDeadline time.Time
 
 	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, false, nil, err
+			}
+		}
+		if !started {
+			_ = a.conn.SetReadDeadline(effectiveDeadline(ctx, idleTO))
+		} else {
+			dl := msgDeadline
+			if ctx != nil {
+				if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+					dl = ctxDL
+				}
+			}
+			_ = a.conn.SetReadDeadline(dl)
+		}
+
 		pdu, err := ReadPDU(a.conn, MaxAllowedPDULen)
 		if err != nil {
 			return 0, false, nil, err
@@ -328,12 +422,24 @@ func (a *Association) ReceiveMessage() (uint8, bool, []byte, error) {
 					pcID = pdv.ContextID
 					isCommand = pdv.IsCommand
 					started = true
+					msgDeadline = time.Now().Add(readTO)
+				} else if pdv.ContextID != pcID || pdv.IsCommand != isCommand {
+					return 0, false, nil, errs.New(errs.KindValidation, "dicom.pdv_mismatch", "PDV ContextID or IsCommand changed mid-message")
+				}
+				limit := maxDS
+				if isCommand {
+					limit = maxCmd
+				}
+				if len(pdv.Data) > limit || buf.Len() > limit-len(pdv.Data) {
+					return 0, false, nil, errs.New(errs.KindPayloadTooLarge, "dicom.message_too_large", fmt.Sprintf("DIMSE message exceeds limit (%d bytes)", limit))
 				}
 				buf.Write(pdv.Data)
 				if pdv.IsLast {
 					return pcID, isCommand, buf.Bytes(), nil
 				}
 			}
+		default:
+			return 0, false, nil, errs.New(errs.KindValidation, "dicom.unexpected_pdu", fmt.Sprintf("unexpected PDU type 0x%02X during data transfer", pdu.Type))
 		}
 	}
 }
@@ -358,6 +464,7 @@ func (a *Association) Abort(reason byte) error {
 		return nil
 	}
 	a.writeMu.Lock()
+	_ = a.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_ = WritePDU(a.conn, PDU{Type: PDUTypeAbort, Abort: &AbortPDU{Source: 0, Reason: reason}})
 	a.writeMu.Unlock()
 	return a.conn.Close()

@@ -279,19 +279,40 @@ func sanitizeMap(m map[string]any) map[string]any {
 			out[k] = logging.RedactedValue
 			continue
 		}
-		switch tv := v.(type) {
-		case map[string]any:
-			out[k] = sanitizeMap(tv)
-		default:
-			out[k] = tv
-		}
+		out[k] = sanitizeValue(v)
 	}
 	return out
 }
 
+func sanitizeValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return sanitizeMap(tv)
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = sanitizeValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = sanitizeMap(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func isForbiddenAuditKey(k string) bool {
 	lk := strings.ToLower(k)
-	for _, needle := range []string{"password", "secret", "token", "payload", "raw", "content", "authorization", "cookie", "private_key", "master_key"} {
+	for _, needle := range []string{
+		"password", "passwd", "passphrase", "secret", "token", "payload", "raw",
+		"content", "authorization", "cookie", "private_key", "privatekey",
+		"master_key", "api_key", "apikey", "access_key", "signing_key",
+		"credential", "csrf", "session_id", "recovery_code", "totp",
+	} {
 		if strings.Contains(lk, needle) {
 			return true
 		}

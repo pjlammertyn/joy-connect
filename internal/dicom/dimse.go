@@ -19,17 +19,17 @@ import (
 )
 
 const (
-	CmdCStoreRQ  uint16 = 0x0001
-	CmdCStoreRSP uint16 = 0x8001
-	CmdCGetRQ    uint16 = 0x0010
-	CmdCGetRSP   uint16 = 0x8010
-	CmdCFindRQ   uint16 = 0x0020
-	CmdCFindRSP  uint16 = 0x8020
-	CmdCMoveRQ   uint16 = 0x0021
-	CmdCMoveRSP  uint16 = 0x8021
-	CmdCEchoRQ      uint16 = 0x0030
-	CmdCEchoRSP     uint16 = 0x8030
-	CmdCCancelRQ    uint16 = 0x0FFF
+	CmdCStoreRQ        uint16 = 0x0001
+	CmdCStoreRSP       uint16 = 0x8001
+	CmdCGetRQ          uint16 = 0x0010
+	CmdCGetRSP         uint16 = 0x8010
+	CmdCFindRQ         uint16 = 0x0020
+	CmdCFindRSP        uint16 = 0x8020
+	CmdCMoveRQ         uint16 = 0x0021
+	CmdCMoveRSP        uint16 = 0x8021
+	CmdCEchoRQ         uint16 = 0x0030
+	CmdCEchoRSP        uint16 = 0x8030
+	CmdCCancelRQ       uint16 = 0x0FFF
 	CmdNEventReportRQ  uint16 = 0x0100
 	CmdNEventReportRSP uint16 = 0x8100
 	CmdNGetRQ          uint16 = 0x0110
@@ -57,6 +57,7 @@ const (
 	StatusNoSuchSOPInstance     uint16 = 0x0112
 	StatusNoSuchEventType       uint16 = 0x0113
 	StatusMissingAttribute      uint16 = 0x0120
+	StatusSOPClassNotSupported  uint16 = 0x0122
 	StatusNoSuchActionType      uint16 = 0x0123
 )
 
@@ -137,13 +138,14 @@ func EncodeCommand(cmd Command) []byte {
 // DecodeCommand parses Group 0000 Implicit VR LE bytes into Command.
 func DecodeCommand(raw []byte) (Command, error) {
 	var c Command
-	pos := 0
-	for pos+8 <= len(raw) {
+	pos := uint64(0)
+	total := uint64(len(raw))
+	for total-pos >= 8 {
 		grp := binary.LittleEndian.Uint16(raw[pos : pos+2])
 		elem := binary.LittleEndian.Uint16(raw[pos+2 : pos+4])
-		vlen := int(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
+		vlen := uint64(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
 		pos += 8
-		if pos+vlen > len(raw) {
+		if vlen > total-pos {
 			return c, fmt.Errorf("truncated DIMSE command tag (%04X,%04X)", grp, elem)
 		}
 		val := raw[pos : pos+vlen]
@@ -510,7 +512,7 @@ type Handlers struct {
 // ServeDIMSE serves DIMSE-C requests on assoc until A-RELEASE or EOF.
 func ServeDIMSE(ctx context.Context, assoc *Association, h Handlers) error {
 	for {
-		pcID, _, cmdBytes, err := assoc.ReceiveMessage()
+		pcID, _, cmdBytes, err := assoc.ReceiveMessageContext(ctx)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errs.HasKind(err, errs.KindNotFound) {
 				return nil
@@ -523,10 +525,28 @@ func ServeDIMSE(ctx context.Context, assoc *Association, h Handlers) error {
 		}
 		var ds []byte
 		if cmd.DataSetType != DataSetAbsent {
-			_, _, ds, err = assoc.ReceiveMessage()
+			_, _, ds, err = assoc.ReceiveMessageContext(ctx)
 			if err != nil {
 				return err
 			}
+		}
+
+		nc, ctxOK := assoc.Contexts[pcID]
+		if !ctxOK {
+			return errs.New(errs.KindForbidden, "dicom.unnegotiated_context", fmt.Sprintf("presentation context %d was not negotiated", pcID))
+		}
+		if sopClass := commandSOPClass(cmd); cmd.CommandField != CmdCCancelRQ && sopClass != "" && nc.AbstractSyntax != "" && sopClass != nc.AbstractSyntax {
+			if rspField := responseCommandField(cmd.CommandField); rspField != 0 {
+				_ = assoc.SendPData(pcID, true, EncodeCommand(Command{
+					AffectedSOPClassUID:       sopClass,
+					CommandField:              rspField,
+					MessageIDBeingRespondedTo: cmd.MessageID,
+					DataSetType:               DataSetAbsent,
+					Status:                    StatusSOPClassNotSupported,
+					AffectedSOPInstanceUID:    cmd.AffectedSOPInstanceUID,
+				}))
+			}
+			continue
 		}
 
 		switch cmd.CommandField {
@@ -540,15 +560,17 @@ func ServeDIMSE(ctx context.Context, assoc *Association, h Handlers) error {
 			}))
 		case CmdCStoreRQ:
 			var refPtr *blob.Ref
+			st := StatusSuccess
 			if h.Blobs != nil {
 				ref, lease, perr := h.Blobs.Put(ctx, bytes.NewReader(ds), blob.PutOptions{Type: "application/dicom", Owner: "scp"})
-				if perr == nil {
+				if perr != nil {
+					st = StatusProcessingFailure
+				} else {
 					_ = lease
 					refPtr = &ref
 				}
 			}
-			st := StatusSuccess
-			if h.OnStore != nil {
+			if st == StatusSuccess && h.OnStore != nil {
 				if serr := h.OnStore(ctx, assoc.CallingAE, cmd.AffectedSOPClassUID, cmd.AffectedSOPInstanceUID, ds, refPtr); serr != nil {
 					st = StatusFailed
 				}
@@ -649,6 +671,40 @@ func ServeDIMSE(ctx context.Context, assoc *Association, h Handlers) error {
 				return err
 			}
 		}
+	}
+}
+
+func commandSOPClass(cmd Command) string {
+	switch cmd.CommandField {
+	case CmdNActionRQ, CmdNSetRQ, CmdNGetRQ, CmdNDeleteRQ:
+		return cmd.RequestedSOPClassUID
+	default:
+		return cmd.AffectedSOPClassUID
+	}
+}
+
+func responseCommandField(rq uint16) uint16 {
+	switch rq {
+	case CmdCEchoRQ:
+		return CmdCEchoRSP
+	case CmdCStoreRQ:
+		return CmdCStoreRSP
+	case CmdCFindRQ:
+		return CmdCFindRSP
+	case CmdCMoveRQ:
+		return CmdCMoveRSP
+	case CmdCGetRQ:
+		return CmdCGetRSP
+	case CmdNActionRQ:
+		return CmdNActionRSP
+	case CmdNEventReportRQ:
+		return CmdNEventReportRSP
+	case CmdNCreateRQ:
+		return CmdNCreateRSP
+	case CmdNSetRQ:
+		return CmdNSetRSP
+	default:
+		return 0
 	}
 }
 

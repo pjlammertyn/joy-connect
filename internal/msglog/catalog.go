@@ -9,12 +9,38 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
+
+var rePathSegment = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
+func validatePathSegment(label, val string) error {
+	if val == "" || strings.Contains(val, "..") || strings.ContainsAny(val, `/\`+"\x00") || !rePathSegment.MatchString(val) {
+		return errs.New(errs.KindValidation, "invalid_path_segment", fmt.Sprintf("invalid %s %q", label, val))
+	}
+	return nil
+}
+
+func ensureContainedPath(baseDir, targetPath string) (string, error) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", errs.Wrap(errs.KindValidation, "invalid_data_dir", "resolve archive base directory", err)
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return "", errs.Wrap(errs.KindValidation, "invalid_archive_path", "resolve archive target path", err)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errs.New(errs.KindValidation, "path_traversal_blocked", "archive path escapes data directory")
+	}
+	return absTarget, nil
+}
 
 // Catalog manages the SQLite metadata/Bloom/trigram/schema/tombstone index for Parquet files.
 type Catalog struct {
@@ -299,6 +325,11 @@ func (c *Catalog) ListAllFiles(ctx context.Context, flowID string) ([]FileInfo, 
 }
 
 func (c *Catalog) listFiles(ctx context.Context, flowID, stateFilter string) ([]FileInfo, error) {
+	if flowID != "" {
+		if err := validatePathSegment("flow_id", flowID); err != nil {
+			return nil, err
+		}
+	}
 	q := `SELECT file_id, flow_id, file_path, schema_version, min_ts, max_ts, max_completed_ts,
 		row_count, message_count, min_message_id, max_message_id, file_size_bytes, status_mask,
 		has_errors, enc_key_id, content_purged, content_purged_at, state, COALESCE(replaced_by, ''), created_at
@@ -337,7 +368,12 @@ func (c *Catalog) listFiles(ctx context.Context, flowID, stateFilter string) ([]
 		fi.EncKeyID = uint32(encKid)
 		fi.ContentPurged = contentPurged != 0
 		if c.dataDir != "" {
-			fi.AbsPath = filepath.Join(c.dataDir, filepath.FromSlash(fi.Path))
+			cand := filepath.Join(c.dataDir, filepath.FromSlash(fi.Path))
+			contained, cErr := ensureContainedPath(c.dataDir, cand)
+			if cErr != nil {
+				return nil, cErr
+			}
+			fi.AbsPath = contained
 		}
 		out = append(out, fi)
 	}
@@ -540,12 +576,17 @@ func (c *Catalog) RecoverOrphans(ctx context.Context, rdr Reader, trigramStages 
 			return nil
 		}
 		if strings.HasSuffix(d.Name(), ".tmp") {
-			_ = os.Remove(path)
-			removedTmp++
+			if contained, cErr := ensureContainedPath(c.dataDir, path); cErr == nil {
+				_ = os.Remove(contained)
+				removedTmp++
+			}
 			return nil
 		}
 		if !strings.HasSuffix(d.Name(), ".parquet") {
 			return nil
+		}
+		if _, cErr := ensureContainedPath(c.dataDir, path); cErr != nil {
+			return cErr
 		}
 		rel, rErr := filepath.Rel(c.dataDir, path)
 		if rErr != nil {
@@ -560,8 +601,10 @@ func (c *Catalog) RecoverOrphans(ctx context.Context, rdr Reader, trigramStages 
 		}
 		info, msgIDs, inspectErr := InspectParquetFile(ctx, rdr, c.dataDir, relSlash, trigramStages)
 		if inspectErr != nil {
-			_ = os.Remove(path)
-			removedCorrupt++
+			if contained, cErr := ensureContainedPath(c.dataDir, path); cErr == nil {
+				_ = os.Remove(contained)
+				removedCorrupt++
+			}
 			return nil
 		}
 		if regErr := c.RegisterFileAndDeleteLive(ctx, info, msgIDs); regErr != nil {
@@ -581,7 +624,13 @@ func (c *Catalog) RescanFiles(ctx context.Context, rdr Reader, flowID string, tr
 	var infos []FileInfo
 	root := c.dataDir
 	if flowID != "" {
-		cand := filepath.Join(c.dataDir, "flow_id="+flowID)
+		if err := validatePathSegment("flow_id", flowID); err != nil {
+			return 0, err
+		}
+		cand, err := ensureContainedPath(c.dataDir, filepath.Join(c.dataDir, "flow_id="+flowID))
+		if err != nil {
+			return 0, err
+		}
 		if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
 			return 0, nil
 		}
@@ -593,6 +642,9 @@ func (c *Catalog) RescanFiles(ctx context.Context, rdr Reader, flowID string, tr
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".parquet") {
 			return walkErr
+		}
+		if _, cErr := ensureContainedPath(c.dataDir, path); cErr != nil {
+			return cErr
 		}
 		rel, rErr := filepath.Rel(c.dataDir, path)
 		if rErr != nil {

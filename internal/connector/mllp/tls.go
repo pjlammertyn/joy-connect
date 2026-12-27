@@ -231,8 +231,11 @@ func buildServerTLSConfig(cfg ServerTLSConfig, onReject func(reason string)) (*t
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	if clientAuth == tls.RequireAndVerifyClientCert && caPool == nil {
-		return nil, time.Time{}, errors.New("mllp: client_auth=require requires client CA bundle")
+	if (clientAuth == tls.RequireAndVerifyClientCert || clientAuth == tls.VerifyClientCertIfGiven) && caPool == nil {
+		return nil, time.Time{}, errors.New("mllp: client_auth=require/request requires client CA bundle")
+	}
+	if len(cfg.AllowPeers) > 0 && cfg.ClientAuth != ClientAuthRequire {
+		return nil, time.Time{}, errors.New("mllp: allow_peers requires client_auth=require")
 	}
 
 	allow := append([]PeerMatcher(nil), cfg.AllowPeers...)
@@ -244,8 +247,14 @@ func buildServerTLSConfig(cfg ServerTLSConfig, onReject func(reason string)) (*t
 		ClientAuth:   clientAuth,
 		ClientCAs:    caPool,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			if len(allow) == 0 || len(cs.PeerCertificates) == 0 {
+			if len(allow) == 0 {
 				return nil
+			}
+			if len(cs.PeerCertificates) == 0 {
+				if onReject != nil {
+					onReject("allow_peers")
+				}
+				return ErrPeerNotAllowed
 			}
 			if !matchAnyPeer(cs.PeerCertificates[0], allow) {
 				if onReject != nil {
@@ -349,9 +358,13 @@ func BuildClientTLSConfig(cfg ClientTLSConfig, targetHost string) (*tls.Config, 
 	pins := make([]string, 0, len(cfg.PinSHA256))
 	for _, p := range cfg.PinSHA256 {
 		norm := normalizeHexPin(p)
-		if norm != "" {
-			pins = append(pins, norm)
+		if len(norm) != 64 {
+			return nil, fmt.Errorf("mllp: invalid pin_sha256 %q (must be 64 hex characters)", p)
 		}
+		if _, derr := hex.DecodeString(norm); derr != nil {
+			return nil, fmt.Errorf("mllp: invalid pin_sha256 %q: %w", p, derr)
+		}
+		pins = append(pins, norm)
 	}
 
 	tc := &tls.Config{

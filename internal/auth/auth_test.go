@@ -375,17 +375,22 @@ func TestBootstrapLockoutSessionsCSRFAndMFA(t *testing.T) {
 	}
 
 	// Session cap (MaxPerUser=3), app mismatch (403), idle & absolute expiry, cookie flags, CSRF.
+	var newestSess Session
 	for i := 0; i < 4; i++ {
 		h.fc.Advance(2 * time.Second)
-		if _, err := h.svc.Login(ctx, LoginInput{Username: "bob", Password: "Prairie-Viewer-Passphrase-1", App: AppViewer, IP: "10.0.0.2"}); err != nil {
+		lr, err := h.svc.Login(ctx, LoginInput{Username: "bob", Password: "Prairie-Viewer-Passphrase-1", App: AppViewer, IP: "10.0.0.2"})
+		if err != nil {
 			t.Fatal(err)
 		}
+		newestSess = *lr.Session
 	}
 	sessions, err := h.svc.ListSessions(ctx, viewerUser.ID)
 	if err != nil || len(sessions) != 3 {
 		t.Fatalf("expected MaxPerUser=3 cap, got (%d, %v)", len(sessions), err)
 	}
-	newestSess := sessions[0]
+	if sessions[0].ID == newestSess.ID {
+		t.Fatal("ListSessions must return opaque handle ID, never raw cookie session token")
+	}
 	if _, _, err := h.svc.AuthenticateSession(ctx, newestSess.ID, AppDesigner); !errs.HasKind(err, errs.KindForbidden) {
 		t.Fatalf("expected app_mismatch 403, got %v", err)
 	}

@@ -3,6 +3,9 @@
 package api
 
 import (
+	"bytes"
+	"crypto/subtle"
+	"io"
 	"net/http"
 	"net/netip"
 	"reflect"
@@ -54,6 +57,7 @@ type LoginRequest struct {
 }
 
 // LoginResponse reports login state (either MFARequired challenge or active session + CSRF token).
+// SessionID is intentionally never populated in HTTP JSON responses to protect HttpOnly session cookies (C-2).
 type LoginResponse struct {
 	User                   auth.User `json:"user"`
 	SessionID              string    `json:"session_id,omitempty"`
@@ -63,6 +67,11 @@ type LoginResponse struct {
 	Restricted             bool      `json:"restricted,omitempty"`
 	PasswordChangeRequired bool      `json:"password_change_required,omitempty"`
 	Permissions            []string  `json:"permissions,omitempty"`
+}
+
+// ReauthRequest carries an optional current password for sensitive self-service MFA/WebAuthn changes.
+type ReauthRequest struct {
+	CurrentPassword string `json:"current_password,omitempty"`
 }
 
 // MeResponse describes the authenticated principal and effective permissions.
@@ -222,10 +231,16 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
 				if ac.Session != nil && deps.Auth != nil {
 					if err := deps.Auth.RevokeSession(r.Context(), ac.Session.ID); err != nil {
 						WriteProblem(w, r, err)
 						return
+					}
+					if deps.SSE != nil {
+						deps.SSE.DropBySession(ac.Session.ID)
 					}
 					http.SetCookie(w, auth.ClearSessionCookie())
 				}
@@ -305,6 +320,9 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(ChangePasswordResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
 				var req ChangePasswordRequest
 				if err := DecodeJSON(r, &req, 64<<10); err != nil {
 					WriteProblem(w, r, err)
@@ -318,6 +336,9 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
+				}
+				if deps.SSE != nil {
+					deps.SSE.DropByPrincipal(ac.Principal.ID)
 				}
 				resp := ChangePasswordResponse{}
 				if rot != nil {
@@ -339,19 +360,26 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(SessionsListResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
 				sessions, err := deps.Auth.ListSessions(r.Context(), ac.Principal.ID)
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
 				}
-				curID := ""
+				curHandle := ""
 				if ac.Session != nil {
-					curID = ac.Session.ID
+					curHandle = ac.Session.HandleID
 				}
 				items := make([]SessionView, 0, len(sessions))
 				for _, s := range sessions {
+					handle := s.HandleID
+					if handle == "" {
+						handle = s.ID
+					}
 					items = append(items, SessionView{
-						ID:           s.ID,
+						ID:           handle,
 						App:          s.App,
 						AuthMethod:   s.AuthMethod,
 						MFASatisfied: s.MFASatisfied,
@@ -361,7 +389,7 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 						CreatedAt:    s.CreatedAt,
 						LastSeenAt:   s.LastSeenAt,
 						ExpiresAt:    s.ExpiresAt,
-						Current:      s.ID == curID,
+						Current:      curHandle != "" && handle == curHandle,
 					})
 				}
 				WriteJSON(w, http.StatusOK, SessionsListResponse{Items: items})
@@ -380,22 +408,25 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
-				targetID := r.PathValue("id")
-				sess, err := deps.Auth.GetSession(r.Context(), targetID)
-				if err != nil {
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
+				targetHandle := r.PathValue("id")
+				if _, err := deps.Auth.GetSessionByHandle(r.Context(), ac.Principal.ID, targetHandle); err != nil {
 					WriteProblem(w, r, err)
 					return
 				}
-				if sess.UserID != ac.Principal.ID {
-					WriteProblem(w, r, errs.New(errs.KindNotFound, "session_not_found", "session not found"))
-					return
-				}
-				if err := deps.Auth.RevokeSession(r.Context(), targetID); err != nil {
+				if err := deps.Auth.RevokeSessionByHandle(r.Context(), ac.Principal.ID, targetHandle); err != nil {
 					WriteProblem(w, r, err)
 					return
 				}
-				if ac.Session != nil && ac.Session.ID == targetID {
+				if ac.Session != nil && (ac.Session.HandleID == targetHandle || ac.Session.ID == targetHandle) {
+					if deps.SSE != nil {
+						deps.SSE.DropBySession(ac.Session.ID)
+					}
 					http.SetCookie(w, auth.ClearSessionCookie())
+				} else if deps.SSE != nil {
+					deps.SSE.DropByPrincipal(ac.Principal.ID)
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}),
@@ -414,6 +445,15 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(TOTPEnrollResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
+				if u, err := deps.Auth.GetUser(r.Context(), ac.Principal.ID); err == nil && u.MFAEnabled {
+					if err := requireReauthOrStepUp(r, deps.Auth, ac); err != nil {
+						WriteProblem(w, r, err)
+						return
+					}
+				}
 				enr, err := deps.Auth.BeginTOTPEnrollment(r.Context(), ac.Principal.ID, deps.TOTPIssuer)
 				if err != nil {
 					WriteProblem(w, r, err)
@@ -440,6 +480,9 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(RecoveryCodesResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
 				var req TOTPConfirmRequest
 				if err := DecodeJSON(r, &req, 16<<10); err != nil {
 					WriteProblem(w, r, err)
@@ -475,6 +518,13 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusNoContent: nil},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
+				if err := requireReauthOrStepUp(r, deps.Auth, ac); err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
 				if err := deps.Auth.DisableTOTP(r.Context(), ac.Principal.ID); err != nil {
 					WriteProblem(w, r, err)
 					return
@@ -495,6 +545,15 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(RecoveryCodesResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
+				if !requireSessionAuth(w, r, ac) {
+					return
+				}
+				if u, err := deps.Auth.GetUser(r.Context(), ac.Principal.ID); err == nil && u.MFAEnabled {
+					if err := requireReauthOrStepUp(r, deps.Auth, ac); err != nil {
+						WriteProblem(w, r, err)
+						return
+					}
+				}
 				codes, err := deps.Auth.RegenerateRecoveryCodes(r.Context(), ac.Principal.ID)
 				if err != nil {
 					WriteProblem(w, r, err)
@@ -533,7 +592,6 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Summary:     "Create an API token scoped to a subset of caller's permissions",
 			Tags:        []string{"me", "tokens"},
 			Permission:  authz.PermTokenOwn,
-			Idempotent:  true,
 			Audit:       AuditSyncFailClosed,
 			AuditAction: "token.create_own",
 			RateClass:   RateDefault,
@@ -551,13 +609,14 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 					WriteProblem(w, r, err)
 					return
 				}
+				neverOK := req.NeverOK && deps.Authz != nil && deps.Authz.HoldsPermission(ac.Principal, authz.PermTokenAny)
 				res, err := deps.Auth.CreateAPIToken(r.Context(), auth.CreateTokenInput{
 					UserID:    ac.Principal.ID,
 					Name:      req.Name,
 					Scopes:    scopes,
 					IPAllow:   req.IPAllow,
 					TTLDays:   req.TTLDays,
-					NeverOK:   req.NeverOK,
+					NeverOK:   neverOK,
 					CreatedBy: ac.Principal.ID,
 				})
 				if err != nil {
@@ -593,6 +652,9 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 				if err := deps.Auth.RevokeAPIToken(r.Context(), tokID, ac.Principal.ID); err != nil {
 					WriteProblem(w, r, err)
 					return
+				}
+				if deps.SSE != nil {
+					deps.SSE.DropByToken(tokID)
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}),
@@ -668,7 +730,6 @@ func makeLoginHandler(deps AuthRouteDeps, trusted []netip.Prefix) http.Handler {
 		}
 		if res.Session != nil {
 			http.SetCookie(w, auth.BuildSessionCookie(res.Session.ID, sessionCookieMaxAge(*res.Session, deps.Clock)))
-			resp.SessionID = res.Session.ID
 			resp.CSRFToken = res.Session.CSRFToken
 			resp.App = res.Session.App
 			resp.Restricted = res.Session.Restricted
@@ -687,22 +748,66 @@ func resolveRequestApp(r *http.Request, deps AuthRouteDeps) string {
 }
 
 func resolveRequestAppFromTLS(r *http.Request, trustedCNs []string, fallbackApp string) string {
-	if r != nil && r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0 {
-		cn := r.TLS.VerifiedChains[0][0].Subject.CommonName
-		if len(trustedCNs) > 0 && !stringSliceContains(trustedCNs, cn) {
-			return "untrusted"
-		}
-		switch cn {
-		case "joy-connect-viewer":
-			return auth.AppViewer
-		case "joy-connect-designer":
-			return auth.AppDesigner
-		}
+	hasChain := r != nil && r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0
+	if !hasChain {
 		if len(trustedCNs) > 0 {
 			return "untrusted"
 		}
+		return fallbackApp
+	}
+	cn := r.TLS.VerifiedChains[0][0].Subject.CommonName
+	if len(trustedCNs) > 0 && !stringSliceContains(trustedCNs, cn) {
+		return "untrusted"
+	}
+	switch cn {
+	case "joy-connect-viewer":
+		return auth.AppViewer
+	case "joy-connect-designer":
+		return auth.AppDesigner
+	}
+	if len(trustedCNs) > 0 {
+		return "untrusted"
 	}
 	return fallbackApp
+}
+
+func requireSessionAuth(w http.ResponseWriter, r *http.Request, ac AuthContext) bool {
+	if ac.AuthMethod != "session" {
+		WriteProblem(w, r, errs.New(errs.KindForbidden, "session_auth_required", "interactive cookie session is required for this endpoint"))
+		return false
+	}
+	return true
+}
+
+func requireReauthOrStepUp(r *http.Request, authSvc *auth.Service, ac AuthContext) error {
+	if authSvc == nil {
+		return errs.New(errs.KindInternal, "missing_auth_service", "auth service is not configured")
+	}
+	if ac.Session != nil && authSvc.HasFreshStepUp(ac.Session) {
+		return nil
+	}
+	pw := strings.TrimSpace(r.Header.Get("X-Current-Password"))
+	if pw == "" && r.Body != nil && r.ContentLength != 0 {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+		if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var reauth ReauthRequest
+			if DecodeJSONBytes(raw, &reauth) == nil {
+				pw = reauth.CurrentPassword
+			}
+		}
+	}
+	if pw != "" {
+		ok, err := authSvc.VerifyCurrentPassword(r.Context(), ac.Principal.ID, pw)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+		return errs.New(errs.KindUnauthenticated, "invalid_credentials", "current password is incorrect")
+	}
+	return errs.New(errs.KindForbidden, "reauth_required", "current password or fresh MFA step-up is required")
 }
 
 func sessionCookieMaxAge(sess auth.Session, clk clock.Clock) time.Duration {
@@ -760,7 +865,33 @@ func stringSliceContains(items []string, target string) bool {
 	return false
 }
 
-const oidcStateCookieName = "joy_oidc_state"
+const oidcStateCookieName = "__Host-joy_oidc_state"
+
+func clearOIDCStateCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+}
+
+func recordOIDCAudit(r *http.Request, deps AuthRouteDeps, trusted []netip.Prefix, outcome audit.Outcome, reason string) {
+	if deps.Audit == nil {
+		return
+	}
+	_, _ = deps.Audit.RecordSync(r.Context(), audit.NewAuthEvent(
+		"user", "unknown", "unknown",
+		extractClientIP(r, trusted),
+		"",
+		"auth.oidc.callback",
+		outcome,
+		map[string]any{"reason": reason},
+	))
+}
 
 func makeOIDCLoginHandler(deps AuthRouteDeps) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -784,8 +915,9 @@ func makeOIDCLoginHandler(deps AuthRouteDeps) http.Handler {
 			return
 		}
 		app := resolveRequestApp(r, deps)
-		if qApp := strings.TrimSpace(r.URL.Query().Get("app")); qApp == auth.AppDesigner || qApp == auth.AppViewer {
-			app = qApp
+		if app == "untrusted" {
+			WriteProblem(w, r, errs.New(errs.KindForbidden, "untrusted_bff", "client certificate is not trusted for OIDC login"))
+			return
 		}
 		now := time.Now().UTC()
 		if deps.Clock != nil {
@@ -807,6 +939,7 @@ func makeOIDCLoginHandler(deps AuthRouteDeps) http.Handler {
 			Value:    sealed,
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   true,
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   600,
 		})
@@ -827,6 +960,8 @@ func makeOIDCCallbackHandler(deps AuthRouteDeps, trusted []netip.Prefix) http.Ha
 		}
 		ck, err := r.Cookie(oidcStateCookieName)
 		if err != nil {
+			clearOIDCStateCookie(w)
+			recordOIDCAudit(r, deps, trusted, audit.OutcomeDenied, "missing_oidc_state")
 			WriteProblem(w, r, errs.New(errs.KindUnauthenticated, "missing_oidc_state", "missing OIDC login state cookie"))
 			return
 		}
@@ -836,35 +971,46 @@ func makeOIDCCallbackHandler(deps AuthRouteDeps, trusted []netip.Prefix) http.Ha
 		}
 		payload, err := auth.OpenOIDCStateCookie(deps.KeyRing, ck.Value, now)
 		if err != nil {
+			clearOIDCStateCookie(w)
+			recordOIDCAudit(r, deps, trusted, audit.OutcomeDenied, "invalid_oidc_state")
 			WriteProblem(w, r, err)
 			return
 		}
-		if qState := strings.TrimSpace(r.URL.Query().Get("state")); qState == "" || qState != payload.State {
+		qState := strings.TrimSpace(r.URL.Query().Get("state"))
+		if qState == "" || subtle.ConstantTimeCompare([]byte(qState), []byte(payload.State)) != 1 {
+			clearOIDCStateCookie(w)
+			recordOIDCAudit(r, deps, trusted, audit.OutcomeDenied, "oidc_state_mismatch")
 			WriteProblem(w, r, errs.New(errs.KindUnauthenticated, "oidc_state_mismatch", "OIDC state mismatch"))
 			return
+		}
+		if len(deps.TrustedBFFCerts) > 0 {
+			reqApp := resolveRequestApp(r, deps)
+			if payload.App != reqApp {
+				clearOIDCStateCookie(w)
+				recordOIDCAudit(r, deps, trusted, audit.OutcomeDenied, "oidc_app_mismatch")
+				WriteProblem(w, r, errs.New(errs.KindForbidden, "oidc_app_mismatch", "OIDC login app does not match client certificate"))
+				return
+			}
 		}
 		code := strings.TrimSpace(r.URL.Query().Get("code"))
 		extID, err := deps.OIDC.AuthenticateCallback(r.Context(), code, payload.CodeVerifier, payload.Nonce)
 		if err != nil {
+			clearOIDCStateCookie(w)
+			recordOIDCAudit(r, deps, trusted, audit.OutcomeDenied, "oidc_authenticate_failed")
 			WriteProblem(w, r, err)
 			return
 		}
 		res, err := deps.Auth.LoginExternal(r.Context(), extID, payload.App, extractClientIP(r, trusted), r.UserAgent(), deps.OIDCConfig.JIT, deps.OIDCConfig.DefaultRoles)
 		if err != nil {
+			clearOIDCStateCookie(w)
+			recordOIDCAudit(r, deps, trusted, audit.OutcomeDenied, "oidc_login_failed")
 			WriteProblem(w, r, err)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     oidcStateCookieName,
-			Value:    "",
-			Path:     "/",
-			HttpOnly: true,
-			MaxAge:   -1,
-		})
+		clearOIDCStateCookie(w)
 		resp := LoginResponse{User: res.User}
 		if res.Session != nil {
 			http.SetCookie(w, auth.BuildSessionCookie(res.Session.ID, sessionCookieMaxAge(*res.Session, deps.Clock)))
-			resp.SessionID = res.Session.ID
 			resp.CSRFToken = res.Session.CSRFToken
 			resp.App = res.Session.App
 			resp.Restricted = res.Session.Restricted

@@ -88,6 +88,7 @@ type WireRunRequest struct {
 	ResponseMap   map[string]string            `json:"response_map,omitempty"`
 	ConfigMap     map[string]any               `json:"config_map,omitempty"`
 	DisableGlobal bool                         `json:"disable_global_map,omitempty"`
+	DryRun        bool                         `json:"dry_run,omitempty"`
 	MetaSchema    MetadataSchema               `json:"metadata_schema,omitempty"`
 }
 
@@ -217,6 +218,7 @@ func buildWireRunRequest(e *Engine, lim Limits, in Input, src Source, dbg *Debug
 		ResponseMap:   in.ResponseMap,
 		ConfigMap:     in.ConfigMap,
 		DisableGlobal: in.DisableGlobalMap,
+		DryRun:        in.DryRun,
 		MetaSchema:    in.MetadataSchema,
 	}
 	if dbg != nil && dbg.Controller != nil {

@@ -312,19 +312,35 @@ func TestEngineCLIOperationsMigrateUserSecretsAuditBackupAndServe(t *testing.T) 
 	}
 	_ = cpDB.Close()
 
+	curActive := curRing.Active()
+	oldKeyHex := hex.EncodeToString(curActive.Key[:])
 	newKeyBytes := make([]byte, 32)
 	_, _ = rand.Read(newKeyBytes)
 	newKeyHex := hex.EncodeToString(newKeyBytes)
+	newKeyRingJSON := `{"active":2,"keys":{"1":"` + oldKeyHex + `","2":"` + newKeyHex + `"}}`
 	if code, _, _ := runCLI("secrets"); code != 2 {
 		t.Fatalf("secrets empty exit = %d, want 2", code)
 	}
 	if code, _, _ := runCLI("secrets", "rekey", "--config", cfgPath); code != 2 {
 		t.Fatalf("secrets rekey without new key exit = %d, want 2", code)
 	}
+	// Raw single key colliding on key id 1 must be rejected cleanly with actionable guidance.
+	rawCollideOpts := opts
+	rawCollideOpts.lookupEnv = func(k string) (string, bool) {
+		if k == "JC_NEW_KEY" {
+			return newKeyHex, true
+		}
+		return os.LookupEnv(k)
+	}
+	var colOut, colErr bytes.Buffer
+	if code := runWithOptions([]string{"secrets", "rekey", "--config", cfgPath, "--new-key-env", "JC_NEW_KEY"}, &colOut, &colErr, rawCollideOpts); code != 1 || !strings.Contains(colErr.String(), "keyring JSON") {
+		t.Fatalf("expected colliding raw key rekey to fail with keyring JSON guidance, got code=%d err=%q", code, colErr.String())
+	}
+
 	rekeyOpts := opts
 	rekeyOpts.lookupEnv = func(k string) (string, bool) {
 		if k == "JC_NEW_KEY" {
-			return newKeyHex, true
+			return newKeyRingJSON, true
 		}
 		return os.LookupEnv(k)
 	}
@@ -333,8 +349,8 @@ func TestEngineCLIOperationsMigrateUserSecretsAuditBackupAndServe(t *testing.T) 
 		t.Fatalf("secrets rekey failed: code=%d out=%q err=%q", code, rekOut.String(), rekErr.String())
 	}
 
-	// Replace master.key with rekeyed new key so subsequent secret operations succeed
-	if err := os.WriteFile(mkPath, []byte(newKeyHex), 0o600); err != nil {
+	// Replace master.key with rotated keyring JSON so subsequent secret operations decrypt key 2 and retained key 1.
+	if err := os.WriteFile(mkPath, []byte(newKeyRingJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -445,7 +461,8 @@ func TestEngineCLIOperationsMigrateUserSecretsAuditBackupAndServe(t *testing.T) 
 	newKeyFile2 := filepath.Join(t.TempDir(), "new2.key")
 	key2Bytes := make([]byte, 32)
 	_, _ = rand.Read(key2Bytes)
-	if err := os.WriteFile(newKeyFile2, []byte(hex.EncodeToString(key2Bytes)), 0o600); err != nil {
+	key2RingJSON := `{"active":3,"keys":{"2":"` + newKeyHex + `","3":"` + hex.EncodeToString(key2Bytes) + `"}}`
+	if err := os.WriteFile(newKeyFile2, []byte(key2RingJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if code, out, errStr := runCLI("secrets", "rekey", "--config", cfgPath, "--new-key-file", newKeyFile2); code != 0 || !strings.Contains(out, "rekeyed 1 secrets") {

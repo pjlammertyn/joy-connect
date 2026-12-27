@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -44,6 +45,7 @@ type ClientOptions struct {
 	MaxDecompressRatio int64
 	Transport          http.RoundTripper
 	Clock              clock.Clock
+	UseEnvProxy        bool // explicitly opt in to http.ProxyFromEnvironment
 }
 
 // Response captures an HTTP status, redacted headers, and bounded decoded body.
@@ -100,8 +102,12 @@ func NewClient(opts ClientOptions) *Client {
 		if tlsCfg.MinVersion == 0 {
 			tlsCfg.MinVersion = tls.VersionTLS12
 		}
+		var proxyFn func(*http.Request) (*url.URL, error)
+		if opts.UseEnvProxy {
+			proxyFn = http.ProxyFromEnvironment
+		}
 		tr = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 proxyFn,
 			DialContext:           opts.Egress.DialContext,
 			TLSClientConfig:       tlsCfg,
 			MaxIdleConns:          100,
@@ -117,6 +123,7 @@ func NewClient(opts ClientOptions) *Client {
 		Timeout:   timeout,
 		Transport: tr,
 	}
+	authHeaderName := strings.TrimSpace(opts.Auth.Name)
 	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if maxRedirs < 0 || len(via) >= maxRedirs {
 			return errs.New(errs.KindValidation, "httpx.too_many_redirects", fmt.Sprintf("exceeded max redirects (%d)", maxRedirs))
@@ -124,10 +131,7 @@ func NewClient(opts ClientOptions) *Client {
 		if _, err := opts.Egress.ValidateURL(req.URL.String()); err != nil {
 			return err
 		}
-		if len(via) > 0 && !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
-			req.Header.Del("Authorization")
-			req.Header.Del("Cookie")
-		}
+		stripRedirectCredentials(req, via, authHeaderName)
 		return nil
 	}
 
@@ -152,6 +156,61 @@ func NewClient(opts ClientOptions) *Client {
 
 // HTTPClient exposes the underlying configured *http.Client.
 func (c *Client) HTTPClient() *http.Client { return c.http }
+
+// CloneUnauthenticated returns a Client clone preserving EgressPolicy, TLS, transport,
+// timeouts, and size limits, but configured with AuthNone so credentials are never sent.
+func (c *Client) CloneUnauthenticated() *Client {
+	if c == nil {
+		return nil
+	}
+	opts := c.opts
+	opts.Auth = AuthConfig{Type: AuthNone, Clock: c.clk}
+	return &Client{
+		opts:      opts,
+		http:      c.http,
+		auth:      NewAuthenticator(opts.Auth),
+		clk:       c.clk,
+		maxResp:   c.maxResp,
+		maxRatio:  c.maxRatio,
+		maxRedirs: c.maxRedirs,
+	}
+}
+
+func stripRedirectCredentials(req *http.Request, via []*http.Request, extraHeaderName string) {
+	if req == nil || req.URL == nil || len(via) == 0 {
+		return
+	}
+	strip := false
+	reqScheme := strings.ToLower(req.URL.Scheme)
+	reqHost := strings.ToLower(strings.TrimSuffix(req.URL.Hostname(), "."))
+	reqPort, reqPortErr := effectivePort(req.URL, reqScheme)
+	for _, prev := range via {
+		if prev == nil || prev.URL == nil {
+			continue
+		}
+		prevScheme := strings.ToLower(prev.URL.Scheme)
+		prevHost := strings.ToLower(strings.TrimSuffix(prev.URL.Hostname(), "."))
+		prevPort, prevPortErr := effectivePort(prev.URL, prevScheme)
+		if !strings.EqualFold(prevHost, reqHost) || prevPortErr != nil || reqPortErr != nil || prevPort != reqPort {
+			strip = true
+			break
+		}
+		if prevScheme == "https" && reqScheme != "https" {
+			strip = true
+			break
+		}
+	}
+	if !strip {
+		return
+	}
+	req.Header.Del("Authorization")
+	req.Header.Del("Proxy-Authorization")
+	req.Header.Del("Cookie")
+	req.Header.Del("X-Api-Key")
+	if extraHeaderName != "" {
+		req.Header.Del(extraHeaderName)
+	}
+}
 
 // Do executes method against rawURL with optional headers and body, applying egress/auth/decompression guards.
 func (c *Client) Do(ctx context.Context, method, rawURL string, headers map[string]string, body []byte) (*Response, error) {

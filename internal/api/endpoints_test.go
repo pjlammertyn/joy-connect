@@ -312,7 +312,7 @@ func TestBootstrapLoginSelfServiceMFATokensAndAudit(t *testing.T) {
 	if len(sessList.Items) < 2 {
 		t.Fatalf("expected >= 2 sessions, got %d", len(sessList.Items))
 	}
-	rec = h.doJSON(t, http.MethodDelete, "/api/v1/me/sessions/"+extraSess.ID, nil, cookie, csrf, "", nil)
+	rec = h.doJSON(t, http.MethodDelete, "/api/v1/me/sessions/"+extraSess.HandleID, nil, cookie, csrf, "", nil)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /me/sessions/{id} = %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -339,7 +339,11 @@ func TestBootstrapLoginSelfServiceMFATokensAndAudit(t *testing.T) {
 	if len(rcResp.RecoveryCodes) != 10 {
 		t.Fatalf("expected 10 recovery codes, got %d", len(rcResp.RecoveryCodes))
 	}
-	rec = h.doJSON(t, http.MethodPost, "/api/v1/me/mfa/recovery-codes", nil, cookie, csrf, "", nil)
+	// Regenerating recovery codes without re-auth fails closed (403), succeeds with current password.
+	if recNoAuth := h.doJSON(t, http.MethodPost, "/api/v1/me/mfa/recovery-codes", nil, cookie, csrf, "", nil); recNoAuth.Code != http.StatusForbidden {
+		t.Fatalf("POST /me/mfa/recovery-codes without reauth = %d, want 403", recNoAuth.Code)
+	}
+	rec = h.doJSON(t, http.MethodPost, "/api/v1/me/mfa/recovery-codes", ReauthRequest{CurrentPassword: "SysAdmin-New-Strong-Pass-100!"}, cookie, csrf, "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /me/mfa/recovery-codes = %d", rec.Code)
 	}
@@ -358,7 +362,10 @@ func TestBootstrapLoginSelfServiceMFATokensAndAudit(t *testing.T) {
 		t.Fatal("expected mfa_required=true on MFA-enabled account login without code")
 	}
 
-	rec = h.doJSON(t, http.MethodDelete, "/api/v1/me/mfa/totp", nil, cookie, csrf, "", nil)
+	if recNoAuth := h.doJSON(t, http.MethodDelete, "/api/v1/me/mfa/totp", nil, cookie, csrf, "", nil); recNoAuth.Code != http.StatusForbidden {
+		t.Fatalf("DELETE /me/mfa/totp without reauth = %d, want 403", recNoAuth.Code)
+	}
+	rec = h.doJSON(t, http.MethodDelete, "/api/v1/me/mfa/totp", nil, cookie, csrf, "", map[string]string{"X-Current-Password": "SysAdmin-New-Strong-Pass-100!"})
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /me/mfa/totp = %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -1275,8 +1282,11 @@ func TestAuditAndSystemInfoEndpoints(t *testing.T) {
 
 func TestResolveRequestAppFromTLS(t *testing.T) {
 	reqNoTLS := httptest.NewRequest(http.MethodGet, "/", nil)
-	if got := resolveRequestAppFromTLS(reqNoTLS, []string{"joy-connect-designer"}, auth.AppDesigner); got != auth.AppDesigner {
-		t.Fatalf("no TLS = %q, want %q", got, auth.AppDesigner)
+	if got := resolveRequestAppFromTLS(reqNoTLS, []string{"joy-connect-designer"}, auth.AppDesigner); got != "untrusted" {
+		t.Fatalf("no TLS with trustedCNs = %q, want untrusted", got)
+	}
+	if got := resolveRequestAppFromTLS(reqNoTLS, nil, auth.AppDesigner); got != auth.AppDesigner {
+		t.Fatalf("no TLS without trustedCNs = %q, want %q", got, auth.AppDesigner)
 	}
 	reqWithCert := func(cn string) *http.Request {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)

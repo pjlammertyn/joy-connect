@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +64,7 @@ type AuthConfig struct {
 	AssertionTTL  time.Duration
 	Clock         clock.Clock
 	HTTPClient    *http.Client
+	Egress        *EgressPolicy // optional SSRF policy used when HTTPClient is nil
 }
 
 type tokenCacheEntry struct {
@@ -189,7 +192,34 @@ func (a *Authenticator) getToken(ctx context.Context, forceRefresh bool) (string
 
 	hc := a.cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 15 * time.Second}
+		pol := EgressPolicy{AllowAnyPublic: true}
+		if a.cfg.Egress != nil {
+			pol = *a.cfg.Egress
+		}
+		if _, err := pol.ValidateURL(a.cfg.TokenURL); err != nil {
+			return "", err
+		}
+		tr := &http.Transport{
+			DialContext:           pol.DialContext,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			DisableCompression:    true,
+		}
+		hc = &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(r *http.Request, via []*http.Request) error {
+				if len(via) >= defaultMaxRedirects {
+					return errs.New(errs.KindValidation, "httpx.too_many_redirects", fmt.Sprintf("exceeded max redirects (%d)", defaultMaxRedirects))
+				}
+				if _, err := pol.ValidateURL(r.URL.String()); err != nil {
+					return err
+				}
+				stripRedirectCredentials(r, via, "")
+				return nil
+			},
+		}
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -285,6 +315,70 @@ func SignHMAC(secret, body []byte) string {
 	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// SignHMACWithTimestamp returns "sha256=<hex>" for "<timestamp>.<body>" signed with secret.
+func SignHMACWithTimestamp(secret []byte, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte(timestamp))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyHMACWebhookWithTimestamp verifies a timestamped webhook signature ("sha256=<hex>" or raw hex)
+// over "<timestamp>.<body>" and enforces |now - ts| <= maxSkew (default 5 minutes).
+func VerifyHMACWebhookWithTimestamp(secret []byte, signatureHeader, timestampHeader string, body []byte, now time.Time, maxSkew time.Duration) bool {
+	if len(secret) == 0 {
+		return false
+	}
+	sigHex := strings.TrimSpace(signatureHeader)
+	tsStr := strings.TrimSpace(timestampHeader)
+	if sigHex == "" || tsStr == "" {
+		return false
+	}
+	if maxSkew <= 0 {
+		maxSkew = 5 * time.Minute
+	}
+	ts, err := parseWebhookTimestamp(tsStr)
+	if err != nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	skew := now.Sub(ts)
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > maxSkew {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(sigHex), "sha256=") {
+		sigHex = sigHex[len("sha256="):]
+	}
+	got, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte(tsStr))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+func parseWebhookTimestamp(s string) (time.Time, error) {
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return time.Unix(secs, 0).UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid webhook timestamp")
 }
 
 // VerifyHMACWebhook performs constant-time HMAC-SHA256 verification supporting "sha256=<hex>" or raw hex.

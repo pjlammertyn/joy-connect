@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 )
+
+const maxImportedScriptBytes = 4 << 20 // 4 MiB
 
 const (
 	flowAPIVersion = "joy-connect/v1"
@@ -420,21 +423,45 @@ func resolveScriptSpec(spec *ScriptSpec, baseDir, pointer string) error {
 		if err != nil {
 			return errs.Wrap(errs.KindInternal, "resolve_base_dir", "resolve base directory", err)
 		}
-		target := filepath.Clean(filepath.Join(absBase, filepath.FromSlash(rel)))
-		relCheck, err := filepath.Rel(absBase, target)
-		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		cleanRel := filepath.Clean(filepath.FromSlash(rel))
+		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
 			return errs.Validation("file:// script path escapes base directory", errs.FieldError{
 				Pointer: pointer,
 				Code:    "script_path_traversal",
 				Message: fmt.Sprintf("script reference %q escapes import base directory", trimmed),
 			})
 		}
-		data, err := os.ReadFile(target)
+		root, err := os.OpenRoot(absBase)
+		if err != nil {
+			return errs.Validation("import base directory unreadable", errs.FieldError{
+				Pointer: pointer,
+				Code:    "script_base_dir_unreadable",
+				Message: fmt.Sprintf("open base directory: %v", err),
+			})
+		}
+		defer func() { _ = root.Close() }()
+		f, err := root.Open(cleanRel)
 		if err != nil {
 			return errs.Validation("referenced script file unreadable", errs.FieldError{
 				Pointer: pointer,
 				Code:    "script_file_not_found",
 				Message: fmt.Sprintf("read script %q: %v", rel, err),
+			})
+		}
+		defer func() { _ = f.Close() }()
+		data, err := io.ReadAll(io.LimitReader(f, maxImportedScriptBytes+1))
+		if err != nil {
+			return errs.Validation("referenced script file unreadable", errs.FieldError{
+				Pointer: pointer,
+				Code:    "script_file_not_found",
+				Message: fmt.Sprintf("read script %q: %v", rel, err),
+			})
+		}
+		if int64(len(data)) > maxImportedScriptBytes {
+			return errs.Validation("referenced script file exceeds size limit", errs.FieldError{
+				Pointer: pointer,
+				Code:    "script_file_too_large",
+				Message: fmt.Sprintf("script %q exceeds %d bytes limit", rel, maxImportedScriptBytes),
 			})
 		}
 		spec.Script = string(data)

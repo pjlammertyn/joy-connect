@@ -19,11 +19,20 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 )
 
-const DefaultInlineLimit = 64 * 1024
+const (
+	DefaultInlineLimit         = 64 * 1024
+	DefaultMaxInlineValueBytes = 16 << 20  // 16 MiB cap for non-bulk/implicit VR inline values
+	DefaultMaxEncapBytes       = 512 << 20 // 512 MiB cap for encapsulated PixelData stream
+	DefaultMaxEncapFragments   = 100_000   // max encapsulated PixelData fragments
+	maxUndefinedSkipDepth      = 32        // max nesting depth when skipping undefined-length elements
+)
 
 // Part10Options controls binary Part 10 parsing and bulk offloading.
 type Part10Options struct {
-	InlineLimit int // threshold in bytes above which OB/OW/PixelData offload to blob store (default 64 KiB)
+	InlineLimit         int   // threshold in bytes above which OB/OW/PixelData offload to blob store (default 64 KiB)
+	MaxInlineValueBytes int   // hard cap in bytes for non-bulk/implicit VR inline values (default 16 MiB)
+	MaxEncapBytes       int64 // hard cap in bytes for encapsulated PixelData stream (default 512 MiB)
+	MaxEncapFragments   int   // hard cap on encapsulated PixelData fragments (default 100,000)
 }
 
 // ParsePart10 reads a DICOM Part 10 stream via suyashkumar/dicom and builds a PS3.18 Document,

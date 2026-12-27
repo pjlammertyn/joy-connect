@@ -578,6 +578,11 @@ func (e *Engine) RunDebug(ctx context.Context, req DebugRunRequest) (Output, err
 	// No short 5s timeout while paused interactively in debugger; cancellation honors ctx / Controller.Stop()
 	L.SetContext(ctx)
 
+	if req.Input.Cleanup == nil {
+		req.Input.Cleanup = &CleanupList{}
+	}
+	defer req.Input.Cleanup.Run()
+
 	env := e.newInvocationEnv(vm, comp, lim, dbgSt)
 	if e.opts.ExtraInvocationInstaller != nil {
 		e.opts.ExtraInvocationInstaller(L, env, req.Input)
@@ -700,6 +705,7 @@ func (e *Engine) newSandboxDebugVM(comp *Compiled, lim Limits, L *lua.LState, ho
 	for _, forbidden := range []string{
 		"os", "io", "debug", "package", "require", "module",
 		"dofile", "loadfile", "load", "loadstring", "print",
+		"getfenv", "setfenv", "gcinfo", "newproxy",
 	} {
 		g.RawSetString(forbidden, lua.LNil)
 	}
@@ -731,22 +737,35 @@ func (e *Engine) newSandboxDebugVM(comp *Compiled, lim Limits, L *lua.LState, ho
 		base:      L.NewTable(),
 		loadedLib: make(map[string]lua.LValue),
 	}
+
+	frozen := make(map[*lua.LTable]bool)
+	origRawset := g.RawGetString("rawset")
+	g.RawSetString("rawset", L.NewFunction(func(L *lua.LState) int {
+		tbl := L.CheckTable(1)
+		if frozen[tbl] {
+			L.RaiseError("attempt to modify read-only table")
+			return 0
+		}
+		L.Push(origRawset)
+		L.Push(tbl)
+		L.Push(L.Get(2))
+		L.Push(L.Get(3))
+		L.Call(3, 1)
+		return 1
+	}))
+
 	vm.base.RawSetString("require", e.makeRequireFn(vm, comp, lim))
 
 	allowedNames := []string{
 		"_VERSION", "assert", "collectgarbage", "coroutine", "error",
-		"getfenv", "getmetatable", "ipairs", "math", "next", "pairs",
+		"getmetatable", "ipairs", "math", "next", "pairs",
 		"pcall", "rawequal", "rawget", "rawset", "select", "setmetatable",
 		"string", "table", "tonumber", "tostring", "type", "unpack", "xpcall",
 		"json", "xml", "hl7", "convert", "time", "utf8",
 		"base64", "hex", "hash", "uuid", "regexp", "lookup", "template",
 	}
 	for _, name := range allowedNames {
-		val := g.RawGetString(name)
-		if tbl, ok := val.(*lua.LTable); ok {
-			val = freezeTable(L, tbl)
-		}
-		vm.base.RawSetString(name, val)
+		vm.base.RawSetString(name, g.RawGetString(name))
 	}
 	if e.opts.ExtraBaseInstaller != nil {
 		e.opts.ExtraBaseInstaller(L, vm.base)
@@ -754,7 +773,8 @@ func (e *Engine) newSandboxDebugVM(comp *Compiled, lim Limits, L *lua.LState, ho
 	if hookInstaller != nil {
 		hookInstaller(vm.base)
 	}
-	vm.base = freezeTable(L, vm.base)
+	seen := make(map[*lua.LTable]*lua.LTable)
+	vm.base = freezeTableRecursive(L, vm.base, seen, frozen)
 	return vm
 }
 

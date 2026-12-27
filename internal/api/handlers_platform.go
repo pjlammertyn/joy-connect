@@ -22,13 +22,14 @@ import (
 
 // PlatformRouteDeps configures M7–M9 connections, grants, versioned libraries, blobs, and DICOM conformance routes.
 type PlatformRouteDeps struct {
-	Blobs       *blob.Store
-	Connections *connections.Store
-	Libraries   *library.Store
-	Authz       *authz.Evaluator
-	Audit       *audit.Store
-	Prober      connections.Prober
-	MaxBodySize int64
+	Blobs          *blob.Store
+	Connections    *connections.Store
+	Libraries      *library.Store
+	Authz          *authz.Evaluator
+	Audit          *audit.Store
+	Prober         connections.Prober
+	MaxBodySize    int64
+	TrustedProxies []string
 }
 
 // ConnectionListResponse wraps connection profiles.
@@ -95,7 +96,11 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 					WriteProblem(w, r, err)
 					return
 				}
-				WriteJSON(w, http.StatusOK, ConnectionListResponse{Items: items})
+				redacted := make([]connections.Profile, len(items))
+				for i, p := range items {
+					redacted[i] = p.Redacted()
+				}
+				WriteJSON(w, http.StatusOK, ConnectionListResponse{Items: redacted})
 			}),
 		},
 		{
@@ -129,7 +134,7 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 					WriteProblem(w, r, err)
 					return
 				}
-				WriteJSON(w, http.StatusOK, stored)
+				WriteJSON(w, http.StatusOK, stored.Redacted())
 			}),
 		},
 		{
@@ -153,7 +158,7 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 					WriteProblem(w, r, err)
 					return
 				}
-				WriteJSON(w, http.StatusOK, p)
+				WriteJSON(w, http.StatusOK, p.Redacted())
 			}),
 		},
 		{
@@ -188,7 +193,7 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 					WriteProblem(w, r, err)
 					return
 				}
-				WriteJSON(w, http.StatusOK, stored)
+				WriteJSON(w, http.StatusOK, stored.Redacted())
 			}),
 		},
 		{
@@ -287,7 +292,11 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 					WriteProblem(w, r, err)
 					return
 				}
-				g, err := deps.Connections.UpsertGrant(r.Context(), req.FlowID, req.ProfileName, req.Capabilities)
+				requestedBy := ""
+				if ac, ok := AuthFromContext(r.Context()); ok {
+					requestedBy = ac.Principal.ID
+				}
+				g, err := deps.Connections.UpsertGrantBy(r.Context(), req.FlowID, req.ProfileName, req.Capabilities, requestedBy)
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
@@ -312,9 +321,13 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 					WriteProblem(w, r, errs.New(errs.KindNotImplemented, "connections_not_configured", "connections store not configured"))
 					return
 				}
-				approver := "system"
-				if ac, ok := AuthFromContext(r.Context()); ok && ac.Principal.Name != "" {
-					approver = ac.Principal.Name
+				approver := ""
+				if ac, ok := AuthFromContext(r.Context()); ok {
+					approver = ac.Principal.ID
+				}
+				if approver == "" {
+					WriteProblem(w, r, errs.New(errs.KindForbidden, "conn.invalid_approver", "authenticated principal ID required to approve grant"))
+					return
 				}
 				g, err := deps.Connections.ApproveGrant(r.Context(), r.PathValue("id"), approver)
 				if err != nil {
@@ -520,7 +533,7 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 			Tags:         []string{"blobs"},
 			Permission:   authz.PermMessageReadContent,
 			ResourceKind: authz.ResourceMessage,
-			Audit:        AuditSyncFailClosed,
+			Audit:        AuditNone, // Recorded synchronously fail-closed before streaming below (M-6).
 			AuditAction:  "blob.download",
 			RateClass:    RateDefault,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -550,6 +563,7 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 						ActorType:  actorTypeOrDefault(ac.Principal.Type),
 						ActorID:    ac.Principal.ID,
 						ActorName:  ac.Principal.Name,
+						IP:         extractClientIP(r, parseTrustedPrefixes(deps.TrustedProxies)),
 						RequestID:  logging.RequestID(r.Context()),
 						Action:     "blob.read_phi",
 						TargetType: string(authz.ResourceMessage),

@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	jclk "github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
+	"github.com/pjlammertyn/joy-connect/internal/httpx"
 	"github.com/pjlammertyn/joy-connect/internal/ids"
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
@@ -108,7 +110,14 @@ func NewAlertStore(db *sqlite.Store, clk jclk.Clock, idg *ids.Generator, httpCli
 		idg = ids.NewGenerator(clk, nil)
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
+		httpClient = httpx.NewClient(httpx.ClientOptions{
+			Egress: httpx.EgressPolicy{
+				AllowAnyPublic: true,
+				AllowPrivate:   false,
+			},
+			Timeout:      5 * time.Second,
+			MaxRedirects: -1,
+		}).HTTPClient()
 	}
 	return &AlertStore{
 		db:         db,
@@ -160,6 +169,12 @@ func (s *AlertStore) CreateRule(ctx context.Context, in CreateRuleInput) (AlertR
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
+	webhookURL := strings.TrimSpace(in.WebhookURL)
+	if webhookURL != "" {
+		if err := ValidateWebhookURL(webhookURL); err != nil {
+			return AlertRule{}, err
+		}
+	}
 	uid, err := s.idg.New()
 	if err != nil {
 		return AlertRule{}, err
@@ -174,7 +189,7 @@ func (s *AlertStore) CreateRule(ctx context.Context, in CreateRuleInput) (AlertR
 		WindowSeconds:   win,
 		CooldownSeconds: cd,
 		Severity:        sev,
-		WebhookURL:      strings.TrimSpace(in.WebhookURL),
+		WebhookURL:      webhookURL,
 		Enabled:         enabled,
 		CreatedBy:       strings.TrimSpace(in.CreatedBy),
 		CreatedAt:       nowNs,
@@ -474,7 +489,31 @@ func evalRule(rule AlertRule, snap AlertMetricsSnapshot) (bool, string, int64, s
 	return false, "", 0, ""
 }
 
+// ValidateWebhookURL enforces HTTPS-only webhook URLs without embedded credentials.
+func ValidateWebhookURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return errs.Validation("invalid webhook_url", errs.FieldError{
+			Pointer: "/webhook_url", Code: "invalid", Message: "webhook_url must be a valid HTTPS URL",
+		})
+	}
+	if u.User != nil {
+		return errs.Validation("invalid webhook_url", errs.FieldError{
+			Pointer: "/webhook_url", Code: "userinfo_forbidden", Message: "webhook_url must not contain userinfo credentials",
+		})
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return errs.Validation("invalid webhook_url", errs.FieldError{
+			Pointer: "/webhook_url", Code: "https_required", Message: "webhook_url must use https:// scheme",
+		})
+	}
+	return nil
+}
+
 func (s *AlertStore) dispatchWebhook(ctx context.Context, webhookURL string, ev AlertEvent) {
+	if err := ValidateWebhookURL(webhookURL); err != nil {
+		return
+	}
 	body, err := json.Marshal(ev)
 	if err != nil {
 		return
@@ -488,7 +527,7 @@ func (s *AlertStore) dispatchWebhook(ctx context.Context, webhookURL string, ev 
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.httpClient.Do(req)
 	if err == nil && resp != nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 	}
 }

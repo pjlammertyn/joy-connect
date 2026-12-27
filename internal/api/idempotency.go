@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"net/url"
 	"strings"
 	"time"
 
@@ -58,10 +59,23 @@ func NewIdempotencyStore(db *sqlite.Store, clk clock.Clock, ttl time.Duration) (
 
 // HashIdempotentRequest hashes HTTP method, path, and raw request body bytes.
 func HashIdempotentRequest(method, path string, body []byte) string {
+	return HashIdempotentRequestWithQuery(method, path, "", body)
+}
+
+// HashIdempotentRequestWithQuery hashes HTTP method, path, canonicalized query string, and raw body bytes.
+func HashIdempotentRequestWithQuery(method, path, rawQuery string, body []byte) string {
+	canonicalQuery := rawQuery
+	if rawQuery != "" {
+		if vals, err := url.ParseQuery(rawQuery); err == nil {
+			canonicalQuery = vals.Encode()
+		}
+	}
 	h := sha256.New()
 	h.Write([]byte(method))
 	h.Write([]byte{'\n'})
 	h.Write([]byte(path))
+	h.Write([]byte{'\n'})
+	h.Write([]byte(canonicalQuery))
 	h.Write([]byte{'\n'})
 	h.Write(body)
 	return hex.EncodeToString(h.Sum(nil))

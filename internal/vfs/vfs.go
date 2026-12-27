@@ -6,12 +6,15 @@ package vfs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -194,16 +197,28 @@ type Config struct {
 	RequireSigning    *bool  `json:"require_signing,omitempty" toml:"require_signing"`
 	RequireEncryption bool   `json:"require_encryption,omitempty" toml:"require_encryption"`
 	AllowGuest        bool   `json:"allow_guest,omitempty" toml:"allow_guest"`
+	DisablePAFXFAST   bool   `json:"disable_pa_fx_fast,omitempty" toml:"disable_pa_fx_fast"`
 	// Test/transport override for in-memory or custom dialing
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-" toml:"-"`
 }
 type Factory func(ctx context.Context, cfg Config, secrets SecretResolver) (FS, error)
 
-// Registry dispatches VFS construction by scheme with optional secret resolution.
+// Policy configures optional server-side host-path, TOFU, and Kerberos confinement on Registry.
+type Policy struct {
+	AllowedLocalRoots      []string
+	DeniedLocalPaths       []string
+	EnforceLocalRoots      bool
+	TOFUStateDir           string
+	AllowArbitraryKrb5Conf bool
+}
+
+// Registry dispatches VFS construction by scheme with optional secret resolution and host-path policy.
 type Registry struct {
 	mu        sync.RWMutex
 	factories map[string]Factory
 	secrets   SecretResolver
+	policySet bool
+	policy    Policy
 }
 
 // NewRegistry creates a Registry pre-populated with local, sftp, and smb backends.
@@ -218,6 +233,19 @@ func NewRegistry(secrets SecretResolver) *Registry {
 	r.Register("sftp", OpenSFTP)
 	r.Register("smb", OpenSMB)
 	return r
+}
+
+// SetPolicy configures fail-closed host-path, TOFU, and Kerberos config confinement enforced by Open.
+func (r *Registry) SetPolicy(p Policy) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.policy = p
+	r.policy.AllowedLocalRoots = append([]string(nil), p.AllowedLocalRoots...)
+	r.policy.DeniedLocalPaths = append([]string(nil), p.DeniedLocalPaths...)
+	r.policySet = true
+	r.mu.Unlock()
 }
 
 // Register binds or overrides a scheme factory.
@@ -242,11 +270,103 @@ func (r *Registry) Open(ctx context.Context, cfg Config) (FS, error) {
 	r.mu.RLock()
 	f, ok := r.factories[scheme]
 	sec := r.secrets
+	pol := r.policy
+	polSet := r.policySet
 	r.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("%w: unknown vfs scheme %q", ErrUnsupported, scheme)
 	}
+	if polSet {
+		var err error
+		cfg, err = applyRegistryPolicy(scheme, cfg, pol)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return f(ctx, cfg, sec)
+}
+
+func applyRegistryPolicy(scheme string, cfg Config, pol Policy) (Config, error) {
+	switch scheme {
+	case "local":
+		if pol.EnforceLocalRoots {
+			if len(pol.AllowedLocalRoots) == 0 {
+				return cfg, fmt.Errorf("%w: local vfs disabled because allowed_local_roots is empty", ErrPermission)
+			}
+			resolvedBase, err := resolveCanonicalHostPath(cfg.BasePath)
+			if err != nil {
+				return cfg, err
+			}
+			for _, denied := range pol.DeniedLocalPaths {
+				if strings.TrimSpace(denied) == "" {
+					continue
+				}
+				resolvedDenied, dErr := resolveCanonicalHostPath(denied)
+				if dErr != nil {
+					continue
+				}
+				if isSubpath(resolvedDenied, resolvedBase) {
+					return cfg, fmt.Errorf("%w: local base_path %q is inside denied path", ErrPermission, cfg.BasePath)
+				}
+			}
+			allowed := false
+			for _, root := range pol.AllowedLocalRoots {
+				if strings.TrimSpace(root) == "" {
+					continue
+				}
+				resolvedRoot, rErr := resolveCanonicalHostPath(root)
+				if rErr != nil {
+					continue
+				}
+				if isSubpath(resolvedRoot, resolvedBase) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return cfg, fmt.Errorf("%w: local base_path %q is outside allowed_local_roots", ErrPermission, cfg.BasePath)
+			}
+		}
+
+	case "sftp":
+		if strings.EqualFold(strings.TrimSpace(cfg.HostKeyVerification), "tofu") && strings.TrimSpace(pol.TOFUStateDir) != "" {
+			stateDir, err := filepath.Abs(strings.TrimSpace(pol.TOFUStateDir))
+			if err != nil {
+				return cfg, fmt.Errorf("%w: invalid tofu_state_dir: %v", ErrInvalidPath, err)
+			}
+			port := cfg.Port
+			if port <= 0 {
+				port = 22
+			}
+			key := fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(cfg.Host)), port)
+			sum := sha256.Sum256([]byte(key))
+			cfg.TOFUFile = filepath.Join(stateDir, "tofu-"+hex.EncodeToString(sum[:16])+".hosts")
+		}
+
+	case "smb":
+		if !pol.AllowArbitraryKrb5Conf && strings.EqualFold(strings.TrimSpace(cfg.AuthMode), SMBAuthModeKerberos) {
+			spec := strings.TrimSpace(cfg.Krb5Conf)
+			if spec != "" && !strings.ContainsAny(spec, "\n\r[") {
+				return cfg, fmt.Errorf("%w: arbitrary host krb5_conf file paths are prohibited by server policy; provide inline krb5.conf", ErrPermission)
+			}
+		}
+	}
+	return cfg, nil
+}
+
+func resolveCanonicalHostPath(p string) (string, error) {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: empty host path", ErrInvalidPath)
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve path %q: %v", ErrInvalidPath, p, err)
+	}
+	if realP, err := filepath.EvalSymlinks(abs); err == nil {
+		return realP, nil
+	}
+	return filepath.Clean(abs), nil
 }
 
 // ConfinePath resolves a relative path against a slash-normalized base directory,

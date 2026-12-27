@@ -17,6 +17,23 @@ import (
 
 const FHIRXMLNamespace = "http://hl7.org/fhir"
 
+func isValidXMLNCName(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	c0 := name[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // ToXML converts a FHIR JSON Document into canonical FHIR XML (http://hl7.org/fhir).
 func ToXML(doc *Document) ([]byte, error) {
 	if doc == nil {
@@ -50,6 +67,9 @@ func ToXML(doc *Document) ([]byte, error) {
 }
 
 func encodeFHIRResourceXML(enc *xml.Encoder, elemName string, obj map[string]any, withNS bool) error {
+	if !isValidXMLNCName(elemName) {
+		return errs.New(errs.KindValidation, "fhir.invalid_xml_name", fmt.Sprintf("invalid XML element name %q", elemName))
+	}
 	start := xml.StartElement{Name: xml.Name{Local: elemName}}
 	if withNS {
 		start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: FHIRXMLNamespace})
@@ -113,6 +133,9 @@ func encodeFHIRFieldXML(enc *xml.Encoder, name string, val, extVal any) error {
 }
 
 func encodeFHIRSingleXML(enc *xml.Encoder, name string, val, extVal any) error {
+	if !isValidXMLNCName(name) {
+		return errs.New(errs.KindValidation, "fhir.invalid_xml_name", fmt.Sprintf("invalid XML element name %q", name))
+	}
 	// XHTML narrative div in Narrative.div.
 	if name == "div" {
 		if s, ok := val.(string); ok {
@@ -234,6 +257,9 @@ func FromXML(raw []byte, ver Version) (*Document, error) {
 	}
 	if rootStart == nil {
 		return nil, errs.New(errs.KindValidation, "fhir.invalid_xml", "missing root XML element")
+	}
+	if !isValidXMLNCName(rootStart.Name.Local) {
+		return nil, errs.New(errs.KindValidation, "fhir.invalid_xml_name", fmt.Sprintf("invalid XML element name %q", rootStart.Name.Local))
 	}
 
 	rootMap, err := decodeFHIRElement(dec, *rootStart, 0)

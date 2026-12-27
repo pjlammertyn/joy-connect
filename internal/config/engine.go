@@ -56,6 +56,8 @@ type StorageConfig struct {
 
 type PostgresConfig struct {
 	DSN             SecretRef `toml:"dsn" json:"dsn"`
+	DSNFile         string    `toml:"dsn_file" json:"dsn_file"`
+	DSNEnv          string    `toml:"dsn_env" json:"dsn_env"`
 	MaxOpenConns    int       `toml:"max_open_conns" json:"max_open_conns"`
 	MaxIdleConns    int       `toml:"max_idle_conns" json:"max_idle_conns"`
 	ConnMaxLifetime Duration  `toml:"conn_max_lifetime" json:"conn_max_lifetime"`
@@ -243,6 +245,7 @@ type OIDCConfig struct {
 	Issuer          string              `toml:"issuer" json:"issuer"`
 	ClientID        string              `toml:"client_id" json:"client_id"`
 	ClientSecretRef SecretRef           `toml:"client_secret_ref" json:"client_secret_ref"`
+	RedirectURL     string              `toml:"redirect_url" json:"redirect_url"`
 	RoleClaim       string              `toml:"role_claim" json:"role_claim"`
 	JIT             bool                `toml:"jit" json:"jit"`
 	DefaultRoles    []string            `toml:"default_roles" json:"default_roles"`
@@ -272,9 +275,10 @@ type LDAPConfig struct {
 }
 
 type SecurityConfig struct {
-	SeparatePHIDuty     bool     `toml:"separate_phi_duty" json:"separate_phi_duty"`
-	RequireAccessReason bool     `toml:"require_access_reason" json:"require_access_reason"`
-	FourEyes            []string `toml:"four_eyes" json:"four_eyes"`
+	SeparatePHIDuty      bool     `toml:"separate_phi_duty" json:"separate_phi_duty"`
+	RequireAccessReason  bool     `toml:"require_access_reason" json:"require_access_reason"`
+	FourEyes             []string `toml:"four_eyes" json:"four_eyes"`
+	AllowedLocalVFSRoots []string `toml:"allowed_local_vfs_roots" json:"allowed_local_vfs_roots"`
 }
 
 type AuditConfig struct {
@@ -317,6 +321,7 @@ func DefaultEngineConfig() EngineConfig {
 				MaxOpenConns:    16,
 				MaxIdleConns:    4,
 				ConnMaxLifetime: Duration(30 * time.Minute),
+				SSLMode:         "verify-full",
 			},
 			MessageLog: MessageLogConfig{
 				FlushInterval: Duration(10 * time.Second),
@@ -430,7 +435,7 @@ func DefaultEngineConfig() EngineConfig {
 			},
 		},
 		Audit: AuditConfig{
-			DB:            "${data_dir}/audit.db",
+			DB:            "",
 			RetentionDays: 2555,
 			Anchor: AuditAnchorConfig{
 				Daily: true,

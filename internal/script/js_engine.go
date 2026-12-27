@@ -38,11 +38,11 @@ import (
 )
 
 type jsCompiled struct {
-	prog    *goja.Program
-	libs    map[string]*goja.Program
-	entry   string
-	sem     chan struct{}
-	closed  atomic.Bool
+	prog   *goja.Program
+	libs   map[string]*goja.Program
+	entry  string
+	sem    chan struct{}
+	closed atomic.Bool
 }
 
 func (j *jsCompiled) close() {
@@ -139,7 +139,16 @@ func (e *Engine) compileJS(src Source, entry, hash string) (*Compiled, error) {
 	return comp, nil
 }
 
-func (e *Engine) verifyJSEntryPoint(comp *Compiled) error {
+func (e *Engine) verifyJSEntryPoint(comp *Compiled) (retErr error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			retErr = &Error{
+				Kind:    ErrInternal,
+				Script:  comp.source.Name,
+				Message: fmt.Sprintf("internal panic: %v", rec),
+			}
+		}
+	}()
 	runCtx, cancel := context.WithTimeout(context.Background(), e.limits.Timeout)
 	defer cancel()
 
@@ -322,8 +331,15 @@ func (e *Engine) newJSRuntime(comp *Compiled, lim Limits, st *runState, allowEva
 	})
 
 	if !allowEvalForDebug {
-		// Block indirect Function constructor chain and eval in production JS sandboxes.
-		_, _ = vm.RunString(`(function(){try{Object.defineProperty(Function.prototype,'constructor',{value:function(){throw new Error('Function constructor is disabled in sandbox');},writable:false,configurable:false});}catch(e){}})()`)
+		// Block indirect Function/GeneratorFunction/AsyncFunction/AsyncGeneratorFunction constructor chains and eval in production JS sandboxes.
+		for _, snippet := range []string{
+			`(function(){try{Object.defineProperty(Function.prototype,'constructor',{value:function(){throw new Error('Function constructor is disabled in sandbox');},writable:false,configurable:false});}catch(e){}})()`,
+			`(function(){try{Object.defineProperty(Object.getPrototypeOf(function*(){}),'constructor',{value:function(){throw new Error('GeneratorFunction constructor is disabled in sandbox');},writable:false,configurable:false});}catch(e){}})()`,
+			`(function(){try{Object.defineProperty(Object.getPrototypeOf(async function(){}),'constructor',{value:function(){throw new Error('AsyncFunction constructor is disabled in sandbox');},writable:false,configurable:false});}catch(e){}})()`,
+			`(function(){try{Object.defineProperty(Object.getPrototypeOf(async function*(){}),'constructor',{value:function(){throw new Error('AsyncGeneratorFunction constructor is disabled in sandbox');},writable:false,configurable:false});}catch(e){}})()`,
+		} {
+			_, _ = vm.RunString(snippet)
+		}
 		_ = vm.Set("eval", func(goja.FunctionCall) goja.Value {
 			jsThrow(vm, "eval is disabled in sandbox")
 			return goja.Undefined()
@@ -1257,8 +1273,11 @@ func (e *Engine) installJSModules(vm *goja.Runtime, lim Limits) {
 			jsThrow(vm, "invalid json: %v", err)
 		}
 		var out any
-		var conv func(any) any
-		conv = func(x any) any {
+		var conv func(any, int) any
+		conv = func(x any, depth int) any {
+			if depth > lim.MaxJSONDepth {
+				jsThrow(vm, "limit exceeded: json nesting depth > %d", lim.MaxJSONDepth)
+			}
 			switch v := x.(type) {
 			case stdjson.Number:
 				if i, err := v.Int64(); err == nil && i >= -maxSafeJSInt && i <= maxSafeJSInt {
@@ -1271,20 +1290,20 @@ func (e *Engine) installJSModules(vm *goja.Runtime, lim Limits) {
 			case map[string]any:
 				res := make(map[string]any, len(v))
 				for k, val := range v {
-					res[k] = conv(val)
+					res[k] = conv(val, depth+1)
 				}
 				return res
 			case []any:
 				res := make([]any, len(v))
 				for i, val := range v {
-					res[i] = conv(val)
+					res[i] = conv(val, depth+1)
 				}
 				return res
 			default:
 				return v
 			}
 		}
-		out = conv(raw)
+		out = conv(raw, 0)
 		return vm.ToValue(out)
 	})
 	_ = jsonMod.Set("encode", func(call goja.FunctionCall) goja.Value {
@@ -1639,8 +1658,10 @@ func (e *Engine) installJSModules(vm *goja.Runtime, lim Limits) {
 		loc := time.UTC
 		if len(call.Arguments) >= 3 && !goja.IsUndefined(call.Argument(2)) && !goja.IsNull(call.Argument(2)) {
 			if obj, ok := call.Argument(2).(*goja.Object); ok {
-				if zl, ok := obj.Get("__jc_loc").Export().(*time.Location); ok && zl != nil {
-					loc = zl
+				if lv := obj.Get("__jc_loc"); lv != nil && !goja.IsUndefined(lv) && !goja.IsNull(lv) {
+					if zl, ok := lv.Export().(*time.Location); ok && zl != nil {
+						loc = zl
+					}
 				}
 			} else if zl, err := time.LoadLocation(call.Argument(2).String()); err == nil {
 				loc = zl

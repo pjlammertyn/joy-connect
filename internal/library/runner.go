@@ -23,8 +23,20 @@ type TestRunResult struct {
 	Error      string `json:"error,omitempty"`
 }
 
+// TestRunOptions configures optional sandbox isolation and resource limits for RunLibraryTestsWithOptions.
+type TestRunOptions struct {
+	SandboxMode string
+	MaxMemoryMB int
+	Limits      script.Limits
+}
+
 // RunLibraryTests executes name@version's test_code offline against the stdlib, library graph, and optional mocks.
 func RunLibraryTests(ctx context.Context, store *Store, name, version string, mocks map[string]any) (TestRunResult, error) {
+	return RunLibraryTestsWithOptions(ctx, store, name, version, mocks, TestRunOptions{})
+}
+
+// RunLibraryTestsWithOptions executes name@version's test_code with explicit sandbox mode and limits.
+func RunLibraryTestsWithOptions(ctx context.Context, store *Store, name, version string, mocks map[string]any, opts TestRunOptions) (TestRunResult, error) {
 	if store == nil {
 		return TestRunResult{}, errs.New(errs.KindValidation, "lib.nil_store", "library store must not be nil")
 	}
@@ -51,6 +63,9 @@ func RunLibraryTests(ctx context.Context, store *Store, name, version string, mo
 	libs[lv.Name] = script.LibrarySource{Name: lv.Name, Version: lv.Version, Code: lv.Code}
 
 	eng := script.NewEngine(script.EngineOptions{
+		SandboxMode: opts.SandboxMode,
+		MaxMemoryMB: opts.MaxMemoryMB,
+		Limits:      opts.Limits,
 		ExtraBaseInstaller: func(L *lua.LState, base *lua.LTable) {
 			if mocks == nil {
 				return
@@ -64,6 +79,7 @@ func RunLibraryTests(ctx context.Context, store *Store, name, version string, mo
 			}
 		},
 	})
+	defer func() { _ = eng.Close() }()
 
 	wrappedCode := fmt.Sprintf("function transform(msg, ctx)\n%s\nreturn msg\nend\n", lv.TestCode)
 	comp, err := eng.Compile(ctx, script.Source{

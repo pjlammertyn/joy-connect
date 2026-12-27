@@ -197,5 +197,12 @@ func ValidateDestConfig(cfg DestConfig) []errs.FieldError {
 			Message: "filename_template must not be empty",
 		})
 	}
+	if strings.ContainsAny(cfg.AtomicTempSuffix, "/\\") || strings.Contains(cfg.AtomicTempSuffix, "..") {
+		fe = append(fe, errs.FieldError{
+			Pointer: "/atomic_temp_suffix",
+			Code:    "invalid_suffix",
+			Message: "atomic_temp_suffix must not contain path separators or '..'",
+		})
+	}
 	return fe
 }

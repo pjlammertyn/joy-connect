@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"runtime"
@@ -30,12 +31,20 @@ type FileProvider struct {
 	Path string
 }
 
+const maxKeyFileBytes = 1 << 20 // 1 MiB
+
 // Load reads and parses the master key file.
 func (p FileProvider) Load(_ context.Context) (*KeyRing, error) {
 	if strings.TrimSpace(p.Path) == "" {
 		return nil, errs.New(errs.KindValidation, "empty_key_file", "master_key_file must not be empty")
 	}
-	info, err := os.Stat(p.Path)
+	f, err := openNoFollow(p.Path)
+	if err != nil {
+		return nil, errs.Wrap(errs.KindInternal, "open_key_file", fmt.Sprintf("open master key file %q", p.Path), err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
 	if err != nil {
 		return nil, errs.Wrap(errs.KindInternal, "stat_key_file", fmt.Sprintf("stat master key file %q", p.Path), err)
 	}
@@ -45,11 +54,17 @@ func (p FileProvider) Load(_ context.Context) (*KeyRing, error) {
 	if err := validateFilePerm(runtime.GOOS, info.Mode().Perm()); err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(p.Path)
+	if info.Size() > maxKeyFileBytes {
+		return nil, errs.New(errs.KindValidation, "key_file_too_large", fmt.Sprintf("master key file exceeds %d bytes", maxKeyFileBytes))
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
 	if err != nil {
 		return nil, errs.Wrap(errs.KindInternal, "read_key_file", fmt.Sprintf("read master key file %q", p.Path), err)
 	}
 	defer ZeroBytes(raw)
+	if len(raw) > maxKeyFileBytes {
+		return nil, errs.New(errs.KindValidation, "key_file_too_large", fmt.Sprintf("master key file exceeds %d bytes", maxKeyFileBytes))
+	}
 	return parseKeyMaterial(raw)
 }
 

@@ -120,6 +120,14 @@ func NewProvider(opts ProviderOptions) (*Provider, error) {
 		expInt = 15 * time.Second
 	}
 
+	endpoint := strings.TrimSpace(cfg.Endpoint)
+	if strings.HasPrefix(strings.ToLower(endpoint), "http://") && !cfg.Insecure {
+		return nil, fmt.Errorf("insecure http:// telemetry.otel.endpoint %q requires insecure=true", endpoint)
+	}
+	if endpoint == "" && proto == "http" && !cfg.Insecure {
+		return nil, fmt.Errorf("empty telemetry.otel.endpoint defaults to insecure http://localhost:4318 and requires insecure=true")
+	}
+
 	var tlsCfg *tls.Config
 	if !cfg.Insecure || cfg.TLS.CertFile != "" || cfg.TLS.ClientCAFile != "" {
 		var err error
@@ -289,14 +297,15 @@ func (s *Span) RecordError(err error) {
 	s.mu.Unlock()
 }
 
-// SetStatus sets the OTLP status code and optional non-PHI message.
+// SetStatus sets the OTLP status code and optional sanitized non-PHI message.
 func (s *Span) SetStatus(code SpanStatusCode, msg string) {
 	if s == nil || !s.sampled {
 		return
 	}
+	clean := sanitizeStatusMessage(msg)
 	s.mu.Lock()
 	s.statusCode = code
-	s.statusMsg = msg
+	s.statusMsg = clean
 	s.mu.Unlock()
 }
 
@@ -532,7 +541,7 @@ func (p *Provider) getGRPCConn() (*grpc.ClientConn, error) {
 		target = "passthrough:///" + target
 	}
 	var creds credentials.TransportCredentials
-	if p.insec || strings.HasPrefix(strings.ToLower(p.endpoint), "http://") {
+	if p.insec {
 		creds = insecure.NewCredentials()
 	} else {
 		creds = credentials.NewTLS(p.tlsCfg)

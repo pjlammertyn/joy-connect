@@ -56,9 +56,10 @@ export function extractExternalSystems(flows: Flow[]): ExternalSystemNode[] {
         (typeof props.addr === "string" && props.addr) ||
         "";
       if (!endpoint) continue;
+      const sanitized = endpoint.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1***@");
       out.push({
         id: `sys:${f.id}:${n.id}`,
-        label: endpoint.slice(0, 26),
+        label: sanitized.slice(0, 26),
         flowId: f.id,
         direction: n.kind === "input" ? "inbound" : "outbound",
       });

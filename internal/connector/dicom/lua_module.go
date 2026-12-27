@@ -68,7 +68,10 @@ func NewLuaInstaller(deps LuaDeps) modules.ExtraInstaller {
 		}
 
 		mod.RawSetString("echo", L.NewFunction(func(L *lua.LState) int {
-			ctx := context.Background()
+			ctx := L.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			cli, err := openClient(ctx, L.CheckString(1), "c_echo")
 			if err != nil {
 				L.Push(lua.LFalse)
@@ -85,7 +88,10 @@ func NewLuaInstaller(deps LuaDeps) modules.ExtraInstaller {
 		}))
 
 		mod.RawSetString("find", L.NewFunction(func(L *lua.LState) int {
-			ctx := context.Background()
+			ctx := L.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			cli, err := openClient(ctx, L.CheckString(1), "c_find")
 			if err != nil {
 				L.Push(lua.LNil)
@@ -162,7 +168,10 @@ func NewLuaInstaller(deps LuaDeps) modules.ExtraInstaller {
 		}))
 
 		mod.RawSetString("worklist", L.NewFunction(func(L *lua.LState) int {
-			ctx := context.Background()
+			ctx := L.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			cli, err := openClient(ctx, L.CheckString(1), "worklist")
 			if err != nil {
 				L.Push(lua.LNil)
@@ -185,7 +194,10 @@ func NewLuaInstaller(deps LuaDeps) modules.ExtraInstaller {
 		}))
 
 		mod.RawSetString("commit_request", L.NewFunction(func(L *lua.LState) int {
-			ctx := context.Background()
+			ctx := L.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			cli, err := openClient(ctx, L.CheckString(1), "storage_commit")
 			if err != nil {
 				L.Push(lua.LNil)
@@ -237,7 +249,10 @@ func NewLuaInstaller(deps LuaDeps) modules.ExtraInstaller {
 		}))
 
 		mod.RawSetString("mpps_event", L.NewFunction(func(L *lua.LState) int {
-			ctx := context.Background()
+			ctx := L.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			cli, err := openClient(ctx, L.CheckString(1), "mpps")
 			if err != nil {
 				L.Push(lua.LNil)

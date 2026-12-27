@@ -67,13 +67,18 @@ type Node struct {
 
 // ClusterEvent is a lightweight cross-node notification stored in cluster_events.
 type ClusterEvent struct {
-	Seq          int64  `json:"seq"`
-	OriginNodeID string `json:"origin_node_id"`
-	Topic        string `json:"topic"`
-	EventType    string `json:"event_type"`
-	FlowID       string `json:"flow_id"`
-	PayloadJSON  string `json:"payload_json"`
-	CreatedAtNs  int64  `json:"created_at_ns"`
+	Seq              int64  `json:"seq"`
+	OriginNodeID     string `json:"origin_node_id"`
+	Topic            string `json:"topic"`
+	EventType        string `json:"event_type"`
+	FlowID           string `json:"flow_id"`
+	PayloadJSON      string `json:"payload_json"`
+	OwnerPrincipalID string `json:"owner_principal_id,omitempty"`
+	RequiredPerm     string `json:"required_perm,omitempty"`
+	ResourceKind     string `json:"resource_kind,omitempty"`
+	FlowTagsJSON     string `json:"flow_tags_json,omitempty"`
+	FlowGroup        string `json:"flow_group,omitempty"`
+	CreatedAtNs      int64  `json:"created_at_ns"`
 }
 
 // StatusReport summarizes current cluster membership and held leases.
@@ -161,6 +166,21 @@ func (c *Coordinator) LeaseTTL() time.Duration {
 	return c.leaseTTL
 }
 
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (c *Coordinator) clusterNowNs(ctx context.Context, q rowQuerier) (int64, error) {
+	if c.store.IsPostgres() {
+		var ns int64
+		if err := q.QueryRowContext(ctx, `SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000000 AS BIGINT)`).Scan(&ns); err != nil {
+			return 0, err
+		}
+		return ns, nil
+	}
+	return c.clk.Now().UnixNano(), nil
+}
+
 // AcquireLease attempts to acquire or take over an expired lease with a monotonically increasing fencing token.
 func (c *Coordinator) AcquireLease(ctx context.Context, name string, ttl time.Duration) (Lease, bool, error) {
 	name = strings.TrimSpace(name)
@@ -170,8 +190,6 @@ func (c *Coordinator) AcquireLease(ctx context.Context, name string, ttl time.Du
 	if ttl <= 0 {
 		ttl = c.leaseTTL
 	}
-	nowNs := c.clk.Now().UnixNano()
-	expNs := nowNs + ttl.Nanoseconds()
 
 	var result Lease
 	var acquired bool
@@ -180,6 +198,12 @@ func (c *Coordinator) AcquireLease(ctx context.Context, name string, ttl time.Du
 		Flow: "_cluster_lease",
 		Prio: sqlite.PrioNormal,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			nowNs, err := c.clusterNowNs(ctx, tx)
+			if err != nil {
+				return err
+			}
+			expNs := nowNs + ttl.Nanoseconds()
+
 			selectSQL := `SELECT holder_id, fencing_token, acquired_at_ns, expires_at_ns FROM cluster_leases WHERE lease_name = ?`
 			if c.store.IsPostgres() {
 				selectSQL += " FOR UPDATE"
@@ -187,7 +211,7 @@ func (c *Coordinator) AcquireLease(ctx context.Context, name string, ttl time.Du
 
 			var curHolder string
 			var curToken, curAcq, curExp int64
-			err := tx.QueryRowContext(ctx, selectSQL, name).Scan(&curHolder, &curToken, &curAcq, &curExp)
+			err = tx.QueryRowContext(ctx, selectSQL, name).Scan(&curHolder, &curToken, &curAcq, &curExp)
 			if err == sql.ErrNoRows {
 				res, insErr := tx.ExecContext(ctx, `
 					INSERT INTO cluster_leases(lease_name, holder_id, fencing_token, acquired_at_ns, renewed_at_ns, expires_at_ns)
@@ -271,8 +295,6 @@ func (c *Coordinator) RenewLease(ctx context.Context, name string, fencingToken 
 	if ttl <= 0 {
 		ttl = c.leaseTTL
 	}
-	nowNs := c.clk.Now().UnixNano()
-	expNs := nowNs + ttl.Nanoseconds()
 
 	var renewed bool
 	var out Lease
@@ -280,6 +302,11 @@ func (c *Coordinator) RenewLease(ctx context.Context, name string, fencingToken 
 		Flow: "_cluster_lease",
 		Prio: sqlite.PrioNormal,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			nowNs, err := c.clusterNowNs(ctx, tx)
+			if err != nil {
+				return err
+			}
+			expNs := nowNs + ttl.Nanoseconds()
 			res, err := tx.ExecContext(ctx, `
 				UPDATE cluster_leases
 				SET renewed_at_ns = ?, expires_at_ns = ?
@@ -328,10 +355,13 @@ func (c *Coordinator) ReleaseLease(ctx context.Context, name string, fencingToke
 
 // CheckFencingToken reports whether this node still holds an unexpired lease at fencingToken.
 func (c *Coordinator) CheckFencingToken(ctx context.Context, name string, fencingToken int64) (bool, error) {
-	nowNs := c.clk.Now().UnixNano()
+	nowNs, err := c.clusterNowNs(ctx, c.store.Reader())
+	if err != nil {
+		return false, err
+	}
 	var holder string
 	var token, expNs int64
-	err := c.store.Reader().QueryRowContext(ctx, `
+	err = c.store.Reader().QueryRowContext(ctx, `
 		SELECT holder_id, fencing_token, expires_at_ns
 		FROM cluster_leases
 		WHERE lease_name = ?
@@ -549,6 +579,21 @@ func (c *Coordinator) Status(ctx context.Context) (StatusReport, error) {
 
 // PublishEvent inserts an event into cluster_events for peer nodes and prunes expired events.
 func (c *Coordinator) PublishEvent(ctx context.Context, topic, eventType, flowID, payloadJSON string) (int64, error) {
+	return c.PublishEventWithMeta(ctx, ClusterEvent{
+		Topic:       topic,
+		EventType:   eventType,
+		FlowID:      flowID,
+		PayloadJSON: payloadJSON,
+	})
+}
+
+// PublishEventWithMeta inserts a cluster event carrying full authorization metadata.
+// Owner-scoped private events (OwnerPrincipalID != "") are refused and never persisted.
+func (c *Coordinator) PublishEventWithMeta(ctx context.Context, ev ClusterEvent) (int64, error) {
+	if strings.TrimSpace(ev.OwnerPrincipalID) != "" {
+		return 0, errs.New(errs.KindForbidden, "cluster_private_event_forbidden", "cannot publish owner-scoped event to cluster_events")
+	}
+	payloadJSON := ev.PayloadJSON
 	if strings.TrimSpace(payloadJSON) == "" {
 		payloadJSON = "{}"
 	}
@@ -561,10 +606,16 @@ func (c *Coordinator) PublishEvent(ctx context.Context, topic, eventType, flowID
 		Prio: sqlite.PrioLow,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
 			if err := tx.QueryRowContext(ctx, `
-				INSERT INTO cluster_events(origin_node_id, topic, event_type, flow_id, payload_json, created_at_ns)
-				VALUES (?, ?, ?, ?, ?, ?)
+				INSERT INTO cluster_events(
+					origin_node_id, topic, event_type, flow_id, payload_json,
+					owner_principal_id, required_perm, resource_kind, flow_tags_json, flow_group,
+					created_at_ns
+				)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				RETURNING seq
-			`, c.nodeID, topic, eventType, flowID, payloadJSON, nowNs).Scan(&seq); err != nil {
+			`, c.nodeID, ev.Topic, ev.EventType, ev.FlowID, payloadJSON,
+				"", ev.RequiredPerm, ev.ResourceKind, ev.FlowTagsJSON, ev.FlowGroup,
+				nowNs).Scan(&seq); err != nil {
 				return err
 			}
 			_, _ = tx.ExecContext(ctx, `DELETE FROM cluster_events WHERE created_at_ns < ?`, cutoffNs)
@@ -580,7 +631,9 @@ func (c *Coordinator) PollEvents(ctx context.Context, afterSeq int64, limit int)
 		limit = maxLeaseAcquireBatchLimit
 	}
 	rows, err := c.store.Reader().QueryContext(ctx, `
-		SELECT seq, origin_node_id, topic, event_type, flow_id, payload_json, created_at_ns
+		SELECT seq, origin_node_id, topic, event_type, flow_id, payload_json,
+		       owner_principal_id, required_perm, resource_kind, flow_tags_json, flow_group,
+		       created_at_ns
 		FROM cluster_events
 		WHERE seq > ?
 		ORDER BY seq ASC
@@ -595,7 +648,11 @@ func (c *Coordinator) PollEvents(ctx context.Context, afterSeq int64, limit int)
 	var events []ClusterEvent
 	for rows.Next() {
 		var ev ClusterEvent
-		if err := rows.Scan(&ev.Seq, &ev.OriginNodeID, &ev.Topic, &ev.EventType, &ev.FlowID, &ev.PayloadJSON, &ev.CreatedAtNs); err != nil {
+		if err := rows.Scan(
+			&ev.Seq, &ev.OriginNodeID, &ev.Topic, &ev.EventType, &ev.FlowID, &ev.PayloadJSON,
+			&ev.OwnerPrincipalID, &ev.RequiredPerm, &ev.ResourceKind, &ev.FlowTagsJSON, &ev.FlowGroup,
+			&ev.CreatedAtNs,
+		); err != nil {
 			return nil, highSeq, err
 		}
 		if ev.Seq > highSeq {

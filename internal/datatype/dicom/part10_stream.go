@@ -44,6 +44,18 @@ func ParsePart10Streaming(ctx context.Context, r io.Reader, blobStore *blob.Stor
 	if limit <= 0 {
 		limit = DefaultInlineLimit
 	}
+	maxInline := opts.MaxInlineValueBytes
+	if maxInline <= 0 {
+		maxInline = DefaultMaxInlineValueBytes
+	}
+	maxEncapBytes := opts.MaxEncapBytes
+	if maxEncapBytes <= 0 {
+		maxEncapBytes = DefaultMaxEncapBytes
+	}
+	maxEncapFrags := opts.MaxEncapFragments
+	if maxEncapFrags <= 0 {
+		maxEncapFrags = DefaultMaxEncapFragments
+	}
 
 	br := bufio.NewReaderSize(r, dicomStreamBufSize)
 	var header [132]byte
@@ -98,7 +110,7 @@ func ParsePart10Streaming(ctx context.Context, r io.Reader, blobStore *blob.Stor
 
 		if vlen == undefinedVL {
 			if blobStore != nil && grp == 0x7FE0 && elem == 0x0010 {
-				fragR := newEncapPixelReader(ctx, br)
+				fragR := newEncapPixelReader(ctx, br, maxEncapBytes, maxEncapFrags)
 				ref, _, putErr := blobStore.Put(ctx, fragR, blob.PutOptions{
 					Type:  "application/octet-stream",
 					Owner: "dicom_bulk",
@@ -143,6 +155,9 @@ func ParsePart10Streaming(ctx context.Context, r io.Reader, blobStore *blob.Stor
 			continue
 		}
 
+		if int64(vlen) > int64(maxInline) {
+			return nil, nil, errs.New(errs.KindPayloadTooLarge, "dicom.value_too_large", fmt.Sprintf("element (%04X,%04X) length %d exceeds max_inline_value_bytes (%d)", grp, elem, vlen, maxInline))
+		}
 		valBytes := make([]byte, int(vlen))
 		if _, rerr := io.ReadFull(br, valBytes); rerr != nil {
 			return nil, nil, errs.Wrap(errs.KindValidation, "dicom.part10_parse_failed", fmt.Sprintf("read value for (%04X,%04X)", grp, elem), rerr)
@@ -421,8 +436,9 @@ func decodeStreamElementValue(
 }
 
 func skipUndefinedElement(ctx context.Context, r io.Reader) error {
+	depth := 1
 	var hdr [8]byte
-	for {
+	for depth > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -432,12 +448,14 @@ func skipUndefinedElement(ctx context.Context, r io.Reader) error {
 		grp := binary.LittleEndian.Uint16(hdr[0:2])
 		elem := binary.LittleEndian.Uint16(hdr[2:4])
 		itemLen := binary.LittleEndian.Uint32(hdr[4:8])
-		if grp == 0xFFFE && elem == 0xE0DD {
-			return nil
+		if grp == 0xFFFE && (elem == 0xE0DD || elem == 0xE00D) {
+			depth--
+			continue
 		}
 		if itemLen == undefinedVL {
-			if err := skipUndefinedElement(ctx, r); err != nil {
-				return err
+			depth++
+			if depth > maxUndefinedSkipDepth {
+				return errs.New(errs.KindValidation, "dicom.max_nesting_depth", fmt.Sprintf("undefined-length element nesting exceeds %d", maxUndefinedSkipDepth))
 			}
 			continue
 		}
@@ -447,18 +465,34 @@ func skipUndefinedElement(ctx context.Context, r io.Reader) error {
 			}
 		}
 	}
+	return nil
 }
 
 // encapPixelReader streams PS3.5 encapsulated PixelData fragments (FFFE,E000 items until FFFE,E0DD).
 type encapPixelReader struct {
-	ctx       context.Context
-	r         io.Reader
-	remaining int64
-	done      bool
+	ctx          context.Context
+	r            io.Reader
+	remaining    int64
+	totalBytes   int64
+	maxBytes     int64
+	fragments    int
+	maxFragments int
+	done         bool
 }
 
-func newEncapPixelReader(ctx context.Context, r io.Reader) *encapPixelReader {
-	return &encapPixelReader{ctx: ctx, r: r}
+func newEncapPixelReader(ctx context.Context, r io.Reader, maxBytes int64, maxFragments int) *encapPixelReader {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxEncapBytes
+	}
+	if maxFragments <= 0 {
+		maxFragments = DefaultMaxEncapFragments
+	}
+	return &encapPixelReader{
+		ctx:          ctx,
+		r:            r,
+		maxBytes:     maxBytes,
+		maxFragments: maxFragments,
+	}
 }
 
 func (e *encapPixelReader) Read(p []byte) (int, error) {
@@ -484,6 +518,13 @@ func (e *encapPixelReader) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if elem == 0xE000 {
+			e.fragments++
+			if e.fragments > e.maxFragments {
+				return 0, errs.New(errs.KindPayloadTooLarge, "dicom.too_many_fragments", fmt.Sprintf("encapsulated PixelData exceeds max fragments (%d)", e.maxFragments))
+			}
+			if int64(itemLen) > e.maxBytes-e.totalBytes {
+				return 0, errs.New(errs.KindPayloadTooLarge, "dicom.encap_too_large", fmt.Sprintf("encapsulated PixelData exceeds max bytes (%d)", e.maxBytes))
+			}
 			e.remaining = int64(itemLen)
 			continue
 		}
@@ -500,6 +541,10 @@ func (e *encapPixelReader) Read(p []byte) (int, error) {
 	}
 	n, err := e.r.Read(p[:toRead])
 	e.remaining -= int64(n)
+	e.totalBytes += int64(n)
+	if e.totalBytes > e.maxBytes {
+		return n, errs.New(errs.KindPayloadTooLarge, "dicom.encap_too_large", fmt.Sprintf("encapsulated PixelData exceeds max bytes (%d)", e.maxBytes))
+	}
 	if errors.Is(err, io.EOF) && e.remaining == 0 {
 		// Item finished right at underlying EOF? Continue to wait for E0DD unless next read sees EOF.
 		return n, nil

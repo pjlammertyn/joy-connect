@@ -4,10 +4,12 @@ package connections
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 
 	"github.com/pjlammertyn/joy-connect/internal/errs"
+	"github.com/pjlammertyn/joy-connect/internal/logging"
 )
 
 // Kind enumerates supported connection profile types.
@@ -26,15 +28,49 @@ const (
 
 var validNameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 
-var plaintextSecretKeys = map[string]struct{}{
-	"password":      {},
-	"client_secret": {},
-	"api_key":       {},
-	"private_key":   {},
-	"bearer_token":  {},
-	"secret":        {},
-	"passphrase":    {},
-	"token":         {},
+var plaintextSecretSubstrings = []string{
+	"password",
+	"passwd",
+	"client_secret",
+	"api_key",
+	"apikey",
+	"private_key",
+	"privatekey",
+	"bearer_token",
+	"access_key",
+	"signing_key",
+	"client_key",
+	"secret",
+	"passphrase",
+	"credential",
+	"authorization",
+	"cookie",
+	"token",
+}
+
+var safeSecretRefSuffixes = []string{
+	"_ref", "_file", "_path", "_env", "_name", "_id", "_type", "_mode",
+	"_header", "_url", "_endpoint", "_ttl", "_seconds", "_enabled",
+	"_scheme", "_format", "_param", "_claim", "_field",
+}
+
+func isSensitiveConfigKey(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	for _, sfx := range safeSecretRefSuffixes {
+		if strings.HasSuffix(lk, sfx) {
+			return false
+		}
+	}
+	for _, needle := range plaintextSecretSubstrings {
+		if strings.Contains(lk, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSecretRef(str string) bool {
+	return strings.HasPrefix(str, "secret:") || strings.HasPrefix(str, "${secret:")
 }
 
 // Profile defines a named, reusable external endpoint configuration stored without inline secrets.
@@ -56,6 +92,7 @@ type Grant struct {
 	FlowID       string   `json:"flow_id"`
 	ProfileName  string   `json:"profile_name"`
 	Capabilities []string `json:"capabilities"`
+	RequestedBy  string   `json:"requested_by,omitempty"`
 	ApprovedBy   string   `json:"approved_by"`
 	CreatedAtNs  int64    `json:"created_at_ns"`
 }
@@ -151,6 +188,50 @@ func stringField(m map[string]any, key string) string {
 	return strings.TrimSpace(s)
 }
 
+// Redacted returns a copy of p with any suspicious plaintext secrets or URL userinfo masked.
+func (p Profile) Redacted() Profile {
+	cp := p
+	if p.Config != nil {
+		cp.Config = redactConfigValue(p.Config).(map[string]any)
+	}
+	return cp
+}
+
+func redactConfigValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if isSensitiveConfigKey(k) {
+				if str, ok := val.(string); ok && isSecretRef(str) {
+					out[k] = str
+					continue
+				}
+				out[k] = logging.RedactedValue
+				continue
+			}
+			out[k] = redactConfigValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactConfigValue(item)
+		}
+		return out
+	case string:
+		if strings.Contains(x, "://") {
+			if u, err := url.Parse(x); err == nil && u.User != nil {
+				u.User = url.User(logging.RedactedValue)
+				return u.String()
+			}
+		}
+		return x
+	default:
+		return v
+	}
+}
+
 func checkNoPlaintextSecrets(v any, path string) error {
 	switch x := v.(type) {
 	case map[string]any:
@@ -160,9 +241,9 @@ func checkNoPlaintextSecrets(v any, path string) error {
 			if path != "" {
 				nextPath = path + "." + k
 			}
-			if _, sensitive := plaintextSecretKeys[lk]; sensitive {
+			if isSensitiveConfigKey(lk) {
 				str, isStr := val.(string)
-				if !isStr || (!strings.HasPrefix(str, "secret:") && !strings.HasPrefix(str, "${secret:")) {
+				if !isStr || !isSecretRef(str) {
 					return errs.New(errs.KindValidation, "conn.plaintext_secret",
 						fmt.Sprintf("field %q must reference a secret (use %s_ref or secret:<name>)", nextPath, lk))
 				}
@@ -175,6 +256,13 @@ func checkNoPlaintextSecrets(v any, path string) error {
 		for i, item := range x {
 			if err := checkNoPlaintextSecrets(item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
 				return err
+			}
+		}
+	case string:
+		if strings.Contains(x, "://") {
+			if u, err := url.Parse(x); err == nil && u.User != nil {
+				return errs.New(errs.KindValidation, "conn.plaintext_secret",
+					fmt.Sprintf("field %q must not contain URL userinfo credentials", path))
 			}
 		}
 	}

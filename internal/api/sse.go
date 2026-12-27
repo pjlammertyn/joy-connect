@@ -3,6 +3,8 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,17 +24,17 @@ const defaultSSEHeartbeat = 15 * time.Second
 
 // SSEEvent describes an internal event broadcast to authorized SSE subscribers (api.md §7).
 type SSEEvent struct {
-	ID           uint64             `json:"id"`
+	ID               uint64             `json:"id"`
 	Topic            string             `json:"topic"`
 	EventType        string             `json:"event_type,omitempty"`
 	FlowID           string             `json:"flow_id,omitempty"`
 	OwnerPrincipalID string             `json:"-"`
 	FlowTags         []string           `json:"-"`
-	FlowGroup    string             `json:"-"`
-	RequiredPerm authz.Perm         `json:"-"`
-	ResourceKind authz.ResourceKind `json:"-"`
-	Data         any                `json:"data"`
-	Timestamp    time.Time          `json:"ts"`
+	FlowGroup        string             `json:"-"`
+	RequiredPerm     authz.Perm         `json:"-"`
+	ResourceKind     authz.ResourceKind `json:"-"`
+	Data             any                `json:"data"`
+	Timestamp        time.Time          `json:"ts"`
 }
 
 type ringEntry struct {
@@ -41,12 +43,15 @@ type ringEntry struct {
 }
 
 type sseSub struct {
-	id        uint64
-	principal authz.Principal
-	topics    map[string]struct{}
-	ch        chan ringEntry
-	dropCh    chan struct{}
-	dropOnce  sync.Once
+	id          uint64
+	principal   authz.Principal
+	principalID string
+	sessionHash string
+	tokenID     string
+	topics      map[string]struct{}
+	ch          chan ringEntry
+	dropCh      chan struct{}
+	dropOnce    sync.Once
 }
 
 func (s *sseSub) triggerDrop() {
@@ -80,15 +85,17 @@ type SSEHub struct {
 	clk       clock.Clock
 	heartbeat time.Duration
 
-	mu           sync.Mutex
-	clusterPub   func(topic, eventType, flowID, payloadJSON string)
-	nextID       uint64
-	minDroppedID uint64
-	entries      []ringEntry
-	subs         map[uint64]*sseSub
-	perUser      map[string]int
-	nextSubID    uint64
-	closed       bool
+	mu             sync.Mutex
+	clusterPub     func(topic, eventType, flowID, payloadJSON string)
+	clusterPubMeta func(ev SSEEvent, payloadJSON string)
+	validatorFn    func(sessionHash, tokenID, principalID string) bool
+	nextID         uint64
+	minDroppedID   uint64
+	entries        []ringEntry
+	subs           map[uint64]*sseSub
+	perUser        map[string]int
+	nextSubID      uint64
+	closed         bool
 }
 
 // NewSSEHub constructs an SSEHub with defaults applied from config.SSEConfig.
@@ -126,17 +133,93 @@ func NewSSEHub(cfg config.SSEConfig, eval *authz.Evaluator, clk clock.Clock, hea
 }
 
 // SetClusterPublisher registers an optional hook invoked on local Publish calls
-// to propagate events across multi-node HA peers without echoing remote events back.
+// to propagate non-private events across multi-node HA peers without echoing remote events back.
 func (h *SSEHub) SetClusterPublisher(fn func(topic, eventType, flowID, payloadJSON string)) {
 	h.mu.Lock()
 	h.clusterPub = fn
 	h.mu.Unlock()
 }
 
-// Publish records ev locally and forwards it to any registered HA cluster event publisher.
+// SetClusterPublisherWithMeta registers a cluster publisher receiving full event authorization metadata.
+// Owner-scoped private events (OwnerPrincipalID != "") are never passed to cluster publishers.
+func (h *SSEHub) SetClusterPublisherWithMeta(fn func(ev SSEEvent, payloadJSON string)) {
+	h.mu.Lock()
+	h.clusterPubMeta = fn
+	h.mu.Unlock()
+}
+
+// SetValidator registers an optional callback invoked on SSE heartbeat ticks to drop
+// revoked or expired sessions/tokens.
+func (h *SSEHub) SetValidator(fn func(sessionHash, tokenID, principalID string) bool) {
+	h.mu.Lock()
+	h.validatorFn = fn
+	h.mu.Unlock()
+}
+
+// DropBySession immediately disconnects all active SSE streams bound to sessionID (raw token or hash).
+func (h *SSEHub) DropBySession(sessionID string) int {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(sessionID))
+	hashed := hex.EncodeToString(sum[:])
+	h.mu.Lock()
+	dropped := 0
+	for _, sub := range h.subs {
+		if sub.sessionHash != "" && (sub.sessionHash == hashed || sub.sessionHash == sessionID) {
+			sub.triggerDrop()
+			dropped++
+		}
+	}
+	h.mu.Unlock()
+	return dropped
+}
+
+// DropByToken immediately disconnects all active SSE streams authenticated by tokenID.
+func (h *SSEHub) DropByToken(tokenID string) int {
+	if strings.TrimSpace(tokenID) == "" {
+		return 0
+	}
+	h.mu.Lock()
+	dropped := 0
+	for _, sub := range h.subs {
+		if sub.tokenID == tokenID {
+			sub.triggerDrop()
+			dropped++
+		}
+	}
+	h.mu.Unlock()
+	return dropped
+}
+
+// DropByPrincipal immediately disconnects all active SSE streams belonging to principalID.
+func (h *SSEHub) DropByPrincipal(principalID string) int {
+	if strings.TrimSpace(principalID) == "" {
+		return 0
+	}
+	h.mu.Lock()
+	dropped := 0
+	for _, sub := range h.subs {
+		if sub.principalID == principalID || sub.principal.ID == principalID {
+			sub.triggerDrop()
+			dropped++
+		}
+	}
+	h.mu.Unlock()
+	return dropped
+}
+
+// Publish records ev locally and forwards non-private events to any registered HA cluster event publisher.
 func (h *SSEHub) Publish(ev SSEEvent) uint64 {
-	id, payloadJSON, pub := h.publishInternal(ev)
-	if id != 0 && pub != nil {
+	id, payloadJSON, pub, pubMeta := h.publishInternal(ev)
+	// Never bridge owner-scoped private events (e.g. interactive Lua debug frames) across cluster peers (H-9).
+	if id == 0 || strings.TrimSpace(ev.OwnerPrincipalID) != "" {
+		return id
+	}
+	ev.ID = id
+	if pubMeta != nil {
+		pubMeta(ev, payloadJSON)
+	} else if pub != nil {
 		pub(ev.Topic, ev.EventType, ev.FlowID, payloadJSON)
 	}
 	return id
@@ -145,11 +228,11 @@ func (h *SSEHub) Publish(ev SSEEvent) uint64 {
 // PublishLocal records ev in the local ring buffer and dispatches it to eligible local subscribers
 // without re-broadcasting to cluster peers.
 func (h *SSEHub) PublishLocal(ev SSEEvent) uint64 {
-	id, _, _ := h.publishInternal(ev)
+	id, _, _, _ := h.publishInternal(ev)
 	return id
 }
 
-func (h *SSEHub) publishInternal(ev SSEEvent) (uint64, string, func(topic, eventType, flowID, payloadJSON string)) {
+func (h *SSEHub) publishInternal(ev SSEEvent) (uint64, string, func(topic, eventType, flowID, payloadJSON string), func(ev SSEEvent, payloadJSON string)) {
 	now := h.clk.Now().UTC()
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = now
@@ -162,9 +245,10 @@ func (h *SSEHub) publishInternal(ev SSEEvent) (uint64, string, func(topic, event
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return 0, "", nil
+		return 0, "", nil, nil
 	}
 	pub := h.clusterPub
+	pubMeta := h.clusterPubMeta
 
 	h.nextID++
 	ev.ID = h.nextID
@@ -184,7 +268,7 @@ func (h *SSEHub) publishInternal(ev SSEEvent) (uint64, string, func(topic, event
 		}
 	}
 	h.mu.Unlock()
-	return ev.ID, string(dataBytes), pub
+	return ev.ID, string(dataBytes), pub, pubMeta
 }
 
 // ServeHTTP streams SSE events to principal filtered by topics and Last-Event-ID resume.
@@ -206,7 +290,18 @@ func (h *SSEHub) ServeHTTP(w http.ResponseWriter, r *http.Request, principal aut
 		}
 	}
 
-	sub, replay, needResync, err := h.subscribe(principal, topicSet, lastID)
+	var sessHash, tokenID string
+	if ac, ok := AuthFromContext(r.Context()); ok {
+		if ac.Session != nil && ac.Session.ID != "" {
+			sum := sha256.Sum256([]byte(ac.Session.ID))
+			sessHash = hex.EncodeToString(sum[:])
+		}
+		if ac.Token != nil {
+			tokenID = ac.Token.ID
+		}
+	}
+
+	sub, replay, needResync, err := h.subscribeWithMeta(principal, principal.ID, sessHash, tokenID, topicSet, lastID)
 	if err != nil {
 		return err
 	}
@@ -241,6 +336,12 @@ func (h *SSEHub) ServeHTTP(w http.ResponseWriter, r *http.Request, principal aut
 			writeSSEFrame(w, item)
 			flusher.Flush()
 		case <-ticker.C():
+			h.mu.Lock()
+			valFn := h.validatorFn
+			h.mu.Unlock()
+			if valFn != nil && !valFn(sub.sessionHash, sub.tokenID, sub.principalID) {
+				return nil
+			}
 			_, _ = fmt.Fprint(w, ":\n\n")
 			flusher.Flush()
 		}
@@ -280,6 +381,10 @@ func ParseTopics(raw string) []string {
 }
 
 func (h *SSEHub) subscribe(principal authz.Principal, topicSet map[string]struct{}, lastID uint64) (*sseSub, []ringEntry, bool, error) {
+	return h.subscribeWithMeta(principal, principal.ID, "", "", topicSet, lastID)
+}
+
+func (h *SSEHub) subscribeWithMeta(principal authz.Principal, principalID, sessionHash, tokenID string, topicSet map[string]struct{}, lastID uint64) (*sseSub, []ringEntry, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -297,11 +402,14 @@ func (h *SSEHub) subscribe(principal authz.Principal, topicSet map[string]struct
 
 	h.nextSubID++
 	sub := &sseSub{
-		id:        h.nextSubID,
-		principal: principal,
-		topics:    topicSet,
-		ch:        make(chan ringEntry, h.cfg.BufferEvents),
-		dropCh:    make(chan struct{}),
+		id:          h.nextSubID,
+		principal:   principal,
+		principalID: principalID,
+		sessionHash: sessionHash,
+		tokenID:     tokenID,
+		topics:      topicSet,
+		ch:          make(chan ringEntry, h.cfg.BufferEvents),
+		dropCh:      make(chan struct{}),
 	}
 
 	var replay []ringEntry

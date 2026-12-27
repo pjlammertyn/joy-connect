@@ -20,8 +20,11 @@ type SendOutcome struct {
 
 // Destination executes `function send(msg, ctx)` custom Lua destination scripts.
 type Destination struct {
-	flowID   string
-	registry *modules.Registry
+	flowID      string
+	registry    *modules.Registry
+	sandboxMode string
+	maxMemoryMB int
+	limits      script.Limits
 }
 
 // NewDestination creates a script Destination connector.
@@ -29,11 +32,21 @@ func NewDestination(flowID string, reg *modules.Registry) *Destination {
 	return &Destination{flowID: flowID, registry: reg}
 }
 
+// SetSandboxOptions configures optional sandbox mode, memory cap, and execution limits.
+func (d *Destination) SetSandboxOptions(mode string, maxMemoryMB int, limits script.Limits) {
+	d.sandboxMode = mode
+	d.maxMemoryMB = maxMemoryMB
+	d.limits = limits
+}
+
 // Send runs code's `send(msg, ctx)` with full connector budgets and returns SendOutcome.
 func (d *Destination) Send(ctx context.Context, code string, payload []byte, sourceMap map[string]any) (SendOutcome, error) {
 	var outcomeStatus, outcomeMsg string
 
 	eng := script.NewEngine(script.EngineOptions{
+		SandboxMode: d.sandboxMode,
+		MaxMemoryMB: d.maxMemoryMB,
+		Limits:      d.limits,
 		ExtraBaseInstaller: func(L *lua.LState, base *lua.LTable) {
 			if d.registry != nil {
 				d.registry.InstallBase(L, base)
@@ -61,6 +74,7 @@ func (d *Destination) Send(ctx context.Context, code string, payload []byte, sou
 			}))
 		},
 	})
+	defer func() { _ = eng.Close() }()
 
 	wrapped := code + "\nfunction transform(msg, ctx)\n  if type(send) ~= 'function' then error('send(msg, ctx) function not defined') end\n  local res = send(msg, ctx)\n  _set_send_result(res)\n  return msg\nend\n"
 	comp, err := eng.Compile(ctx, script.Source{

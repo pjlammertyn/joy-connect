@@ -41,6 +41,10 @@ var forbiddenGlobals = map[string]bool{
 	"print":          true,
 	"module":         true,
 	"collectgarbage": true,
+	"getfenv":        true,
+	"setfenv":        true,
+	"gcinfo":         true,
+	"newproxy":       true,
 }
 
 var allowedGlobals = map[string]bool{
@@ -50,7 +54,7 @@ var allowedGlobals = map[string]bool{
 	"tonumber": true, "tostring": true, "type": true, "error": true,
 	"pcall": true, "xpcall": true, "unpack": true, "assert": true,
 	"rawget": true, "rawset": true, "rawequal": true,
-	"getmetatable": true, "setmetatable": true, "getfenv": true,
+	"getmetatable": true, "setmetatable": true,
 	"require": true, "_G": true, "_VERSION": true,
 	"json": true, "xml": true, "hl7": true, "convert": true,
 	"time": true, "utf8": true, "base64": true, "hex": true,

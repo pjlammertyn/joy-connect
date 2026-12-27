@@ -46,6 +46,7 @@ export interface AuditRecord {
 
 export interface AuditVerifyRequest {
   from_id?: number;
+  anchor?: HeadAnchor;
 }
 
 export interface Binding {
@@ -192,6 +193,12 @@ export interface FlowsNode {
   template?: string;
   queue?: QueueConfig;
   metadata_extract?: Record<string, string[]>;
+}
+
+export interface HeadAnchor {
+  timestamp_ns: number;
+  last_id: number;
+  last_hash?: string;
 }
 
 export interface ImportMirthResponse {

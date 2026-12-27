@@ -193,7 +193,7 @@ jobs:
 
       - name: Staticcheck
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref_type == 'tag'
-        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
   security:
     name: Security Scans & SBOMs (govulncheck, gosec, npm audit)
@@ -231,10 +231,10 @@ jobs:
           GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -mod=readonly -buildmode=c-shared -trimpath -ldflags="-s -w" -o internal/script/wasmguestjs/guest_js.wasm ./internal/script/wasmguestjs
 
       - name: Run govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Run gosec
-        run: go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet -severity medium -confidence medium -exclude-generated ./...
+        run: go run github.com/securego/gosec/v2/cmd/gosec@v2.31.0 -quiet -severity medium -confidence medium -exclude-generated ./...
 
       - name: Audit web production dependencies
         working-directory: web
@@ -370,6 +370,7 @@ jobs:
           IMAGE=$(printf '%s' "ghcr.io/${OWNER}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')
           SHORT_SHA="${SHA:0:8}"
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          STAGING_TAG="${IMAGE}:scan-${SHORT_SHA}-${GITHUB_RUN_ID}"
           TAGS="${IMAGE}:${SHORT_SHA}"
           if [ "$REF_TYPE" = "tag" ]; then
             TAGS="${TAGS}"$'\n'"${IMAGE}:${REF_NAME}"$'\n'"${IMAGE}:latest"
@@ -377,6 +378,7 @@ jobs:
             TAGS="${TAGS}"$'\n'"${IMAGE}:edge"
           fi
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "staging_tag=${STAGING_TAG}" >> "$GITHUB_OUTPUT"
           echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
           {
             echo "tags<<EOF"
@@ -394,48 +396,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build image for Trivy scan (${{ matrix.target }})
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: Containerfile
-          target: ${{ matrix.target }}
-          push: false
-          load: true
-          tags: local-scan/${{ matrix.target }}:ci
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            COMMIT=${{ github.sha }}
-            BUILD_DATE=${{ steps.meta.outputs.build_date }}
-          cache-from: type=gha,scope=joy-connect-${{ matrix.target }}
-          cache-to: type=gha,mode=max,scope=joy-connect-${{ matrix.target }}
-
-      - name: Scan image with Trivy (${{ matrix.target }})
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: "v0.77.0"
-          image-ref: "local-scan/${{ matrix.target }}:ci"
-          format: "table"
-          severity: "CRITICAL,HIGH"
-          ignore-unfixed: true
-          exit-code: "1"
-
-      - name: Generate container SBOM (${{ matrix.target }})
-        run: |
-          mkdir -p sboms
-          trivy image --format cyclonedx --output "sboms/sbom-container-${{ matrix.target }}.cdx.json" "local-scan/${{ matrix.target }}:ci"
-          jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' "sboms/sbom-container-${{ matrix.target }}.cdx.json" >/dev/null
-          jq -r '"sbom-container-${{ matrix.target }}.cdx.json: \(.bomFormat) \(.specVersion) (\(.components | length) components)"' "sboms/sbom-container-${{ matrix.target }}.cdx.json"
-
-      - name: Upload container SBOM (${{ matrix.target }})
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: sbom-container-${{ matrix.target }}
-          path: sboms/sbom-container-${{ matrix.target }}.cdx.json
-          retention-days: 90
-
-      - name: Build & Push ${{ matrix.image_name }}
-        id: push
+      - name: Build & Push candidate image for Trivy scan (${{ matrix.target }})
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -444,7 +406,7 @@ jobs:
           push: true
           sbom: true
           provenance: mode=max
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.meta.outputs.staging_tag }}
           build-args: |
             VERSION=${{ github.ref_name }}
             COMMIT=${{ github.sha }}
@@ -455,13 +417,48 @@ jobs:
             org.opencontainers.image.ref.name=${{ github.ref_name }}
             org.opencontainers.image.licenses=MPL-2.0
           cache-from: type=gha,scope=joy-connect-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=joy-connect-${{ matrix.target }}
+
+      - name: Scan image with Trivy (${{ matrix.target }})
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: "v0.77.0"
+          image-ref: "${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
+          format: "table"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Generate container SBOM (${{ matrix.target }})
+        run: |
+          mkdir -p sboms
+          trivy image --format cyclonedx --output "sboms/sbom-container-${{ matrix.target }}.cdx.json" "${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' "sboms/sbom-container-${{ matrix.target }}.cdx.json" >/dev/null
+          jq -r '"sbom-container-${{ matrix.target }}.cdx.json: \(.bomFormat) \(.specVersion) (\(.components | length) components)"' "sboms/sbom-container-${{ matrix.target }}.cdx.json"
+
+      - name: Upload container SBOM (${{ matrix.target }})
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-container-${{ matrix.target }}
+          path: sboms/sbom-container-${{ matrix.target }}.cdx.json
+          retention-days: 90
+
+      - name: Promote scanned digest to release tags (${{ matrix.image_name }})
+        env:
+          IMAGE_REF: "${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            docker buildx imagetools create -t "$tag" "$IMAGE_REF"
+          done <<< "$TAGS"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign image with Cosign (keyless)
         env:
-          IMAGE_REF: "${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}"
+          IMAGE_REF: "${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
         run: cosign sign --yes "${IMAGE_REF}"
 
   package:
@@ -569,7 +566,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: artifacts/*
           generate_release_notes: true
@@ -629,4 +626,4 @@ jobs:
 
       - name: Govulncheck (Linux)
         if: matrix.os == 'ubuntu-latest'
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

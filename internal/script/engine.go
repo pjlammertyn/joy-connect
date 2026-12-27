@@ -413,36 +413,68 @@ func (s *LookupStore) Snapshot() map[string]map[string]string {
 	return out
 }
 
+// CleanupList collects per-invocation cleanup hooks (e.g. closing DB handles) executed on script exit.
+type CleanupList struct {
+	mu  sync.Mutex
+	fns []func()
+}
+
+// Add registers fn to run when the invocation completes. Safe to call on a nil receiver.
+func (c *CleanupList) Add(fn func()) {
+	if c == nil || fn == nil {
+		return
+	}
+	c.mu.Lock()
+	c.fns = append(c.fns, fn)
+	c.mu.Unlock()
+}
+
+// Run executes all registered cleanup hooks in LIFO order and clears the list. Safe on nil receiver.
+func (c *CleanupList) Run() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	fns := c.fns
+	c.fns = nil
+	c.mu.Unlock()
+	for i := len(fns) - 1; i >= 0; i-- {
+		fns[i]()
+	}
+}
+
 // Input carries per-invocation message, maps, and metadata schema to Run.
 type Input struct {
-	MessageID        int64
-	ConnectorID      int64
-	FlowID           string
-	FlowName         string
-	ConnectorName    string
-	ReceivedAt       time.Time
-	InboundType      string
-	OutboundType     string
-	Document         any // datatype.Document, *hl7v2.Message, *json.Document, *xml.Document, string
-	RawString        string
-	RespStatus       string
-	RespText         string
-	AckCode          string
-	AckText          string
-	SourceMap        map[string]any
-	FlowMap          map[string]any
-	ConnectorMap     map[string]any
-	ResponseMap      map[string]string
-	ConfigMap        map[string]any
+	MessageID         int64
+	ConnectorID       int64
+	FlowID            string
+	FlowName          string
+	ConnectorName     string
+	ReceivedAt        time.Time
+	InboundType       string
+	OutboundType      string
+	Document          any // datatype.Document, *hl7v2.Message, *json.Document, *xml.Document, string
+	RawString         string
+	RespStatus        string
+	RespText          string
+	AckCode           string
+	AckText           string
+	SourceMap         map[string]any
+	FlowMap           map[string]any
+	ConnectorMap      map[string]any
+	ResponseMap       map[string]string
+	ConfigMap         map[string]any
 	GlobalFlowMap     *SharedMap
 	GlobalMap         *SharedMap
 	GlobalFlowBackend MapBackend // optional proxy backend overriding GlobalFlowMap
 	GlobalBackend     MapBackend // optional proxy backend overriding GlobalMap
 	DisableGlobalMap  bool
-	MetadataSchema   MetadataSchema
-	Limits           *Limits
-	ExtContext       any    // opaque extension context passed to ExtraInvocationInstaller
-	PanicHook        func() // optional test hook to simulate binding Go panic
+	DryRun            bool
+	MetadataSchema    MetadataSchema
+	Limits            *Limits
+	ExtContext        any          // opaque extension context passed to ExtraInvocationInstaller
+	Cleanup           *CleanupList // optional per-invocation cleanup hooks run on exit
+	PanicHook         func()       // optional test hook to simulate binding Go panic
 }
 
 // Output captures mutated documents/maps/metadata/logs from a single script invocation.
@@ -720,7 +752,16 @@ func (c *Compiled) Close() {
 	}
 }
 
-func (e *Engine) verifyEntryPoint(comp *Compiled) error {
+func (e *Engine) verifyEntryPoint(comp *Compiled) (retErr error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			retErr = &Error{
+				Kind:    ErrInternal,
+				Script:  comp.source.Name,
+				Message: fmt.Sprintf("internal panic: %v", rec),
+			}
+		}
+	}()
 	vm := e.newVM(comp, e.limits)
 	defer vm.L.Close()
 

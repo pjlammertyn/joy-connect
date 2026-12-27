@@ -41,6 +41,7 @@ func (e *Engine) newVM(comp *Compiled, lim Limits) *pooledVM {
 	for _, forbidden := range []string{
 		"os", "io", "debug", "package", "require", "module",
 		"dofile", "loadfile", "load", "loadstring", "print",
+		"getfenv", "setfenv", "gcinfo", "newproxy",
 	} {
 		g.RawSetString(forbidden, lua.LNil)
 	}
@@ -77,13 +78,30 @@ func (e *Engine) newVM(comp *Compiled, lim Limits) *pooledVM {
 		loadedLib: make(map[string]lua.LValue),
 	}
 
+	// Track all frozen proxy tables so rawset cannot poison pooled VM state
+	frozen := make(map[*lua.LTable]bool)
+	origRawset := g.RawGetString("rawset")
+	g.RawSetString("rawset", L.NewFunction(func(L *lua.LState) int {
+		tbl := L.CheckTable(1)
+		if frozen[tbl] {
+			L.RaiseError("attempt to modify read-only table")
+			return 0
+		}
+		L.Push(origRawset)
+		L.Push(tbl)
+		L.Push(L.Get(2))
+		L.Push(L.Get(3))
+		L.Call(3, 1)
+		return 1
+	}))
+
 	// Require resolver scoped to vm + comp libraries
 	vm.base.RawSetString("require", e.makeRequireFn(vm, comp, lim))
 
-	// Copy allowed globals into frozen base table, freezing every stdlib/module table recursively
+	// Copy allowed globals into base table, then recursively freeze everything including ExtraBaseInstaller
 	allowedNames := []string{
 		"_VERSION", "assert", "collectgarbage", "coroutine", "error",
-		"getfenv", "getmetatable", "ipairs", "math", "next", "pairs",
+		"getmetatable", "ipairs", "math", "next", "pairs",
 		"pcall", "rawequal", "rawget", "rawset", "select", "setmetatable",
 		"string", "table", "tonumber", "tostring", "type", "unpack", "xpcall",
 		// Custom modules
@@ -91,23 +109,46 @@ func (e *Engine) newVM(comp *Compiled, lim Limits) *pooledVM {
 		"base64", "hex", "hash", "uuid", "regexp", "lookup", "template",
 	}
 	for _, name := range allowedNames {
-		val := g.RawGetString(name)
-		if tbl, ok := val.(*lua.LTable); ok {
-			val = freezeTable(L, tbl)
-		}
-		vm.base.RawSetString(name, val)
+		vm.base.RawSetString(name, g.RawGetString(name))
 	}
 	if e.opts.ExtraBaseInstaller != nil {
 		e.opts.ExtraBaseInstaller(L, vm.base)
 	}
-	vm.base = freezeTable(L, vm.base)
+	seen := make(map[*lua.LTable]*lua.LTable)
+	vm.base = freezeTableRecursive(L, vm.base, seen, frozen)
 	return vm
 }
 
 func freezeTable(L *lua.LState, src *lua.LTable) *lua.LTable {
+	return freezeTableRecursive(L, src, make(map[*lua.LTable]*lua.LTable), make(map[*lua.LTable]bool))
+}
+
+func freezeTableRecursive(L *lua.LState, src *lua.LTable, seen map[*lua.LTable]*lua.LTable, frozen map[*lua.LTable]bool) *lua.LTable {
+	if existing, ok := seen[src]; ok {
+		return existing
+	}
+	if frozen[src] {
+		return src
+	}
+	backing := L.NewTable()
 	proxy := L.NewTable()
+	seen[src] = proxy
+	frozen[proxy] = true
+
+	src.ForEach(func(k, v lua.LValue) {
+		fk := k
+		if kt, ok := k.(*lua.LTable); ok {
+			fk = freezeTableRecursive(L, kt, seen, frozen)
+		}
+		fv := v
+		if vt, ok := v.(*lua.LTable); ok {
+			fv = freezeTableRecursive(L, vt, seen, frozen)
+		}
+		backing.RawSet(fk, fv)
+	})
+
 	mt := L.NewTable()
-	mt.RawSetString("__index", src)
+	mt.RawSetString("__index", backing)
 	mt.RawSetString("__newindex", L.NewFunction(func(L *lua.LState) int {
 		L.RaiseError("attempt to modify read-only table")
 		return 0
@@ -134,7 +175,7 @@ func (e *Engine) makeRequireFn(vm *pooledVM, comp *Compiled, lim Limits) *lua.LF
 		modName := L.CheckString(1)
 
 		// Built-in modules accessible via require
-		if v := vm.base.RawGetString(modName); v != lua.LNil {
+		if v := L.GetField(vm.base, modName); v != lua.LNil {
 			L.Push(v)
 			return 1
 		}
@@ -264,8 +305,106 @@ func wrapBoundedStringLib(L *lua.LState, strTbl *lua.LTable, lim Limits) {
 
 var nestedQuantRe = regexp.MustCompile(`\([^)]*[*+-][^)]*\)[*+]`)
 
+type luaPatAtom struct {
+	token string // ".", "%a", "a", "[...]", etc.
+	quant byte   // 0, '*', '+', '-', '?'
+}
+
 func hasNestedLuaQuantifier(pat string) bool {
-	return nestedQuantRe.MatchString(pat)
+	if nestedQuantRe.MatchString(pat) {
+		return true
+	}
+	atoms := parseLuaPatternAtoms(pat)
+	unboundedByToken := make(map[string]int)
+	totalWildcard := 0
+	for i, a := range atoms {
+		unbounded := a.quant == '*' || a.quant == '+' || a.quant == '-'
+		if !unbounded {
+			continue
+		}
+		if a.token == "." {
+			totalWildcard++
+			if totalWildcard >= 3 {
+				return true
+			}
+		} else {
+			unboundedByToken[a.token]++
+			if unboundedByToken[a.token] >= 3 {
+				return true
+			}
+		}
+		if i > 0 {
+			prev := atoms[i-1]
+			prevUnbounded := prev.quant == '*' || prev.quant == '+' || prev.quant == '-'
+			if prevUnbounded && luaAtomsOverlap(prev.token, a.token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseLuaPatternAtoms(pat string) []luaPatAtom {
+	var atoms []luaPatAtom
+	for i := 0; i < len(pat); {
+		var tok string
+		switch pat[i] {
+		case '%':
+			if i+1 < len(pat) {
+				tok = pat[i : i+2]
+				i += 2
+			} else {
+				tok = "%"
+				i++
+			}
+		case '[':
+			start := i
+			i++
+			if i < len(pat) && pat[i] == '^' {
+				i++
+			}
+			if i < len(pat) && pat[i] == ']' {
+				i++
+			}
+			for i < len(pat) && pat[i] != ']' {
+				if pat[i] == '%' && i+1 < len(pat) {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i < len(pat) {
+				i++ // closing ']'
+			}
+			tok = pat[start:i]
+		case '(', ')':
+			i++
+			continue
+		default:
+			tok = pat[i : i+1]
+			i++
+		}
+		var q byte
+		if i < len(pat) && (pat[i] == '*' || pat[i] == '+' || pat[i] == '-' || pat[i] == '?') {
+			q = pat[i]
+			i++
+		}
+		atoms = append(atoms, luaPatAtom{token: tok, quant: q})
+	}
+	return atoms
+}
+
+func luaAtomsOverlap(a, b string) bool {
+	if a == "." || b == "." || a == b {
+		return true
+	}
+	if strings.HasPrefix(a, "[") || strings.HasPrefix(b, "[") {
+		return true
+	}
+	if strings.HasPrefix(a, "%") && strings.HasPrefix(b, "%") {
+		return strings.EqualFold(a, b) || a == "%w" || b == "%w" || a == "%g" || b == "%g"
+	}
+	return false
 }
 
 func wrapBoundedTableLib(L *lua.LState, tabTbl *lua.LTable, lim Limits) {

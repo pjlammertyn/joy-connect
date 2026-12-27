@@ -16,16 +16,20 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/authz"
 	"github.com/pjlammertyn/joy-connect/internal/cluster"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
+	"github.com/pjlammertyn/joy-connect/internal/logging"
 	"github.com/pjlammertyn/joy-connect/internal/version"
 )
 
+const maxAuditExportLimit = 50000
+
 // AuditRouteDeps configures dependencies for audit query/verify/export and system info/health routes.
 type AuditRouteDeps struct {
-	Audit      *audit.Store
-	Cluster    *cluster.Coordinator
-	DBBackend  string
-	ReadyCheck func(context.Context) error
-	ServerID   string
+	Audit          *audit.Store
+	Cluster        *cluster.Coordinator
+	DBBackend      string
+	ReadyCheck     func(context.Context) error
+	ServerID       string
+	TrustedProxies []string
 }
 
 // AuditListResponse wraps audit query results.
@@ -33,9 +37,10 @@ type AuditListResponse struct {
 	Items []audit.Record `json:"items"`
 }
 
-// AuditVerifyRequest optionally starts chain verification at a given event ID.
+// AuditVerifyRequest optionally starts chain verification at a given event ID and checks an external anchor.
 type AuditVerifyRequest struct {
-	FromID int64 `json:"from_id,omitempty"`
+	FromID int64             `json:"from_id,omitempty"`
+	Anchor *audit.HeadAnchor `json:"anchor,omitempty"`
 }
 
 // AuditExportRequest filters and encodes audit export output (`ndjson` or `csv`).
@@ -153,7 +158,7 @@ func RegisterAuditAndSystemInfoRoutes(reg *Registry, deps AuditRouteDeps) error 
 				if req.FromID <= 0 {
 					req.FromID = 1
 				}
-				rep, err := deps.Audit.Verify(r.Context(), req.FromID, nil)
+				rep, err := deps.Audit.Verify(r.Context(), req.FromID, req.Anchor)
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
@@ -169,7 +174,7 @@ func RegisterAuditAndSystemInfoRoutes(reg *Registry, deps AuditRouteDeps) error 
 			Tags:         []string{"audit"},
 			Permission:   authz.PermAuditExport,
 			ResourceKind: authz.ResourceAudit,
-			Audit:        AuditSyncFailClosed,
+			Audit:        AuditNone, // Recorded synchronously fail-closed before streaming below (M-6).
 			AuditAction:  "audit.export",
 			RateClass:    RateExport,
 			Request:      reflect.TypeOf(AuditExportRequest{}),
@@ -200,22 +205,45 @@ func RegisterAuditAndSystemInfoRoutes(reg *Registry, deps AuditRouteDeps) error 
 				if format == "" {
 					format = audit.FormatNDJSON
 				}
+				if format != audit.FormatNDJSON && format != audit.FormatCSV {
+					WriteProblem(w, r, errs.New(errs.KindValidation, "invalid_export_format", "unsupported export format"))
+					return
+				}
+				limit := req.Limit
+				if limit <= 0 || limit > maxAuditExportLimit {
+					limit = maxAuditExportLimit
+				}
+				ac, _ := AuthFromContext(r.Context())
+				actorType := actorTypeOrDefault(ac.Principal.Type)
+				actorID := ac.Principal.ID
+				actorName := ac.Principal.Name
+				if actorID == "" {
+					actorType = "system"
+					actorID = "anonymous"
+					actorName = "anonymous"
+				}
+				if _, aErr := deps.Audit.RecordSync(r.Context(), audit.NewAuditExportEvent(
+					actorType, actorID, actorName,
+					extractClientIP(r, parseTrustedPrefixes(deps.TrustedProxies)),
+					logging.RequestID(r.Context()),
+					"audit.export",
+					audit.OutcomeSuccess,
+					map[string]any{"format": string(format), "limit": limit, "flow_id": req.FlowID, "action_filter": req.Action},
+				)); aErr != nil {
+					WriteProblem(w, r, aErr)
+					return
+				}
 				ct := "application/x-ndjson; charset=utf-8"
 				if format == audit.FormatCSV {
 					ct = "text/csv; charset=utf-8"
 				}
-				var buf bytes.Buffer
-				if _, err := deps.Audit.Export(r.Context(), audit.QueryFilter{
-					Action: req.Action,
-					FlowID: req.FlowID,
-					Limit:  req.Limit,
-				}, format, &buf); err != nil {
-					WriteProblem(w, r, err)
-					return
-				}
 				w.Header().Set("Content-Type", ct)
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(buf.Bytes())
+				_, _ = deps.Audit.Export(r.Context(), audit.QueryFilter{
+					Action: req.Action,
+					FlowID: req.FlowID,
+					Limit:  limit,
+				}, format, w)
 			}),
 		},
 		{

@@ -8,6 +8,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -641,6 +643,23 @@ func runBackupComplete(args []string, stdout, stderr io.Writer, opts runOptions)
 		fmt.Fprintf(stderr, "create backup dir: %v\n", err)
 		return 1
 	}
+	if err := checkFilePermissions(absOut, true); err != nil {
+		fmt.Fprintf(stderr, "backup dir permission check failed: %v\n", err)
+		return 1
+	}
+
+	var stageDir string
+	if *encrypt {
+		stageDir = filepath.Join(cfg.Storage.DataDir, "tmp")
+		if err := os.MkdirAll(stageDir, 0o700); err != nil {
+			fmt.Fprintf(stderr, "create confined backup staging dir: %v\n", err)
+			return 1
+		}
+		if err := checkFilePermissions(stageDir, true); err != nil {
+			fmt.Fprintf(stderr, "backup staging dir permission check failed: %v\n", err)
+			return 1
+		}
+	}
 
 	cpDB, err := openControlPlane(opts.ctx, cfg, opts)
 	if err != nil {
@@ -649,7 +668,14 @@ func runBackupComplete(args []string, stdout, stderr io.Writer, opts runOptions)
 	}
 	cpStage := filepath.Join(absOut, "control-plane.db")
 	if *encrypt {
-		cpStage = filepath.Join(absOut, ".control-plane.db.plain")
+		var sErr error
+		cpStage, sErr = uniqueBackupStagePath(stageDir, "control-plane")
+		if sErr != nil {
+			_ = cpDB.Close()
+			fmt.Fprintf(stderr, "allocate backup stage path: %v\n", sErr)
+			return 1
+		}
+		defer func() { _ = os.Remove(cpStage) }()
 	}
 	if err := cpDB.Backup(opts.ctx, cpStage); err != nil {
 		_ = cpDB.Close()
@@ -657,6 +683,10 @@ func runBackupComplete(args []string, stdout, stderr io.Writer, opts runOptions)
 		return 1
 	}
 	_ = cpDB.Close()
+	if err := os.Chmod(cpStage, 0o600); err != nil {
+		fmt.Fprintf(stderr, "chmod control-plane backup: %v\n", err)
+		return 1
+	}
 
 	var files []backupFileEntry
 	entry, err := finalizeBackupFile(absOut, "control-plane.db", cpStage, *encrypt, backupKey)
@@ -675,12 +705,23 @@ func runBackupComplete(args []string, stdout, stderr io.Writer, opts runOptions)
 		}
 		audStage := filepath.Join(absOut, "audit.db")
 		if *encrypt {
-			audStage = filepath.Join(absOut, ".audit.db.plain")
+			var sErr error
+			audStage, sErr = uniqueBackupStagePath(stageDir, "audit")
+			if sErr != nil {
+				_ = audStore.Close()
+				fmt.Fprintf(stderr, "allocate audit stage path: %v\n", sErr)
+				return 1
+			}
+			defer func() { _ = os.Remove(audStage) }()
 		}
 		bErr := audStore.Backup(opts.ctx, audStage)
 		_ = audStore.Close()
 		if bErr != nil {
 			fmt.Fprintf(stderr, "backup audit db: %v\n", bErr)
+			return 1
+		}
+		if err := os.Chmod(audStage, 0o600); err != nil {
+			fmt.Fprintf(stderr, "chmod audit backup: %v\n", err)
 			return 1
 		}
 		audEntry, err := finalizeBackupFile(absOut, "audit.db", audStage, *encrypt, backupKey)
@@ -750,8 +791,23 @@ func runBackupVerify(args []string, stdout, stderr io.Writer, opts runOptions) i
 		fmt.Fprintln(stderr, "--in backup directory is required")
 		return 2
 	}
-	manPath := filepath.Join(*inDir, "manifest.json")
-	rawMan, err := os.ReadFile(manPath)
+	inRoot, err := os.OpenRoot(*inDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "open backup dir: %v\n", err)
+		return 1
+	}
+	defer inRoot.Close()
+
+	manInfo, err := inRoot.Lstat("manifest.json")
+	if err != nil {
+		fmt.Fprintf(stderr, "read manifest.json: %v\n", err)
+		return 1
+	}
+	if !manInfo.Mode().IsRegular() {
+		fmt.Fprintln(stderr, "manifest.json must be a regular file")
+		return 1
+	}
+	rawMan, err := inRoot.ReadFile("manifest.json")
 	if err != nil {
 		fmt.Fprintf(stderr, "read manifest.json: %v\n", err)
 		return 1
@@ -765,7 +821,10 @@ func runBackupVerify(args []string, stdout, stderr io.Writer, opts runOptions) i
 		fmt.Fprintln(stderr, "manifest violates key custody: master_key_excluded must be true")
 		return 1
 	}
-	if _, stErr := os.Stat(filepath.Join(*inDir, "master.key")); stErr == nil {
+	if found, wErr := containsMasterKey(*inDir); wErr != nil {
+		fmt.Fprintf(stderr, "scan backup directory for master.key: %v\n", wErr)
+		return 1
+	} else if found {
 		fmt.Fprintln(stderr, "backup directory illegally contains master.key")
 		return 1
 	}
@@ -779,9 +838,40 @@ func runBackupVerify(args []string, stdout, stderr io.Writer, opts runOptions) i
 		}
 	}
 
+	var outRoot *os.Root
+	if strings.TrimSpace(*decryptTo) != "" {
+		if err := os.MkdirAll(*decryptTo, 0o700); err != nil {
+			fmt.Fprintf(stderr, "create decrypt dir: %v\n", err)
+			return 1
+		}
+		outRoot, err = os.OpenRoot(*decryptTo)
+		if err != nil {
+			fmt.Fprintf(stderr, "open decrypt dir: %v\n", err)
+			return 1
+		}
+		defer outRoot.Close()
+	}
+
 	for _, f := range man.Files {
-		full := filepath.Join(*inDir, filepath.FromSlash(f.Name))
-		got, hErr := hashFileEntry(f.Name, full)
+		relName, vErr := validateBackupRelPath(f.Name)
+		if vErr != nil {
+			fmt.Fprintf(stderr, "invalid manifest entry %q: %v\n", f.Name, vErr)
+			return 1
+		}
+		if strings.EqualFold(path.Base(relName), "master.key") {
+			fmt.Fprintln(stderr, "manifest illegally references master.key")
+			return 1
+		}
+		info, lErr := inRoot.Lstat(relName)
+		if lErr != nil {
+			fmt.Fprintf(stderr, "verify %s: %v\n", f.Name, lErr)
+			return 1
+		}
+		if !info.Mode().IsRegular() {
+			fmt.Fprintf(stderr, "verify %s: must be a regular file (symlinks disallowed)\n", f.Name)
+			return 1
+		}
+		got, hErr := hashFileEntryRoot(inRoot, f.Name, relName)
 		if hErr != nil {
 			fmt.Fprintf(stderr, "verify %s: %v\n", f.Name, hErr)
 			return 1
@@ -791,25 +881,37 @@ func runBackupVerify(args []string, stdout, stderr io.Writer, opts runOptions) i
 			return 1
 		}
 		if man.Encrypted || f.Encrypted {
-			rawCT, rErr := os.ReadFile(full)
+			rawCT, rErr := inRoot.ReadFile(relName)
 			if rErr != nil {
 				fmt.Fprintf(stderr, "read encrypted %s: %v\n", f.Name, rErr)
 				return 1
 			}
-			plainName := strings.TrimSuffix(f.Name, ".enc")
+			plainName, pErr := validateBackupRelPath(strings.TrimSuffix(relName, ".enc"))
+			if pErr != nil {
+				fmt.Fprintf(stderr, "invalid decrypted target for %q: %v\n", f.Name, pErr)
+				return 1
+			}
 			plain, dErr := decryptBackupBytes(key, plainName, rawCT)
 			if dErr != nil {
 				fmt.Fprintf(stderr, "decrypt %s failed: %v\n", f.Name, dErr)
 				return 1
 			}
-			if strings.TrimSpace(*decryptTo) != "" {
-				dst := filepath.Join(*decryptTo, filepath.FromSlash(plainName))
-				if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-					fmt.Fprintf(stderr, "create decrypt dir: %v\n", err)
+			if outRoot != nil {
+				if dir := path.Dir(plainName); dir != "." && dir != "" {
+					if err := rootMkdirAll(outRoot, dir); err != nil {
+						fmt.Fprintf(stderr, "create decrypt dir: %v\n", err)
+						return 1
+					}
+				}
+				dstFile, oErr := outRoot.OpenFile(plainName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+				if oErr != nil {
+					fmt.Fprintf(stderr, "write decrypted %s: %v\n", plainName, oErr)
 					return 1
 				}
-				if err := os.WriteFile(dst, plain, 0o600); err != nil {
-					fmt.Fprintf(stderr, "write decrypted %s: %v\n", plainName, err)
+				_, wErr := dstFile.Write(plain)
+				cErr := dstFile.Close()
+				if wErr != nil || cErr != nil {
+					fmt.Fprintf(stderr, "write decrypted %s: %v\n", plainName, errors.Join(wErr, cErr))
 					return 1
 				}
 			}
@@ -826,6 +928,94 @@ func runBackupVerify(args []string, stdout, stderr io.Writer, opts runOptions) i
 	}
 	fmt.Fprintf(stdout, "backup verify ok: files=%d encrypted=%v\n", len(man.Files), man.Encrypted)
 	return 0
+}
+
+func uniqueBackupStagePath(stageDir, label string) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return filepath.Join(stageDir, fmt.Sprintf(".%s-%s.plain", label, hex.EncodeToString(b[:]))), nil
+}
+
+func validateBackupRelPath(name string) (string, error) {
+	if name == "" || strings.TrimSpace(name) != name {
+		return "", errors.New("path must be non-empty without surrounding whitespace")
+	}
+	if strings.ContainsRune(name, '\x00') || strings.ContainsRune(name, '\\') {
+		return "", errors.New("path contains invalid characters")
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || filepath.IsAbs(name) || filepath.VolumeName(name) != "" {
+		return "", errors.New("path must be relative")
+	}
+	if strings.Contains(name, ":") {
+		return "", errors.New("path must not contain drive or volume separator")
+	}
+	parts := strings.Split(name, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", errors.New("path traversal or empty segment is disallowed")
+		}
+	}
+	cleaned := path.Clean(name)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", errors.New("path escapes backup root")
+	}
+	return cleaned, nil
+}
+
+func containsMasterKey(rootDir string) (bool, error) {
+	found := false
+	err := filepath.WalkDir(rootDir, func(_ string, d os.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if !d.IsDir() && strings.EqualFold(d.Name(), "master.key") {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found, err
+}
+
+func rootMkdirAll(r *os.Root, relDir string) error {
+	var cur string
+	for _, seg := range strings.Split(relDir, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("invalid directory segment")
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		if err := r.Mkdir(cur, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func hashFileEntryRoot(r *os.Root, displayName, relPath string) (backupFileEntry, error) {
+	f, err := r.Open(relPath)
+	if err != nil {
+		return backupFileEntry{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return backupFileEntry{}, err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return backupFileEntry{}, err
+	}
+	return backupFileEntry{
+		Name:      displayName,
+		SizeBytes: info.Size(),
+		SHA256:    hex.EncodeToString(h.Sum(nil)),
+	}, nil
 }
 
 func finalizeBackupFile(absOut, logicalName, stagePath string, encrypt bool, key []byte) (backupFileEntry, error) {

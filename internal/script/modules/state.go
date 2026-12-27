@@ -15,6 +15,11 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
 
+const (
+	maxKVKeyBytes   = 256
+	maxKVValueBytes = 64 << 10 // 64 KiB
+)
+
 func (r *Registry) installKVModule(L *lua.LState, env *lua.LTable, cc CallContext) {
 	mod := L.NewTable()
 	scopeKind := "flow"
@@ -66,12 +71,22 @@ func (r *Registry) installKVModule(L *lua.LState, env *lua.LTable, cc CallContex
 			return 2
 		}
 		key := L.CheckString(1)
+		if len(key) > maxKVKeyBytes {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("kv key exceeds 256 bytes"))
+			return 2
+		}
 		val := luaToGo(L, L.Get(2), 0)
 		ttlSec := L.OptInt64(3, 0)
 		raw, err := json.Marshal(val)
 		if err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		if len(raw) > maxKVValueBytes {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("kv value exceeds 64 KiB"))
 			return 2
 		}
 		now := r.deps.Clock.Now().UTC()
@@ -131,6 +146,11 @@ func (r *Registry) installKVModule(L *lua.LState, env *lua.LTable, cc CallContex
 			return 2
 		}
 		key := L.CheckString(1)
+		if len(key) > maxKVKeyBytes {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("kv key exceeds 256 bytes"))
+			return 2
+		}
 		delta := L.OptNumber(2, 1)
 		now := r.deps.Clock.Now().UTC()
 		nowNs := now.UnixNano()
@@ -168,6 +188,89 @@ func (r *Registry) installKVModule(L *lua.LState, env *lua.LTable, cc CallContex
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
+		L.Push(lua.LNumber(nextVal))
+		return 1
+	}))
+	env.RawSetString("kv", mod)
+}
+
+func (r *Registry) installEphemeralKVModule(L *lua.LState, env *lua.LTable) {
+	type entry struct {
+		raw   []byte
+		expNs int64
+	}
+	store := make(map[string]entry)
+	mod := L.NewTable()
+
+	mod.RawSetString("get", L.NewFunction(func(L *lua.LState) int {
+		key := L.CheckString(1)
+		ent, ok := store[key]
+		nowNs := r.deps.Clock.Now().UTC().UnixNano()
+		if !ok || (ent.expNs > 0 && ent.expNs <= nowNs) {
+			L.Push(lua.LNil)
+			return 1
+		}
+		var v any
+		if err := json.Unmarshal(ent.raw, &v); err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		L.Push(goToLua(L, v))
+		return 1
+	}))
+
+	mod.RawSetString("set", L.NewFunction(func(L *lua.LState) int {
+		key := L.CheckString(1)
+		if len(key) > maxKVKeyBytes {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("kv key exceeds 256 bytes"))
+			return 2
+		}
+		val := luaToGo(L, L.Get(2), 0)
+		ttlSec := L.OptInt64(3, 0)
+		raw, err := json.Marshal(val)
+		if err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		if len(raw) > maxKVValueBytes {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("kv value exceeds 64 KiB"))
+			return 2
+		}
+		var expNs int64
+		if ttlSec > 0 {
+			expNs = r.deps.Clock.Now().UTC().Add(time.Duration(ttlSec) * time.Second).UnixNano()
+		}
+		store[key] = entry{raw: raw, expNs: expNs}
+		L.Push(lua.LTrue)
+		return 1
+	}))
+
+	mod.RawSetString("delete", L.NewFunction(func(L *lua.LState) int {
+		delete(store, L.CheckString(1))
+		L.Push(lua.LTrue)
+		return 1
+	}))
+
+	mod.RawSetString("incr", L.NewFunction(func(L *lua.LState) int {
+		key := L.CheckString(1)
+		if len(key) > maxKVKeyBytes {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("kv key exceeds 256 bytes"))
+			return 2
+		}
+		delta := L.OptNumber(2, 1)
+		nowNs := r.deps.Clock.Now().UTC().UnixNano()
+		var cur float64
+		if ent, ok := store[key]; ok && (ent.expNs == 0 || ent.expNs > nowNs) {
+			_ = json.Unmarshal(ent.raw, &cur)
+		}
+		nextVal := cur + float64(delta)
+		enc, _ := json.Marshal(nextVal)
+		store[key] = entry{raw: enc}
 		L.Push(lua.LNumber(nextVal))
 		return 1
 	}))

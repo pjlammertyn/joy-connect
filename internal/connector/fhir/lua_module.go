@@ -66,9 +66,11 @@ func NewLuaInstaller(deps LuaDeps) modules.ExtraInstaller {
 				authCfg.KeyID, _ = authRaw["key_id"].(string)
 				authCfg.Alg, _ = authRaw["alg"].(string)
 				if ref, _ := authRaw["token_ref"].(string); ref != "" && deps.SecretResolver != nil {
-					if v, err := deps.SecretResolver(ctx, strings.TrimPrefix(ref, "secret:")); err == nil {
-						authCfg.Token = v
+					v, err := deps.SecretResolver(ctx, strings.TrimPrefix(ref, "secret:"))
+					if err != nil {
+						return nil, connections.Profile{}, fmt.Errorf("resolve secret %q: %w", ref, err)
 					}
+					authCfg.Token = v
 				}
 			}
 			c := httpx.NewClient(httpx.ClientOptions{
@@ -81,7 +83,10 @@ func NewLuaInstaller(deps LuaDeps) modules.ExtraInstaller {
 		}
 
 		mod.RawSetString("read", L.NewFunction(func(L *lua.LState) int {
-			ctx := context.Background()
+			ctx := L.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			profName := L.CheckString(1)
 			resType := L.CheckString(2)
 			id := L.CheckString(3)
@@ -104,7 +109,10 @@ func NewLuaInstaller(deps LuaDeps) modules.ExtraInstaller {
 		}))
 
 		mod.RawSetString("create", L.NewFunction(func(L *lua.LState) int {
-			ctx := context.Background()
+			ctx := L.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			profName := L.CheckString(1)
 			rawJSON := L.CheckString(2)
 			ifNoneExist := L.OptString(3, "")

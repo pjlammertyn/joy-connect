@@ -9,7 +9,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -65,14 +64,33 @@ func WrapBytesProto(b []byte) ([]byte, error) {
 // GRPCInboundFunc handles an incoming unary gRPC invocation (full method, request payload bytes, incoming metadata).
 type GRPCInboundFunc func(ctx context.Context, fullMethod string, payload []byte, md metadata.MD) ([]byte, error)
 
+// GRPCAuthFunc optionally authenticates/authorizes incoming unary gRPC calls before handler invocation.
+type GRPCAuthFunc func(ctx context.Context, fullMethod string, md metadata.MD) error
+
 // NewGRPCServer builds a *grpc.Server that accepts arbitrary unary protobuf payloads via rawCodec.
 func NewGRPCServer(handler GRPCInboundFunc) *grpc.Server {
-	return grpc.NewServer(
+	return NewGRPCServerWithAuth(handler, nil)
+}
+
+// NewGRPCServerWithAuth builds a *grpc.Server enforcing an optional auth interceptor before handler invocation.
+func NewGRPCServerWithAuth(handler GRPCInboundFunc, authFn GRPCAuthFunc, extraOpts ...grpc.ServerOption) *grpc.Server {
+	opts := make([]grpc.ServerOption, 0, len(extraOpts)+2)
+	opts = append(opts, extraOpts...)
+	opts = append(opts,
 		grpc.ForceServerCodec(rawCodec{}),
 		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
 			method, ok := grpc.MethodFromServerStream(stream)
 			if !ok {
 				return status.Error(codes.Internal, "missing method name")
+			}
+			md, _ := metadata.FromIncomingContext(stream.Context())
+			if authFn != nil {
+				if err := authFn(stream.Context(), method, md); err != nil {
+					if _, isStatus := status.FromError(err); isStatus {
+						return err
+					}
+					return status.Error(codes.Unauthenticated, "unauthorized")
+				}
 			}
 			var reqBytes []byte
 			if err := stream.RecvMsg(&reqBytes); err != nil {
@@ -82,7 +100,6 @@ func NewGRPCServer(handler GRPCInboundFunc) *grpc.Server {
 					return err
 				}
 			}
-			md, _ := metadata.FromIncomingContext(stream.Context())
 			if handler == nil {
 				return status.Error(codes.Unimplemented, "no handler configured")
 			}
@@ -93,6 +110,7 @@ func NewGRPCServer(handler GRPCInboundFunc) *grpc.Server {
 			return stream.SendMsg(respBytes)
 		}),
 	)
+	return grpc.NewServer(opts...)
 }
 
 // GRPCClientOptions configures a unary gRPC outbound client.
@@ -112,10 +130,7 @@ func NewGRPCClient(opts GRPCClientOptions) (*GRPCClient, error) {
 	dialOpts := make([]grpc.DialOption, 0, len(opts.DialOpts)+3)
 	dialOpts = append(dialOpts, grpc.WithDefaultCallOptions(grpc.ForceCodec(rawCodec{})))
 	if opts.Dialer != nil {
-		dialOpts = append(dialOpts,
-			grpc.WithContextDialer(opts.Dialer),
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		)
+		dialOpts = append(dialOpts, grpc.WithContextDialer(opts.Dialer))
 	}
 	dialOpts = append(dialOpts, opts.DialOpts...)
 	target := opts.Target

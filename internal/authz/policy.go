@@ -153,9 +153,7 @@ func (e *Evaluator) EffectivePermissions(p Principal, res Resource) map[Perm]str
 
 	eff := make(map[Perm]struct{})
 	for _, b := range p.Bindings {
-		e.mu.RLock()
 		role, ok := e.roles[b.RoleName]
-		e.mu.RUnlock()
 		if !ok {
 			continue
 		}
@@ -247,6 +245,11 @@ type FlowScopeFilter struct {
 	flowIDs map[string]struct{}
 	tags    map[string]struct{}
 	groups  map[string]struct{}
+}
+
+// AllFlowsScope returns a FlowScopeFilter matching every flow (for internal graph checks only).
+func AllFlowsScope() FlowScopeFilter {
+	return FlowScopeFilter{all: true}
 }
 
 // Allows reports whether a flow with the given id, tags, and group is visible under the filter.

@@ -112,15 +112,21 @@ func (a *OIDCAuthenticator) AuthenticateCallback(ctx context.Context, code, code
 	if err := idToken.Claims(&claims); err != nil {
 		return ExternalIdentity{}, errs.Wrap(errs.KindUnauthenticated, "oidc_claims_decode", "decode OIDC claims", err)
 	}
+	acr, _ := claims["acr"].(string)
+	acrMatched := false
 	if reqACR := strings.TrimSpace(a.cfg.RequiredACR); reqACR != "" {
-		acr, _ := claims["acr"].(string)
 		if subtle.ConstantTimeCompare([]byte(acr), []byte(reqACR)) != 1 {
 			return ExternalIdentity{}, errs.New(errs.KindForbidden, "oidc_acr_required", fmt.Sprintf("OIDC acr %q does not meet required_acr %q", acr, reqACR))
 		}
+		acrMatched = true
 	}
 
+	emailVerified, _ := claims["email_verified"].(bool)
 	username := ""
 	for _, key := range []string{"preferred_username", "email", "sub"} {
+		if key == "email" && !emailVerified {
+			continue
+		}
 		if s, ok := claims[key].(string); ok && strings.TrimSpace(s) != "" {
 			username = strings.TrimSpace(s)
 			break
@@ -130,6 +136,13 @@ func (a *OIDCAuthenticator) AuthenticateCallback(ctx context.Context, code, code
 		username = idToken.Subject
 	}
 
+	extID := idToken.Subject
+	if iss := strings.TrimSpace(idToken.Issuer); iss != "" {
+		extID = iss + "|" + idToken.Subject
+	}
+
+	mfaSatisfied := acrMatched || oidcClaimsIndicateMFA(claims, acr)
+
 	rawRoles := extractDottedStringSlice(claims, a.cfg.RoleClaim)
 	mapped := mapExternalStrings(rawRoles, a.cfg.RoleMap)
 	if len(mapped) == 0 && len(a.cfg.DefaultRoles) > 0 {
@@ -137,12 +150,29 @@ func (a *OIDCAuthenticator) AuthenticateCallback(ctx context.Context, code, code
 	}
 
 	return ExternalIdentity{
-		Source:     "oidc",
-		ExternalID: idToken.Subject,
-		Username:   username,
-		Roles:      uniqueStrings(mapped),
-		Groups:     rawRoles,
+		Source:       "oidc",
+		ExternalID:   extID,
+		Username:     username,
+		Roles:        uniqueStrings(mapped),
+		Groups:       rawRoles,
+		MFASatisfied: mfaSatisfied,
 	}, nil
+}
+
+func oidcClaimsIndicateMFA(claims map[string]any, acr string) bool {
+	if amr := extractDottedStringSlice(claims, "amr"); len(amr) > 0 {
+		for _, m := range amr {
+			switch strings.ToLower(strings.TrimSpace(m)) {
+			case "mfa", "otp", "totp", "hwk", "swk", "fido", "pop":
+				return true
+			}
+		}
+	}
+	la := strings.ToLower(strings.TrimSpace(acr))
+	if la != "" && (strings.Contains(la, "mfa") || strings.Contains(la, "aal2") || strings.Contains(la, "aal3")) {
+		return true
+	}
+	return false
 }
 
 // GeneratePKCEVerifier creates a 43-char base64url PKCE verifier backed by src.

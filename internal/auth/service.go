@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -48,11 +49,12 @@ type LDAPProvider interface {
 
 // ExternalIdentity describes an identity returned by an external IdP (M5).
 type ExternalIdentity struct {
-	Source     string
-	ExternalID string
-	Username   string
-	Roles      []string
-	Groups     []string
+	Source       string
+	ExternalID   string
+	Username     string
+	Roles        []string
+	Groups       []string
+	MFASatisfied bool
 }
 
 // Options configures the authentication Service.
@@ -488,6 +490,11 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 
 // SetUserStatus enables or disables a user. Disabling immediately deletes sessions and revokes API tokens.
 func (s *Service) SetUserStatus(ctx context.Context, userID, status string) error {
+	return s.SetUserStatusWithActor(ctx, userID, status, "system", "system")
+}
+
+// SetUserStatusWithActor enables or disables a user while attributing the audit record to actorID/actorName.
+func (s *Service) SetUserStatusWithActor(ctx context.Context, userID, status, actorID, actorName string) error {
 	if status != StatusActive && status != StatusDisabled {
 		return errs.Validation("invalid user status", errs.FieldError{
 			Pointer: "/status", Code: "invalid", Message: "status must be active or disabled",
@@ -519,11 +526,25 @@ func (s *Service) SetUserStatus(ctx context.Context, userID, status string) erro
 	if err != nil {
 		return err
 	}
-	return s.recordSync(ctx, audit.NewUserRoleEvent("system", userID, userID, "", "", "user.status", "user", userID, audit.OutcomeSuccess, map[string]any{"status": status}))
+	aID := actorOrSystem(actorID)
+	aName := strings.TrimSpace(actorName)
+	if aName == "" {
+		aName = aID
+	}
+	aType := "user"
+	if aID == "system" {
+		aType = "system"
+	}
+	return s.recordSync(ctx, audit.NewUserRoleEvent(aType, aID, aName, "", "", "user.status", "user", userID, audit.OutcomeSuccess, map[string]any{"status": status}))
 }
 
 // UnlockUser clears lockout counters for userID.
 func (s *Service) UnlockUser(ctx context.Context, userID string) error {
+	return s.UnlockUserWithActor(ctx, userID, "system", "system")
+}
+
+// UnlockUserWithActor clears lockout counters for userID while attributing the audit record to actorID/actorName.
+func (s *Service) UnlockUserWithActor(ctx context.Context, userID, actorID, actorName string) error {
 	nowNs := s.clk.Now().UnixNano()
 	err := s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_auth",
@@ -544,7 +565,40 @@ func (s *Service) UnlockUser(ctx context.Context, userID string) error {
 	if err != nil {
 		return err
 	}
-	return s.recordSync(ctx, audit.NewUserRoleEvent("system", userID, userID, "", "", "user.unlock", "user", userID, audit.OutcomeSuccess, nil))
+	aID := actorOrSystem(actorID)
+	aName := strings.TrimSpace(actorName)
+	if aName == "" {
+		aName = aID
+	}
+	aType := "user"
+	if aID == "system" {
+		aType = "system"
+	}
+	return s.recordSync(ctx, audit.NewUserRoleEvent(aType, aID, aName, "", "", "user.unlock", "user", userID, audit.OutcomeSuccess, nil))
+}
+
+// VerifyCurrentPassword checks whether password matches userID's stored Argon2id password hash.
+func (s *Service) VerifyCurrentPassword(ctx context.Context, userID, password string) (bool, error) {
+	u, pwHash, _, err := s.lookupUser(ctx, "id = ?", userID)
+	if err != nil {
+		return false, err
+	}
+	if u.PrincipalType == PrincipalTypeService || pwHash == "" || password == "" {
+		return false, nil
+	}
+	return VerifyPassword(password, pwHash)
+}
+
+// HasFreshStepUp reports whether sess carries a step-up verification within the configured TTL.
+func (s *Service) HasFreshStepUp(sess *Session) bool {
+	if s == nil || sess == nil || sess.StepUpAt == nil {
+		return false
+	}
+	ttl := time.Duration(s.cfg.WebAuthn.StepUpTTL)
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	return s.clk.Now().UTC().Sub(sess.StepUpAt.UTC()) <= ttl
 }
 
 // ChangePassword verifies currentPassword, updates the hash, revokes other sessions, and rotates keepSessionID.
@@ -579,7 +633,8 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentPassword, n
 				return err
 			}
 			if keepSessionID != "" {
-				_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND id <> ?`, userID, keepSessionID)
+				keepHash := sessionTokenHash(keepSessionID)
+				_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND NOT (token_hash = ? OR (token_hash = '' AND id = ?))`, userID, keepHash, keepSessionID)
 			} else {
 				_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
 			}
@@ -592,7 +647,10 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentPassword, n
 
 	var rotated *Session
 	if keepSessionID != "" {
-		rs, err := s.RotateSession(ctx, keepSessionID, nil)
+		stillNeedsMFA := !u.MFAEnabled && s.mfaRequiredForUser(ctx, userID)
+		rs, err := s.RotateSession(ctx, keepSessionID, func(sess *Session) {
+			sess.Restricted = stillNeedsMFA
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -762,16 +820,12 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	}
 
 	// Optional transparent Argon2id upgrade when cost parameters increase.
+	// Do NOT reset failed_attempts until all authentication factors succeed (M-3).
 	var upgradedHash string
 	if NeedsRehash(pwHash, s.argon2) {
 		if h, hErr := HashPassword(in.Password, s.argon2, s.rnd); hErr == nil {
 			upgradedHash = h
 		}
-	}
-
-	// Reset failure counters after password verification succeeds.
-	if err := s.resetFailuresAndMaybeUpgrade(ctx, u.ID, upgradedHash, nowNs); err != nil {
-		return LoginResult{}, err
 	}
 
 	mfaSatisfied := false
@@ -812,9 +866,9 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 		return LoginResult{}, err
 	}
 
-	restricted := !u.MFAEnabled && s.mfaRequiredForUser(ctx, u.ID)
+	restricted := u.MustChangePassword || (!u.MFAEnabled && s.mfaRequiredForUser(ctx, u.ID))
 
-	if err := s.finalizeLoginState(ctx, u.ID, newTOTPStep, nowNs); err != nil {
+	if err := s.finalizeLoginStateWithHash(ctx, u.ID, newTOTPStep, upgradedHash, nowNs); err != nil {
 		return LoginResult{}, err
 	}
 
@@ -878,7 +932,7 @@ func (s *Service) BeginTOTPEnrollment(ctx context.Context, userID, issuer string
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `
-				UPDATE users SET mfa_secret_enc = ?, updated_at_ns = ? WHERE id = ?
+				UPDATE users SET mfa_pending_secret_enc = ?, updated_at_ns = ? WHERE id = ?
 			`, encJSON, nowNs, userID)
 			return err
 		},
@@ -889,13 +943,14 @@ func (s *Service) BeginTOTPEnrollment(ctx context.Context, userID, issuer string
 	return enrollment, nil
 }
 
-// ConfirmTOTPEnrollment activates TOTP after verifying code, generates 10 recovery codes, and rotates sessionID.
+// ConfirmTOTPEnrollment activates TOTP after verifying code against mfa_pending_secret_enc,
+// generates 10 recovery codes, and rotates sessionID.
 func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, userID, code, sessionID string) ([]string, *Session, error) {
-	_, _, lastStep, err := s.lookupUser(ctx, "id = ?", userID)
+	u, _, lastStep, err := s.lookupUser(ctx, "id = ?", userID)
 	if err != nil {
 		return nil, nil, err
 	}
-	step, ok, err := s.verifyUserTOTP(ctx, userID, code, s.clk.Now().UTC(), lastStep)
+	step, ok, err := s.verifyUserTOTPPending(ctx, userID, code, s.clk.Now().UTC(), lastStep)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -921,10 +976,17 @@ func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, userID, code, sessi
 		Flow: "_auth",
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE users SET mfa_enabled = 1, mfa_totp_last_step = ?, updated_at_ns = ? WHERE id = ?
-			`, step, nowNs, userID); err != nil {
+			res, err := tx.ExecContext(ctx, `
+				UPDATE users
+				SET mfa_secret_enc = mfa_pending_secret_enc, mfa_pending_secret_enc = NULL,
+				    mfa_enabled = 1, mfa_totp_last_step = ?, updated_at_ns = ?
+				WHERE id = ? AND mfa_pending_secret_enc IS NOT NULL
+			`, step, nowNs, userID)
+			if err != nil {
 				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return errs.New(errs.KindValidation, "invalid_totp_code", "no pending TOTP enrollment found")
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM user_recovery_codes WHERE user_id = ?`, userID); err != nil {
 				return err
@@ -948,7 +1010,7 @@ func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, userID, code, sessi
 	if sessionID != "" {
 		rs, err := s.RotateSession(ctx, sessionID, func(sess *Session) {
 			sess.MFASatisfied = true
-			sess.Restricted = false
+			sess.Restricted = u.MustChangePassword
 		})
 		if err != nil {
 			return nil, nil, err
@@ -969,7 +1031,7 @@ func (s *Service) DisableTOTP(ctx context.Context, userID string) error {
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
 			res, err := tx.ExecContext(ctx, `
-				UPDATE users SET mfa_enabled = 0, mfa_secret_enc = NULL, mfa_totp_last_step = 0, updated_at_ns = ?
+				UPDATE users SET mfa_enabled = 0, mfa_secret_enc = NULL, mfa_pending_secret_enc = NULL, mfa_totp_last_step = 0, updated_at_ns = ?
 				WHERE id = ?
 			`, nowNs, userID)
 			if err != nil {
@@ -1044,6 +1106,11 @@ func (s *Service) CreateSession(ctx context.Context, userID, app, authMethod str
 	return s.createSessionWithStepUp(ctx, userID, app, authMethod, mfaSatisfied, restricted, nil, ip, userAgent)
 }
 
+func sessionTokenHash(rawToken string) string {
+	sum := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Service) createSessionWithStepUp(ctx context.Context, userID, app, authMethod string, mfaSatisfied, restricted bool, stepUpAt *time.Time, ip, userAgent string) (Session, error) {
 	if !validApp(app) {
 		return Session{}, errs.New(errs.KindValidation, "invalid_app", "app must be designer or viewer")
@@ -1052,6 +1119,12 @@ func (s *Service) createSessionWithStepUp(ctx context.Context, userID, app, auth
 	if err != nil {
 		return Session{}, err
 	}
+	handleUID, err := s.idg.New()
+	if err != nil {
+		return Session{}, err
+	}
+	handleID := handleUID.String()
+	tokHash := sessionTokenHash(sessID)
 	csrfTok, err := generateRandomToken(s.rnd)
 	if err != nil {
 		return Session{}, err
@@ -1075,10 +1148,10 @@ func (s *Service) createSessionWithStepUp(ctx context.Context, userID, app, auth
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO sessions(
-					id, user_id, app, csrf_token, auth_method, mfa_satisfied, restricted,
+					id, handle_id, token_hash, user_id, app, csrf_token, auth_method, mfa_satisfied, restricted,
 					ip, user_agent, created_at_ns, last_seen_ns, expires_at_ns, step_up_at_ns
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, sessID, userID, app, csrfTok, authMethod, mfaInt, resInt, ip, userAgent, nowNs, nowNs, expNs, stepUpNs); err != nil {
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, tokHash, handleID, tokHash, userID, app, csrfTok, authMethod, mfaInt, resInt, ip, userAgent, nowNs, nowNs, expNs, stepUpNs); err != nil {
 				return err
 			}
 			// Evict oldest sessions above cap (keep max_per_user newest).
@@ -1101,6 +1174,7 @@ func (s *Service) createSessionWithStepUp(ctx context.Context, userID, app, auth
 	}
 	return Session{
 		ID:           sessID,
+		HandleID:     handleID,
 		UserID:       userID,
 		App:          app,
 		CSRFToken:    csrfTok,
@@ -1121,20 +1195,22 @@ func (s *Service) AuthenticateSession(ctx context.Context, sessionID, expectedAp
 	if strings.TrimSpace(sessionID) == "" {
 		return Session{}, authz.Principal{}, errs.New(errs.KindUnauthenticated, "missing_session", "session cookie missing")
 	}
+	tokHash := sessionTokenHash(sessionID)
 
 	var sess Session
-	var mfaInt, resInt int
+	var storedID, handleID string
+	var mfaInt, resInt, mustChg int
 	var createdNs, lastSeenNs, expNs, stepUpNs int64
 	var userStatus string
 	err := s.db.Reader().QueryRowContext(ctx, `
-		SELECT s.id, s.user_id, s.app, s.csrf_token, s.auth_method, s.mfa_satisfied, s.restricted,
-		       s.ip, s.user_agent, s.created_at_ns, s.last_seen_ns, s.expires_at_ns, s.step_up_at_ns, u.status
+		SELECT s.id, s.handle_id, s.user_id, s.app, s.csrf_token, s.auth_method, s.mfa_satisfied, s.restricted,
+		       s.ip, s.user_agent, s.created_at_ns, s.last_seen_ns, s.expires_at_ns, s.step_up_at_ns, u.status, u.must_change_password
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
-		WHERE s.id = ?
-	`, sessionID).Scan(
-		&sess.ID, &sess.UserID, &sess.App, &sess.CSRFToken, &sess.AuthMethod, &mfaInt, &resInt,
-		&sess.IP, &sess.UserAgent, &createdNs, &lastSeenNs, &expNs, &stepUpNs, &userStatus,
+		WHERE s.token_hash = ? OR (s.token_hash = '' AND s.id = ?)
+	`, tokHash, sessionID).Scan(
+		&storedID, &handleID, &sess.UserID, &sess.App, &sess.CSRFToken, &sess.AuthMethod, &mfaInt, &resInt,
+		&sess.IP, &sess.UserAgent, &createdNs, &lastSeenNs, &expNs, &stepUpNs, &userStatus, &mustChg,
 	)
 	if err == sql.ErrNoRows || userStatus != StatusActive {
 		return Session{}, authz.Principal{}, errs.New(errs.KindUnauthenticated, "invalid_session", "invalid or expired session")
@@ -1144,8 +1220,15 @@ func (s *Service) AuthenticateSession(ctx context.Context, sessionID, expectedAp
 	}
 
 	now := s.clk.Now().UTC()
+	sess.ID = sessionID
+	if handleID != "" {
+		sess.HandleID = handleID
+	} else {
+		sess.HandleID = storedID
+	}
 	sess.MFASatisfied = mfaInt != 0
-	sess.Restricted = resInt != 0
+	sess.MustChangePassword = mustChg != 0
+	sess.Restricted = resInt != 0 || sess.MustChangePassword
 	sess.CreatedAt = time.Unix(0, createdNs).UTC()
 	sess.LastSeenAt = time.Unix(0, lastSeenNs).UTC()
 	sess.ExpiresAt = time.Unix(0, expNs).UTC()
@@ -1164,14 +1247,13 @@ func (s *Service) AuthenticateSession(ctx context.Context, sessionID, expectedAp
 		return Session{}, authz.Principal{}, errs.New(errs.KindForbidden, "app_mismatch", fmt.Sprintf("session belongs to %s, not %s", sess.App, expectedApp))
 	}
 
-	// Update sliding last_seen timestamp (throttled when unchanged within same second is unnecessary; cheap single update).
 	nowNs := now.UnixNano()
 	if now.Sub(sess.LastSeenAt) >= time.Second {
 		_ = s.db.Submit(ctx, sqlite.Unit{
 			Flow: "_auth",
 			Prio: sqlite.PrioLow,
 			Fn: func(ctx context.Context, tx *sql.Tx) error {
-				_, err := tx.ExecContext(ctx, `UPDATE sessions SET last_seen_ns = ? WHERE id = ?`, nowNs, sess.ID)
+				_, err := tx.ExecContext(ctx, `UPDATE sessions SET last_seen_ns = ? WHERE id = ?`, nowNs, storedID)
 				return err
 			},
 		})
@@ -1185,12 +1267,19 @@ func (s *Service) AuthenticateSession(ctx context.Context, sessionID, expectedAp
 	return sess, principal, nil
 }
 
-// RotateSession replaces oldID with a freshly generated session ID and CSRF token (preserving expiration).
+// RotateSession replaces oldID with a freshly generated session token, handle ID, and CSRF token (preserving expiration).
 func (s *Service) RotateSession(ctx context.Context, oldID string, mutate func(*Session)) (Session, error) {
 	newID, err := generateRandomToken(s.rnd)
 	if err != nil {
 		return Session{}, err
 	}
+	newHandleUID, err := s.idg.New()
+	if err != nil {
+		return Session{}, err
+	}
+	newHandleID := newHandleUID.String()
+	newTokHash := sessionTokenHash(newID)
+	oldTokHash := sessionTokenHash(oldID)
 	newCSRF, err := generateRandomToken(s.rnd)
 	if err != nil {
 		return Session{}, err
@@ -1203,13 +1292,14 @@ func (s *Service) RotateSession(ctx context.Context, oldID string, mutate func(*
 		Flow: "_auth",
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			var storedID string
 			var mfaInt, resInt int
 			var createdNs, expNs, stepUpNs int64
 			err := tx.QueryRowContext(ctx, `
-				SELECT user_id, app, auth_method, mfa_satisfied, restricted, ip, user_agent, created_at_ns, expires_at_ns, step_up_at_ns
-				FROM sessions WHERE id = ?
-			`, oldID).Scan(
-				&rotated.UserID, &rotated.App, &rotated.AuthMethod, &mfaInt, &resInt,
+				SELECT id, user_id, app, auth_method, mfa_satisfied, restricted, ip, user_agent, created_at_ns, expires_at_ns, step_up_at_ns
+				FROM sessions WHERE token_hash = ? OR (token_hash = '' AND id = ?)
+			`, oldTokHash, oldID).Scan(
+				&storedID, &rotated.UserID, &rotated.App, &rotated.AuthMethod, &mfaInt, &resInt,
 				&rotated.IP, &rotated.UserAgent, &createdNs, &expNs, &stepUpNs,
 			)
 			if err == sql.ErrNoRows {
@@ -1219,6 +1309,7 @@ func (s *Service) RotateSession(ctx context.Context, oldID string, mutate func(*
 				return err
 			}
 			rotated.ID = newID
+			rotated.HandleID = newHandleID
 			rotated.CSRFToken = newCSRF
 			rotated.MFASatisfied = mfaInt != 0
 			rotated.Restricted = resInt != 0
@@ -1237,15 +1328,15 @@ func (s *Service) RotateSession(ctx context.Context, oldID string, mutate func(*
 				newStepUpNs = rotated.StepUpAt.UTC().UnixNano()
 			}
 
-			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, oldID); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, storedID); err != nil {
 				return err
 			}
 			_, err = tx.ExecContext(ctx, `
 				INSERT INTO sessions(
-					id, user_id, app, csrf_token, auth_method, mfa_satisfied, restricted,
+					id, handle_id, token_hash, user_id, app, csrf_token, auth_method, mfa_satisfied, restricted,
 					ip, user_agent, created_at_ns, last_seen_ns, expires_at_ns, step_up_at_ns
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, rotated.ID, rotated.UserID, rotated.App, rotated.CSRFToken, rotated.AuthMethod,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, newTokHash, newHandleID, newTokHash, rotated.UserID, rotated.App, rotated.CSRFToken, rotated.AuthMethod,
 				boolToInt(rotated.MFASatisfied), boolToInt(rotated.Restricted),
 				rotated.IP, rotated.UserAgent, createdNs, nowNs, expNs, newStepUpNs)
 			return err
@@ -1257,21 +1348,29 @@ func (s *Service) RotateSession(ctx context.Context, oldID string, mutate func(*
 	return rotated, nil
 }
 
-// GetSession returns session metadata by ID without sliding last_seen_ns.
+// GetSession returns session metadata by raw session token (or legacy ID) without sliding last_seen_ns.
 func (s *Service) GetSession(ctx context.Context, sessionID string) (Session, error) {
+	tokHash := sessionTokenHash(sessionID)
 	var sess Session
+	var storedID, handleID string
 	var mfaInt, resInt int
 	var cr, ls, ex, stepUpNs int64
 	err := s.db.Reader().QueryRowContext(ctx, `
-		SELECT id, user_id, app, csrf_token, auth_method, mfa_satisfied, restricted, ip, user_agent, created_at_ns, last_seen_ns, expires_at_ns, step_up_at_ns
-		FROM sessions WHERE id = ?
-	`, sessionID).Scan(&sess.ID, &sess.UserID, &sess.App, &sess.CSRFToken, &sess.AuthMethod, &mfaInt, &resInt, &sess.IP, &sess.UserAgent, &cr, &ls, &ex, &stepUpNs)
+		SELECT id, handle_id, user_id, app, csrf_token, auth_method, mfa_satisfied, restricted, ip, user_agent, created_at_ns, last_seen_ns, expires_at_ns, step_up_at_ns
+		FROM sessions WHERE token_hash = ? OR (token_hash = '' AND id = ?)
+	`, tokHash, sessionID).Scan(&storedID, &handleID, &sess.UserID, &sess.App, &sess.CSRFToken, &sess.AuthMethod, &mfaInt, &resInt, &sess.IP, &sess.UserAgent, &cr, &ls, &ex, &stepUpNs)
 	if err == sql.ErrNoRows {
 		return Session{}, errs.New(errs.KindNotFound, "session_not_found", "session not found")
 	}
 	if err != nil {
 		return Session{}, err
 	}
+	if handleID != "" {
+		sess.HandleID = handleID
+	} else {
+		sess.HandleID = storedID
+	}
+	sess.ID = sessionID
 	sess.MFASatisfied = mfaInt != 0
 	sess.Restricted = resInt != 0
 	sess.CreatedAt = time.Unix(0, cr).UTC()
@@ -1284,10 +1383,43 @@ func (s *Service) GetSession(ctx context.Context, sessionID string) (Session, er
 	return sess, nil
 }
 
-// ListSessions returns active sessions for userID ordered newest first.
+// GetSessionByHandle returns session metadata for userID matching opaque handleID (never exposes raw token or hash).
+func (s *Service) GetSessionByHandle(ctx context.Context, userID, handleID string) (Session, error) {
+	var sess Session
+	var storedID, storedHandle string
+	var mfaInt, resInt int
+	var cr, ls, ex, stepUpNs int64
+	err := s.db.Reader().QueryRowContext(ctx, `
+		SELECT id, handle_id, user_id, app, auth_method, mfa_satisfied, restricted, ip, user_agent, created_at_ns, last_seen_ns, expires_at_ns, step_up_at_ns
+		FROM sessions WHERE user_id = ? AND (handle_id = ? OR (handle_id = '' AND id = ?))
+	`, userID, handleID, handleID).Scan(&storedID, &storedHandle, &sess.UserID, &sess.App, &sess.AuthMethod, &mfaInt, &resInt, &sess.IP, &sess.UserAgent, &cr, &ls, &ex, &stepUpNs)
+	if err == sql.ErrNoRows {
+		return Session{}, errs.New(errs.KindNotFound, "session_not_found", "session not found")
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	if storedHandle == "" {
+		storedHandle = storedID
+	}
+	sess.ID = storedHandle
+	sess.HandleID = storedHandle
+	sess.MFASatisfied = mfaInt != 0
+	sess.Restricted = resInt != 0
+	sess.CreatedAt = time.Unix(0, cr).UTC()
+	sess.LastSeenAt = time.Unix(0, ls).UTC()
+	sess.ExpiresAt = time.Unix(0, ex).UTC()
+	if stepUpNs > 0 {
+		t := time.Unix(0, stepUpNs).UTC()
+		sess.StepUpAt = &t
+	}
+	return sess, nil
+}
+
+// ListSessions returns active sessions for userID ordered newest first using opaque handle IDs (never raw cookie tokens).
 func (s *Service) ListSessions(ctx context.Context, userID string) ([]Session, error) {
 	rows, err := s.db.Reader().QueryContext(ctx, `
-		SELECT id, user_id, app, auth_method, mfa_satisfied, restricted, ip, user_agent, created_at_ns, last_seen_ns, expires_at_ns, step_up_at_ns
+		SELECT id, handle_id, user_id, app, auth_method, mfa_satisfied, restricted, ip, user_agent, created_at_ns, last_seen_ns, expires_at_ns, step_up_at_ns
 		FROM sessions WHERE user_id = ? ORDER BY created_at_ns DESC
 	`, userID)
 	if err != nil {
@@ -1297,11 +1429,17 @@ func (s *Service) ListSessions(ctx context.Context, userID string) ([]Session, e
 	var out []Session
 	for rows.Next() {
 		var sess Session
+		var storedID, handleID string
 		var mfaInt, resInt int
 		var cr, ls, ex, stepUpNs int64
-		if err := rows.Scan(&sess.ID, &sess.UserID, &sess.App, &sess.AuthMethod, &mfaInt, &resInt, &sess.IP, &sess.UserAgent, &cr, &ls, &ex, &stepUpNs); err != nil {
+		if err := rows.Scan(&storedID, &handleID, &sess.UserID, &sess.App, &sess.AuthMethod, &mfaInt, &resInt, &sess.IP, &sess.UserAgent, &cr, &ls, &ex, &stepUpNs); err != nil {
 			return nil, err
 		}
+		if handleID == "" {
+			handleID = storedID
+		}
+		sess.ID = handleID
+		sess.HandleID = handleID
 		sess.MFASatisfied = mfaInt != 0
 		sess.Restricted = resInt != 0
 		sess.CreatedAt = time.Unix(0, cr).UTC()
@@ -1316,16 +1454,42 @@ func (s *Service) ListSessions(ctx context.Context, userID string) ([]Session, e
 	return out, rows.Err()
 }
 
-// RevokeSession deletes a single session.
+// RevokeSession deletes a single session by raw session token (or legacy ID).
 func (s *Service) RevokeSession(ctx context.Context, sessionID string) error {
+	tokHash := sessionTokenHash(sessionID)
 	return s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_auth",
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
+			_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ? OR (token_hash = '' AND id = ?)`, tokHash, sessionID)
 			return err
 		},
 	})
+}
+
+// RevokeSessionByHandle deletes a single session owned by userID matching opaque handleID.
+func (s *Service) RevokeSessionByHandle(ctx context.Context, userID, handleID string) error {
+	var deleted bool
+	err := s.db.Submit(ctx, sqlite.Unit{
+		Flow: "_auth",
+		Prio: sqlite.PrioHigh,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND (handle_id = ? OR (handle_id = '' AND id = ?))`, userID, handleID, handleID)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			deleted = n > 0
+			return nil
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return errs.New(errs.KindNotFound, "session_not_found", "session not found")
+	}
+	return nil
 }
 
 // RevokeAllSessions immediately deletes all sessions AND revokes all API tokens for userID (offboarding).
@@ -1685,11 +1849,19 @@ func (s *Service) lookupUser(ctx context.Context, where string, args ...any) (Us
 }
 
 func (s *Service) verifyUserTOTP(ctx context.Context, userID, code string, now time.Time, lastStep int64) (int64, bool, error) {
+	return s.verifyUserTOTPColumn(ctx, "mfa_secret_enc", userID, code, now, lastStep)
+}
+
+func (s *Service) verifyUserTOTPPending(ctx context.Context, userID, code string, now time.Time, lastStep int64) (int64, bool, error) {
+	return s.verifyUserTOTPColumn(ctx, "mfa_pending_secret_enc", userID, code, now, lastStep)
+}
+
+func (s *Service) verifyUserTOTPColumn(ctx context.Context, col, userID, code string, now time.Time, lastStep int64) (int64, bool, error) {
 	if s.keyRing == nil {
 		return 0, false, errs.New(errs.KindInternal, "missing_keyring", "secret keyring is required for TOTP verification")
 	}
 	var rawEnc []byte
-	if err := s.db.Reader().QueryRowContext(ctx, `SELECT mfa_secret_enc FROM users WHERE id = ?`, userID).Scan(&rawEnc); err != nil {
+	if err := s.db.Reader().QueryRowContext(ctx, `SELECT `+col+` FROM users WHERE id = ?`, userID).Scan(&rawEnc); err != nil {
 		return 0, false, err
 	}
 	if len(rawEnc) == 0 {
@@ -1793,38 +1965,57 @@ func (s *Service) recordFailedAttempt(ctx context.Context, userID string, nextCo
 	})
 }
 
-func (s *Service) resetFailuresAndMaybeUpgrade(ctx context.Context, userID, upgradedHash string, nowNs int64) error {
-	return s.db.Submit(ctx, sqlite.Unit{
-		Flow: "_auth",
-		Prio: sqlite.PrioHigh,
-		Fn: func(ctx context.Context, tx *sql.Tx) error {
-			if upgradedHash != "" {
-				_, err := tx.ExecContext(ctx, `
-					UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until_ns = 0, updated_at_ns = ? WHERE id = ?
-				`, upgradedHash, nowNs, userID)
-				return err
-			}
-			_, err := tx.ExecContext(ctx, `
-				UPDATE users SET failed_attempts = 0, locked_until_ns = 0, updated_at_ns = ? WHERE id = ?
-			`, nowNs, userID)
-			return err
-		},
-	})
+func (s *Service) finalizeLoginState(ctx context.Context, userID string, totpStep, nowNs int64) error {
+	return s.finalizeLoginStateWithHash(ctx, userID, totpStep, "", nowNs)
 }
 
-func (s *Service) finalizeLoginState(ctx context.Context, userID string, totpStep, nowNs int64) error {
+func (s *Service) finalizeLoginStateWithHash(ctx context.Context, userID string, totpStep int64, upgradedHash string, nowNs int64) error {
 	return s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_auth",
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
 			if totpStep > 0 {
+				var (
+					res sql.Result
+					err error
+				)
+				if upgradedHash != "" {
+					res, err = tx.ExecContext(ctx, `
+						UPDATE users
+						SET password_hash = ?, failed_attempts = 0, locked_until_ns = 0,
+						    mfa_totp_last_step = ?, last_login_ns = ?, updated_at_ns = ?
+						WHERE id = ? AND mfa_totp_last_step < ?
+					`, upgradedHash, totpStep, nowNs, nowNs, userID, totpStep)
+				} else {
+					res, err = tx.ExecContext(ctx, `
+						UPDATE users
+						SET failed_attempts = 0, locked_until_ns = 0,
+						    mfa_totp_last_step = ?, last_login_ns = ?, updated_at_ns = ?
+						WHERE id = ? AND mfa_totp_last_step < ?
+					`, totpStep, nowNs, nowNs, userID, totpStep)
+				}
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n != 1 {
+					return errs.New(errs.KindUnauthenticated, "invalid_credentials", "TOTP code already used")
+				}
+				return nil
+			}
+			if upgradedHash != "" {
 				_, err := tx.ExecContext(ctx, `
-					UPDATE users SET mfa_totp_last_step = ?, last_login_ns = ?, updated_at_ns = ? WHERE id = ?
-				`, totpStep, nowNs, nowNs, userID)
+					UPDATE users
+					SET password_hash = ?, failed_attempts = 0, locked_until_ns = 0,
+					    last_login_ns = ?, updated_at_ns = ?
+					WHERE id = ?
+				`, upgradedHash, nowNs, nowNs, userID)
 				return err
 			}
 			_, err := tx.ExecContext(ctx, `
-				UPDATE users SET last_login_ns = ?, updated_at_ns = ? WHERE id = ?
+				UPDATE users
+				SET failed_attempts = 0, locked_until_ns = 0,
+				    last_login_ns = ?, updated_at_ns = ?
+				WHERE id = ?
 			`, nowNs, nowNs, userID)
 			return err
 		},

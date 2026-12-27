@@ -162,11 +162,20 @@ func NewListener(cfg ListenerConfig) (*Listener, error) {
 	if cfg.MaxConnections <= 0 {
 		cfg.MaxConnections = 100
 	}
+	if cfg.MaxConnsPerIP <= 0 {
+		cfg.MaxConnsPerIP = 25
+	}
 	if cfg.MaxMessageSize <= 0 {
 		cfg.MaxMessageSize = DefaultMaxFrameSize
 	}
 	if cfg.ConsecutiveErrors <= 0 {
 		cfg.ConsecutiveErrors = DefaultConsecutiveErrors
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 5 * time.Minute
+	}
+	if cfg.ReceiveTimeout <= 0 {
+		cfg.ReceiveTimeout = 30 * time.Second
 	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
@@ -353,8 +362,11 @@ func (l *Listener) Stop(ctx context.Context) error {
 }
 
 func (l *Listener) cidrAllowed(addr net.Addr) bool {
-	if len(l.cidrs) == 0 || addr == nil {
+	if len(l.cidrs) == 0 {
 		return true
+	}
+	if addr == nil {
+		return false
 	}
 	host := extractIPHost(addr)
 	ip, err := netip.ParseAddr(host)

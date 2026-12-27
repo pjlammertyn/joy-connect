@@ -9,8 +9,13 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/mail"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -20,6 +25,10 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/connections"
 	"github.com/pjlammertyn/joy-connect/internal/httpx"
 )
+
+func isAllowedHTTPProfileKind(k connections.Kind) bool {
+	return k == connections.KindHTTP || k == connections.KindFHIR || k == connections.KindWSDL
+}
 
 func (r *Registry) installHTTPModules(L *lua.LState, env *lua.LTable, cc CallContext, budget *CallBudget) {
 	doProfileRequest := func(profileName, capName, method, relPath string, headers map[string]string, body []byte) (*httpx.Response, error) {
@@ -33,11 +42,18 @@ func (r *Registry) installHTTPModules(L *lua.LState, env *lua.LTable, cc CallCon
 		if err != nil {
 			return nil, err
 		}
-		client, baseURL, err := r.buildHTTPClient(cc.Context, prof)
+		if !isAllowedHTTPProfileKind(prof.Kind) {
+			return nil, fmt.Errorf("profile %q kind %q is not allowed for http/soap/graphql", profileName, prof.Kind)
+		}
+		baseURL, _ := prof.Config["base_url"].(string)
+		targetURL, err := joinBaseURL(baseURL, relPath)
 		if err != nil {
 			return nil, err
 		}
-		targetURL := joinBaseURL(baseURL, relPath)
+		client, _, err := r.buildHTTPClient(cc.Context, prof, targetURL)
+		if err != nil {
+			return nil, err
+		}
 		return client.Do(cc.Context, method, targetURL, headers, body)
 	}
 
@@ -151,19 +167,54 @@ func (r *Registry) installMailModule(L *lua.LState, env *lua.LTable, cc CallCont
 			L.Push(lua.LString("mail.send requires non-empty 'to' recipient list"))
 			return 2
 		}
-		if err := validateRecipientDomains(prof, toList); err != nil {
-			L.Push(lua.LNil)
-			L.Push(lua.LString(err.Error()))
-			return 2
-		}
 		from := tableString(msgTbl, "from", "")
 		if from == "" {
 			from, _ = prof.Config["from"].(string)
 		}
 		subject := tableString(msgTbl, "subject", "")
 		body := tableString(msgTbl, "body", "")
+		if err := rejectHeaderInjection("from", from); err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		if err := rejectHeaderInjection("subject", subject); err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		parsedTo := make([]string, 0, len(toList))
+		for _, rcpt := range toList {
+			if err := rejectHeaderInjection("to", rcpt); err != nil {
+				L.Push(lua.LNil)
+				L.Push(lua.LString(err.Error()))
+				return 2
+			}
+			addr, perr := mail.ParseAddress(strings.TrimSpace(rcpt))
+			if perr != nil || !strings.Contains(addr.Address, "@") {
+				L.Push(lua.LNil)
+				L.Push(lua.LString(fmt.Sprintf("invalid recipient email %q", rcpt)))
+				return 2
+			}
+			parsedTo = append(parsedTo, addr.Address)
+		}
+		parsedFrom := from
+		if strings.TrimSpace(from) != "" {
+			addr, perr := mail.ParseAddress(strings.TrimSpace(from))
+			if perr != nil || !strings.Contains(addr.Address, "@") {
+				L.Push(lua.LNil)
+				L.Push(lua.LString(fmt.Sprintf("invalid from email %q", from)))
+				return 2
+			}
+			parsedFrom = addr.Address
+		}
+		if err := validateRecipientDomains(prof, parsedTo); err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
 
-		if err := r.sendSMTP(cc.Context, prof, from, toList, subject, body); err != nil {
+		if err := r.sendSMTP(cc.Context, prof, parsedFrom, parsedTo, subject, body); err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
 			return 2
@@ -175,26 +226,39 @@ func (r *Registry) installMailModule(L *lua.LState, env *lua.LTable, cc CallCont
 }
 
 func (r *Registry) installFileModule(L *lua.LState, env *lua.LTable, cc CallContext, budget *CallBudget) {
-	resolvePath := func(prof connections.Profile, rel string) (string, error) {
+	openRootAndPath := func(prof connections.Profile, rel string) (*os.Root, string, error) {
+		if prof.Kind != connections.KindFile {
+			return nil, "", fmt.Errorf("profile %q is not a file profile", prof.Name)
+		}
 		baseDir, _ := prof.Config["base_dir"].(string)
 		if strings.TrimSpace(baseDir) == "" {
-			return "", fmt.Errorf("file profile missing base_dir")
+			return nil, "", fmt.Errorf("file profile missing base_dir")
 		}
-		for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.ContainsRune(rel, 0) {
+			return nil, "", fmt.Errorf("invalid path containing NUL byte")
+		}
+		slashRel := filepath.ToSlash(strings.TrimSpace(rel))
+		if slashRel == "" || slashRel == "." || strings.HasPrefix(slashRel, "/") || filepath.IsAbs(rel) {
+			return nil, "", fmt.Errorf("invalid relative file path %q", rel)
+		}
+		for _, part := range strings.Split(slashRel, "/") {
 			if part == ".." {
-				return "", fmt.Errorf("path escapes base_dir")
+				return nil, "", fmt.Errorf("path escapes base_dir")
 			}
+		}
+		cleanSlash := path.Clean(slashRel)
+		if cleanSlash == "." || cleanSlash == "" || cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") || strings.HasPrefix(cleanSlash, "/") {
+			return nil, "", fmt.Errorf("path escapes base_dir")
 		}
 		absBase, err := filepath.Abs(baseDir)
 		if err != nil {
-			return "", err
+			return nil, "", err
 		}
-		target := filepath.Join(absBase, filepath.Clean(rel))
-		relCheck, err := filepath.Rel(absBase, target)
-		if err != nil || strings.HasPrefix(relCheck, "..") {
-			return "", fmt.Errorf("path escapes base_dir")
+		root, err := os.OpenRoot(absBase)
+		if err != nil {
+			return nil, "", err
 		}
-		return target, nil
+		return root, filepath.FromSlash(cleanSlash), nil
 	}
 
 	mod := L.NewTable()
@@ -215,16 +279,29 @@ func (r *Registry) installFileModule(L *lua.LState, env *lua.LTable, cc CallCont
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
-		target, err := resolvePath(prof, L.CheckString(2))
+		root, relPath, err := openRootAndPath(prof, L.CheckString(2))
 		if err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
-		raw, err := os.ReadFile(target)
+		defer func() { _ = root.Close() }()
+		f, err := root.Open(relPath)
 		if err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		defer func() { _ = f.Close() }()
+		raw, err := io.ReadAll(io.LimitReader(f, maxDecompressBytes+1))
+		if err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		if int64(len(raw)) > maxDecompressBytes {
+			L.Push(lua.LNil)
+			L.Push(lua.LString("file exceeds maximum script read size"))
 			return 2
 		}
 		L.Push(lua.LString(raw))
@@ -248,20 +325,35 @@ func (r *Registry) installFileModule(L *lua.LState, env *lua.LTable, cc CallCont
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
-		target, err := resolvePath(prof, L.CheckString(2))
+		root, relPath, err := openRootAndPath(prof, L.CheckString(2))
 		if err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		defer func() { _ = root.Close() }()
+		if err := mkdirAllInRoot(root, path.Dir(filepath.ToSlash(relPath))); err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
-		if err := os.WriteFile(target, []byte(L.CheckString(3)), 0o600); err != nil {
+		f, err := root.OpenFile(relPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
+			return 2
+		}
+		data := []byte(L.CheckString(3))
+		_, wErr := f.Write(data)
+		cErr := f.Close()
+		if wErr != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(wErr.Error()))
+			return 2
+		}
+		if cErr != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(cErr.Error()))
 			return 2
 		}
 		L.Push(lua.LTrue)
@@ -285,13 +377,14 @@ func (r *Registry) installFileModule(L *lua.LState, env *lua.LTable, cc CallCont
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
-		target, err := resolvePath(prof, L.CheckString(2))
+		root, relPath, err := openRootAndPath(prof, L.CheckString(2))
 		if err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
 			return 2
 		}
-		if err := os.Remove(target); err != nil {
+		defer func() { _ = root.Close() }()
+		if err := root.Remove(relPath); err != nil {
 			L.Push(lua.LNil)
 			L.Push(lua.LString(err.Error()))
 			return 2
@@ -302,7 +395,33 @@ func (r *Registry) installFileModule(L *lua.LState, env *lua.LTable, cc CallCont
 	env.RawSetString("file", mod)
 }
 
-func (r *Registry) buildHTTPClient(ctx context.Context, prof connections.Profile) (*httpx.Client, string, error) {
+func mkdirAllInRoot(root *os.Root, dirSlash string) error {
+	clean := path.Clean(dirSlash)
+	if clean == "." || clean == "" || clean == "/" {
+		return nil
+	}
+	parts := strings.Split(clean, "/")
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if p == ".." {
+			return fmt.Errorf("path escapes base_dir")
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = cur + "/" + p
+		}
+		if err := root.Mkdir(filepath.FromSlash(cur), 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Registry) buildHTTPClient(ctx context.Context, prof connections.Profile, targetURL string) (*httpx.Client, string, error) {
 	baseURL, _ := prof.Config["base_url"].(string)
 	var allowedHosts []string
 	if ah, ok := prof.Config["allowed_hosts"].([]any); ok {
@@ -315,7 +434,7 @@ func (r *Registry) buildHTTPClient(ctx context.Context, prof connections.Profile
 	allowPrivate, _ := prof.Config["internal"].(bool)
 
 	authCfg := httpx.AuthConfig{Clock: r.deps.Clock}
-	if authRaw, ok := prof.Config["auth"].(map[string]any); ok {
+	if authRaw, ok := prof.Config["auth"].(map[string]any); ok && sameOriginURL(baseURL, targetURL) {
 		t, _ := authRaw["type"].(string)
 		authCfg.Type = httpx.AuthType(t)
 		authCfg.Username, _ = authRaw["username"].(string)
@@ -326,19 +445,25 @@ func (r *Registry) buildHTTPClient(ctx context.Context, prof connections.Profile
 		authCfg.Scope, _ = authRaw["scope"].(string)
 		authCfg.Audience, _ = authRaw["audience"].(string)
 		if ref, _ := authRaw["password_ref"].(string); ref != "" {
-			if v, err := r.resolveSecretRef(ctx, ensureSecretPrefix(ref)); err == nil {
-				authCfg.Password = v
+			v, err := r.resolveSecretRef(ctx, ensureSecretPrefix(ref))
+			if err != nil {
+				return nil, "", fmt.Errorf("resolve password_ref: %w", err)
 			}
+			authCfg.Password = v
 		}
 		if ref, _ := authRaw["token_ref"].(string); ref != "" {
-			if v, err := r.resolveSecretRef(ctx, ensureSecretPrefix(ref)); err == nil {
-				authCfg.Token = v
+			v, err := r.resolveSecretRef(ctx, ensureSecretPrefix(ref))
+			if err != nil {
+				return nil, "", fmt.Errorf("resolve token_ref: %w", err)
 			}
+			authCfg.Token = v
 		}
 		if ref, _ := authRaw["client_secret_ref"].(string); ref != "" {
-			if v, err := r.resolveSecretRef(ctx, ensureSecretPrefix(ref)); err == nil {
-				authCfg.ClientSecret = v
+			v, err := r.resolveSecretRef(ctx, ensureSecretPrefix(ref))
+			if err != nil {
+				return nil, "", fmt.Errorf("resolve client_secret_ref: %w", err)
 			}
+			authCfg.ClientSecret = v
 		}
 	}
 
@@ -356,38 +481,66 @@ func (r *Registry) buildHTTPClient(ctx context.Context, prof connections.Profile
 }
 
 func (r *Registry) sendSMTP(ctx context.Context, prof connections.Profile, from string, to []string, subject, body string) error {
+	if err := rejectHeaderInjection("from", from); err != nil {
+		return err
+	}
+	if err := rejectHeaderInjection("subject", subject); err != nil {
+		return err
+	}
+	for _, rcpt := range to {
+		if err := rejectHeaderInjection("to", rcpt); err != nil {
+			return err
+		}
+	}
+
 	host, _ := prof.Config["host"].(string)
 	port := 587
 	if p, ok := prof.Config["port"].(float64); ok && p > 0 {
 		port = int(p)
 	}
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+
+	sec, _ := prof.Config["security"].(string)
+	sec = strings.ToLower(strings.TrimSpace(sec))
+	if sec == "" {
+		sec = "starttls"
+	}
 
 	var (
 		c   *smtp.Client
 		err error
 	)
-	sec, _ := prof.Config["security"].(string)
 	if r.deps.SMTPDialer != nil {
 		conn, derr := r.deps.SMTPDialer(ctx, addr)
 		if derr != nil {
 			return derr
 		}
 		c = smtp.NewClient(conn)
-	} else if sec == "starttls" {
-		c, err = smtp.DialStartTLS(addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-		if err != nil {
-			return err
-		}
-	} else if sec == "implicit" {
-		c, err = smtp.DialTLS(addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-		if err != nil {
-			return err
-		}
 	} else {
-		c, err = smtp.Dial(addr)
-		if err != nil {
-			return err
+		dialer := &net.Dialer{}
+		conn, derr := dialer.DialContext(ctx, "tcp", addr)
+		if derr != nil {
+			return derr
+		}
+		switch sec {
+		case "starttls":
+			c, err = smtp.NewClientStartTLS(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+			if err != nil {
+				_ = conn.Close()
+				return err
+			}
+		case "implicit", "tls":
+			tlsConn := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+			if err = tlsConn.HandshakeContext(ctx); err != nil {
+				_ = conn.Close()
+				return err
+			}
+			c = smtp.NewClient(tlsConn)
+		case "none", "plain", "plaintext":
+			c = smtp.NewClient(conn)
+		default:
+			_ = conn.Close()
+			return fmt.Errorf("unsupported smtp security mode %q", sec)
 		}
 	}
 	defer func() { _ = c.Close() }()
@@ -397,6 +550,13 @@ func (r *Registry) sendSMTP(ctx context.Context, prof connections.Profile, from 
 		from, strings.Join(to, ", "), subject, body)
 
 	return c.SendMail(from, to, &msg)
+}
+
+func rejectHeaderInjection(field, val string) error {
+	if strings.ContainsAny(val, "\r\n\x00") {
+		return fmt.Errorf("invalid %s header value: control characters not allowed", field)
+	}
+	return nil
 }
 
 func validateRecipientDomains(prof connections.Profile, to []string) error {
@@ -411,11 +571,18 @@ func validateRecipientDomains(prof connections.Profile, to []string) error {
 		}
 	}
 	for _, rcpt := range to {
-		at := strings.LastIndexByte(rcpt, '@')
-		if at < 0 || at+1 >= len(rcpt) {
+		if err := rejectHeaderInjection("to", rcpt); err != nil {
+			return err
+		}
+		addr, err := mail.ParseAddress(strings.TrimSpace(rcpt))
+		if err != nil {
 			return fmt.Errorf("invalid recipient email %q", rcpt)
 		}
-		dom := strings.ToLower(strings.TrimSpace(rcpt[at+1:]))
+		at := strings.LastIndexByte(addr.Address, '@')
+		if at < 0 || at+1 >= len(addr.Address) {
+			return fmt.Errorf("invalid recipient email %q", rcpt)
+		}
+		dom := strings.ToLower(strings.TrimSpace(addr.Address[at+1:]))
 		if _, ok := allowed[dom]; !ok {
 			return fmt.Errorf("recipient domain %q not allowed by smtp profile", dom)
 		}
@@ -423,14 +590,73 @@ func validateRecipientDomains(prof connections.Profile, to []string) error {
 	return nil
 }
 
-func joinBaseURL(baseURL, rel string) string {
+func normalizedOrigin(u *url.URL) (string, string) {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme, net.JoinHostPort(host, port)
+	}
+	return scheme, host
+}
+
+func sameOriginURL(baseURL, targetURL string) bool {
+	bu, err := url.Parse(baseURL)
+	if err != nil || bu.Scheme == "" || bu.Host == "" {
+		return false
+	}
+	tu, err := url.Parse(targetURL)
+	if err != nil || tu.Scheme == "" || tu.Host == "" {
+		return false
+	}
+	bs, bh := normalizedOrigin(bu)
+	ts, th := normalizedOrigin(tu)
+	return bs == ts && bh == th
+}
+
+func joinBaseURL(baseURL, rel string) (string, error) {
+	bu, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || bu.Scheme == "" || bu.Host == "" {
+		return "", fmt.Errorf("invalid profile base_url %q", baseURL)
+	}
+	bs, bh := normalizedOrigin(bu)
 	if rel == "" {
-		return baseURL
+		return bu.String(), nil
 	}
-	if strings.HasPrefix(rel, "http://") || strings.HasPrefix(rel, "https://") {
-		return rel
+	trimmedRel := strings.TrimSpace(rel)
+	if strings.HasPrefix(trimmedRel, "//") {
+		trimmedRel = bu.Scheme + ":" + trimmedRel
 	}
-	return strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(rel, "/")
+	if strings.Contains(trimmedRel, "://") || strings.HasPrefix(strings.ToLower(trimmedRel), "http:") || strings.HasPrefix(strings.ToLower(trimmedRel), "https:") {
+		tu, err := url.Parse(trimmedRel)
+		if err != nil || tu.Scheme == "" || tu.Host == "" {
+			return "", fmt.Errorf("invalid request URL %q", rel)
+		}
+		ts, th := normalizedOrigin(tu)
+		if bs == "https" && ts == "http" {
+			return "", fmt.Errorf("scheme downgrade from https to http is forbidden")
+		}
+		if ts != bs || th != bh {
+			return "", fmt.Errorf("request URL origin %s://%s does not match profile base_url origin %s://%s", ts, th, bs, bh)
+		}
+		return tu.String(), nil
+	}
+	joined := strings.TrimRight(bu.String(), "/") + "/" + strings.TrimLeft(trimmedRel, "/")
+	tu, err := url.Parse(joined)
+	if err != nil {
+		return "", fmt.Errorf("invalid request URL %q", rel)
+	}
+	ts, th := normalizedOrigin(tu)
+	if bs == "https" && ts == "http" {
+		return "", fmt.Errorf("scheme downgrade from https to http is forbidden")
+	}
+	if ts != bs || th != bh {
+		return "", fmt.Errorf("request URL origin %s://%s does not match profile base_url origin %s://%s", ts, th, bs, bh)
+	}
+	return tu.String(), nil
 }
 
 func ensureSecretPrefix(ref string) string {

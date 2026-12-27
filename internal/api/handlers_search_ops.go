@@ -22,21 +22,22 @@ import (
 
 // SearchOpsRouteDeps configures M3–M5 unified search, msglog/storage admin, secrets, approvals, and alerts routes.
 type SearchOpsRouteDeps struct {
-	Flows       *flows.Store
-	Catalog     *msglog.Catalog
-	Flusher     *msglog.Flusher
-	Compactor   *msglog.Compactor
-	Reader      msglog.Reader
-	Searcher    *search.Searcher
-	Secrets     *secrets.Store
-	KeyRing     *secrets.KeyRing
-	Approvals   *ops.ApprovalStore
-	Alerts      *ops.AlertStore
-	Authz       *authz.Evaluator
-	Audit       *audit.Store
-	SSE         *SSEHub
-	MaxBodySize int64
-	ServerID    string
+	Flows          *flows.Store
+	Catalog        *msglog.Catalog
+	Flusher        *msglog.Flusher
+	Compactor      *msglog.Compactor
+	Reader         msglog.Reader
+	Searcher       *search.Searcher
+	Secrets        *secrets.Store
+	KeyRing        *secrets.KeyRing
+	Approvals      *ops.ApprovalStore
+	Alerts         *ops.AlertStore
+	Authz          *authz.Evaluator
+	Audit          *audit.Store
+	SSE            *SSEHub
+	MaxBodySize    int64
+	ServerID       string
+	TrustedProxies []string
 }
 
 // TombstoneRequest records an erasure tombstone on a flow message (or single node).
@@ -159,10 +160,12 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 							ActorType:  actorTypeOrDefault(ac.Principal.Type),
 							ActorID:    ac.Principal.ID,
 							ActorName:  ac.Principal.Name,
+							IP:         extractClientIP(r, parseTrustedPrefixes(deps.TrustedProxies)),
 							RequestID:  logging.RequestID(r.Context()),
 							Action:     "message.read_content",
 							TargetType: string(authz.ResourceMessage),
 							TargetID:   q.FlowID,
+							FlowID:     q.FlowID,
 							Outcome:    audit.OutcomeSuccess,
 							Reason:     reason,
 						})
@@ -171,6 +174,10 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 							return
 						}
 					}
+				}
+				if !needsContent {
+					q.Payload = nil
+					q.Project = nil
 				}
 				out, err := deps.Searcher.Search(r.Context(), q)
 				if err != nil {
@@ -524,7 +531,7 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 			Tags:         []string{"secrets"},
 			Permission:   authz.PermSecretWrite,
 			ResourceKind: authz.ResourceConfig,
-			Audit:        AuditSync,
+			Audit:        AuditSyncFailClosed,
 			AuditAction:  "secret.put",
 			RateClass:    RateDefault,
 			Request:      reflect.TypeOf(PutSecretRequest{}),
@@ -558,7 +565,7 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 			Tags:         []string{"secrets"},
 			Permission:   authz.PermSecretWrite,
 			ResourceKind: authz.ResourceConfig,
-			Audit:        AuditSync,
+			Audit:        AuditSyncFailClosed,
 			AuditAction:  "secret.delete",
 			RateClass:    RateDefault,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -583,7 +590,7 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 			Tags:         []string{"approvals"},
 			Permission:   authz.PermGrantApprove,
 			ResourceKind: authz.ResourceGlobal,
-			Audit:        AuditSync,
+			Audit:        AuditSyncFailClosed,
 			AuditAction:  "approval.create",
 			RateClass:    RateDefault,
 			Request:      reflect.TypeOf(CreateApprovalRequestBody{}),
@@ -757,14 +764,5 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 }
 
 func projectsAnyPayload(cols []string) bool {
-	if len(cols) == 0 {
-		return false
-	}
-	for _, c := range cols {
-		switch strings.ToLower(strings.TrimSpace(c)) {
-		case "raw", "processed_raw", "transformed", "encoded", "sent", "response", "response_transformed":
-			return true
-		}
-	}
-	return false
+	return len(search.RequestedPayloadStages(cols)) > 0
 }

@@ -506,26 +506,26 @@ end
 
 	// Status handling in DICOMwebClient: 409, 500, 400 on STOW; 204 & 500 on QIDO; non-multipart WADOFrames & errors.
 	errMux := http.NewServeMux()
-	errMux.HandleFunc("/studies/conflict", func(w http.ResponseWriter, r *http.Request) {
+	errMux.HandleFunc("/studies/1.2.409", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 	})
-	errMux.HandleFunc("/studies/err500", func(w http.ResponseWriter, r *http.Request) {
+	errMux.HandleFunc("/studies/1.2.500", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	})
-	errMux.HandleFunc("/studies/err400", func(w http.ResponseWriter, r *http.Request) {
+	errMux.HandleFunc("/studies/1.2.400", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 	})
 	errMux.HandleFunc("/studies", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
-	errMux.HandleFunc("/studies/s1/series/s2/instances/s3/frames/1", func(w http.ResponseWriter, r *http.Request) {
+	errMux.HandleFunc("/studies/1.2.1/series/1.2.2/instances/1.2.3/frames/1", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = io.WriteString(w, "SINGLEFRAME")
 	})
-	errMux.HandleFunc("/studies/s1/series/s2/instances/s4/metadata", func(w http.ResponseWriter, r *http.Request) {
+	errMux.HandleFunc("/studies/1.2.1/series/1.2.2/instances/1.2.4/metadata", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	})
-	errMux.HandleFunc("/studies/s1/series/s2/instances/s4", func(w http.ResponseWriter, r *http.Request) {
+	errMux.HandleFunc("/studies/1.2.1/series/1.2.2/instances/1.2.4", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	errClient := httpx.NewClient(httpx.ClientOptions{
@@ -536,28 +536,28 @@ end
 	if _, err := dwErr.STOW(ctx, "", nil, false); err == nil {
 		t.Fatal("expected empty STOW error")
 	}
-	if _, err := dwErr.STOW(ctx, "conflict", [][]byte{{1}}, false); err == nil {
+	if _, err := dwErr.STOW(ctx, "1.2.409", [][]byte{{1}}, false); err == nil {
 		t.Fatal("expected 409 error")
 	}
-	if _, err := dwErr.STOW(ctx, "err500", [][]byte{{1}}, false); err == nil {
+	if _, err := dwErr.STOW(ctx, "1.2.500", [][]byte{{1}}, false); err == nil {
 		t.Fatal("expected 500 error")
 	}
-	if _, err := dwErr.STOW(ctx, "err400", [][]byte{{1}}, false); err == nil {
+	if _, err := dwErr.STOW(ctx, "1.2.400", [][]byte{{1}}, false); err == nil {
 		t.Fatal("expected 400 error")
 	}
 	if emptyQIDO, err := dwErr.QIDO(ctx, "", nil); err != nil || emptyQIDO != nil {
 		t.Fatalf("QIDO 204 = (%v, %v), want (nil, nil)", emptyQIDO, err)
 	}
-	if _, err := dwErr.QIDO(ctx, "studies/err500", nil); err == nil {
-		t.Fatal("expected QIDO 500 error")
+	if _, err := dwErr.QIDO(ctx, "studies/1.2.500/series", nil); err == nil {
+		t.Fatal("expected QIDO validation/500 error")
 	}
-	if _, err := dwErr.WADOMetadata(ctx, "s1", "s2", "s4"); err == nil {
+	if _, err := dwErr.WADOMetadata(ctx, "1.2.1", "1.2.2", "1.2.4"); err == nil {
 		t.Fatal("expected WADOMetadata 404 error")
 	}
-	if _, err := dwErr.WADOInstance(ctx, "s1", "s2", "s4", ""); err == nil {
+	if _, err := dwErr.WADOInstance(ctx, "1.2.1", "1.2.2", "1.2.4", ""); err == nil {
 		t.Fatal("expected WADOInstance 404 error")
 	}
-	if frames, err := dwErr.WADOFrames(ctx, "s1", "s2", "s3", nil); err != nil || len(frames) != 1 {
+	if frames, err := dwErr.WADOFrames(ctx, "1.2.1", "1.2.2", "1.2.3", nil); err != nil || len(frames) != 1 {
 		t.Fatalf("single-frame WADOFrames = (%d, %v), want (1, nil)", len(frames), err)
 	}
 }

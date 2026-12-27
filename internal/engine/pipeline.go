@@ -27,7 +27,6 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/datatype/xml"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/flows"
-	"github.com/pjlammertyn/joy-connect/internal/httpx"
 	"github.com/pjlammertyn/joy-connect/internal/livestore"
 	"github.com/pjlammertyn/joy-connect/internal/script"
 	"github.com/pjlammertyn/joy-connect/internal/telemetry"
@@ -774,11 +773,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 		}
 		_ = json.Unmarshal(node.Properties, &props)
 		if props.URL != "" {
-			hc := httpx.NewClient(httpx.ClientOptions{
-				Egress:    httpx.EgressPolicy{BaseURL: props.URL, AllowAnyPublic: true},
-				Transport: m.httpTransport,
-				Clock:     m.clk,
-			})
+			hc := df.getOrCreateHTTPClient(node.ID, props.URL, m.httpTransport, m.clk)
 			hs := httpconn.NewSender(hc, m.blobs, httpconn.SenderConfig{Method: props.Method, URL: props.URL, ContentType: props.ContentType})
 			res, err := hs.Send(ctx, item.Payload, fmt.Sprintf("%s:%d:%s", df.flow.ID, item.MessageID, node.ID))
 			ackBytes = res.Body
@@ -799,11 +794,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 		}
 		_ = json.Unmarshal(node.Properties, &props)
 		if props.BaseURL != "" {
-			hc := httpx.NewClient(httpx.ClientOptions{
-				Egress:    httpx.EgressPolicy{BaseURL: props.BaseURL, AllowAnyPublic: true},
-				Transport: m.httpTransport,
-				Clock:     m.clk,
-			})
+			hc := df.getOrCreateHTTPClient(node.ID, props.BaseURL, m.httpTransport, m.clk)
 			fs := fhirconn.NewSender(hc, fhirconn.SenderConfig{BaseURL: props.BaseURL, Version: fhirdoc.Version(props.Version), Format: props.Format})
 			res, err := fs.Send(ctx, item.Payload, props.IfNoneExist)
 			ackBytes = res.Body
@@ -821,11 +812,27 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			TargetNodeID string `json:"target_node_id"`
 		}
 		_ = json.Unmarshal(node.Properties, &props)
+		var handoffChain []string
+		if det, dErr := m.live.GetMessageDetail(ctx, df.flow.ID, item.MessageID, false); dErr == nil && det != nil {
+			for _, nd := range det.Nodes {
+				if nd.NodeID == det.Envelope.SourceNodeID {
+					if rawChain, ok := nd.Maps["source"]["handoff_chain"].(string); ok && strings.TrimSpace(rawChain) != "" {
+						for _, part := range strings.Split(rawChain, ",") {
+							if p := strings.TrimSpace(part); p != "" {
+								handoffChain = append(handoffChain, p)
+							}
+						}
+					}
+					break
+				}
+			}
+		}
 		res, err := m.flowRouter.Handoff(ctx, flowconn.HandoffRequest{
 			SourceFlowID:   df.flow.ID,
 			TargetFlowID:   props.TargetFlowID,
 			TargetNodeID:   props.TargetNodeID,
 			IdempotencyKey: fmt.Sprintf("%s:%d:%s", df.flow.ID, item.MessageID, node.ID),
+			Chain:          handoffChain,
 			Payload:        item.Payload,
 		})
 		sendErr = err
@@ -875,11 +882,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 		}
 		_ = json.Unmarshal(node.Properties, &props)
 		if props.BaseURL != "" {
-			hc := httpx.NewClient(httpx.ClientOptions{
-				Egress:    httpx.EgressPolicy{BaseURL: props.BaseURL, AllowAnyPublic: true},
-				Transport: m.httpTransport,
-				Clock:     m.clk,
-			})
+			hc := df.getOrCreateHTTPClient(node.ID, props.BaseURL, m.httpTransport, m.clk)
 			dw := dicomconn.NewDICOMwebClient(props.BaseURL, hc, m.blobs)
 			res, err := dw.STOW(ctx, props.StudyUID, [][]byte{item.Payload}, props.PartialOK)
 			ackBytes, _ = json.Marshal(res)
@@ -1267,6 +1270,7 @@ func (m *Manager) DryRunScript(ctx context.Context, req DryRunRequest) (DryRunRe
 		OutboundType:   outDT,
 		Document:       doc,
 		RawString:      req.Payload,
+		DryRun:         true,
 		MetadataSchema: req.Schema,
 	})
 	if runErr != nil {

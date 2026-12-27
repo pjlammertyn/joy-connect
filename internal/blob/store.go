@@ -128,6 +128,7 @@ type Store struct {
 	src            rnd.Source
 
 	mu      sync.Mutex
+	gcMu    sync.RWMutex
 	metrics MetricsSnapshot
 }
 
@@ -239,10 +240,19 @@ func (s *Store) Put(ctx context.Context, r io.Reader, opts PutOptions) (Ref, *Le
 		Size:   totalBytes,
 		Type:   mediaType,
 	}
-	finalPath := s.blobPath(ref.Hex())
+	hexHash := ref.Hex()
+	finalPath, err := s.blobPath(hexHash)
+	if err != nil {
+		return Ref{}, nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(finalPath), 0o700); err != nil {
 		return Ref{}, nil, errs.Wrap(errs.KindInternal, "blob.mkdir_failed", "create shard directory", err)
 	}
+
+	// Coordinate dedupe move + DB ref insertion against GC so GC cannot delete a newly
+	// deduplicated blob before its pending lease row is committed.
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
 
 	deduped := false
 	if _, statErr := os.Stat(finalPath); statErr == nil {
@@ -266,7 +276,6 @@ func (s *Store) Put(ctx context.Context, r io.Reader, opts PutOptions) (Ref, *Le
 		ownerTag = "lease"
 	}
 	ownerID := fmt.Sprintf("%s:%s:%d", ownerTag, leaseID.String(), expiresNs)
-	hexHash := ref.Hex()
 
 	err = s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_blobs",
@@ -307,7 +316,19 @@ func (s *Store) Open(ctx context.Context, ref Ref) (io.ReadSeekCloser, error) {
 		return nil, err
 	}
 	hexHash := ref.Hex()
-	f, err := os.Open(s.blobPath(hexHash))
+	p, err := s.blobPath(hexHash)
+	if err != nil {
+		return nil, err
+	}
+	var encKeyID int64
+	dbErr := s.db.Reader().QueryRowContext(ctx,
+		`SELECT enc_key_id FROM blobs WHERE sha256 = ?`, hexHash,
+	).Scan(&encKeyID)
+	if dbErr != nil && !errors.Is(dbErr, sql.ErrNoRows) {
+		return nil, errs.Wrap(errs.KindInternal, "blob.stat_failed", "query blob encryption metadata", dbErr)
+	}
+
+	f, err := os.Open(p)
 	if err != nil {
 		if os.IsNotExist(err) {
 			s.mu.Lock()
@@ -324,12 +345,29 @@ func (s *Store) Open(ctx context.Context, ref Ref) (io.ReadSeekCloser, error) {
 		_ = f.Close()
 		return nil, errs.Wrap(errs.KindInternal, "blob.seek_failed", "rewind blob file", serr)
 	}
+	hasMagic := n == len(encMagic) && string(magicBuf[:]) == encMagic
+
+	if errors.Is(dbErr, sql.ErrNoRows) {
+		if s.encryptContent && !hasMagic {
+			_ = f.Close()
+			return nil, errs.New(errs.KindInternal, "blob.encryption_downgrade", "uncataloged blob lacks required encryption header")
+		}
+	} else {
+		if encKeyID > 0 && !hasMagic {
+			_ = f.Close()
+			return nil, errs.New(errs.KindInternal, "blob.encryption_downgrade", "catalog expects encrypted blob but file lacks encryption header")
+		}
+		if encKeyID == 0 && hasMagic {
+			_ = f.Close()
+			return nil, errs.New(errs.KindInternal, "blob.encryption_mismatch", "catalog expects plaintext blob but file has encryption header")
+		}
+	}
 
 	s.mu.Lock()
 	s.metrics.OpenCount++
 	s.mu.Unlock()
 
-	if n == len(encMagic) && string(magicBuf[:]) == encMagic {
+	if hasMagic {
 		return s.openEncrypted(f, ref)
 	}
 	return f, nil
@@ -459,6 +497,9 @@ func (s *Store) GC(ctx context.Context, grace time.Duration) (int, error) {
 	}
 	_ = rows.Close()
 
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
+
 	deleted := 0
 	err = s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_blobs_gc",
@@ -494,6 +535,11 @@ func (s *Store) GC(ctx context.Context, grace time.Duration) (int, error) {
 			_ = candRows.Close()
 
 			for _, sha := range candidates {
+				bp, pathErr := s.blobPath(sha)
+				if pathErr != nil {
+					// Never touch disk or panic for corrupt catalog sha256 entries.
+					continue
+				}
 				var stillLinked int
 				if err := tx.QueryRowContext(ctx,
 					`SELECT COUNT(*) FROM blob_refs WHERE sha256 = ?`, sha,
@@ -506,7 +552,7 @@ func (s *Store) GC(ctx context.Context, grace time.Duration) (int, error) {
 				if _, err := tx.ExecContext(ctx, `DELETE FROM blobs WHERE sha256 = ?`, sha); err != nil {
 					return err
 				}
-				if err := os.Remove(s.blobPath(sha)); err != nil && !os.IsNotExist(err) {
+				if err := os.Remove(bp); err != nil && !os.IsNotExist(err) {
 					return err
 				}
 				deleted++
@@ -581,8 +627,17 @@ func (s *Store) Metrics() MetricsSnapshot {
 	return s.metrics
 }
 
-func (s *Store) blobPath(hexHash string) string {
-	return filepath.Join(s.root, "blobs", "sha256", hexHash[0:2], hexHash[2:4], hexHash)
+func (s *Store) blobPath(hexHash string) (string, error) {
+	if len(hexHash) != 64 {
+		return "", errs.New(errs.KindValidation, "blob.invalid_sha256", "blob sha256 must be 64 lowercase hex characters")
+	}
+	for i := 0; i < len(hexHash); i++ {
+		c := hexHash[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", errs.New(errs.KindValidation, "blob.invalid_sha256", "blob sha256 must be 64 lowercase hex characters")
+		}
+	}
+	return filepath.Join(s.root, "blobs", "sha256", hexHash[0:2], hexHash[2:4], hexHash), nil
 }
 
 func parseLeaseExpiry(ownerID string) int64 {

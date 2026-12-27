@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -163,8 +164,13 @@ func (b *BulkClient) Run(
 	if statusURL == "" {
 		return BulkResult{}, errs.New(errs.KindBadRequest, "fhir.bulk_missing_status_url", "missing Content-Location header on $export kickoff")
 	}
+	if !b.tokenAllowedForURL(statusURL) {
+		return BulkResult{}, errs.New(errs.KindForbidden, "fhir.bulk_status_host_denied", fmt.Sprintf("Content-Location %q origin not allowed", statusURL))
+	}
 	defer func() {
-		_, _ = b.client.Do(context.Background(), http.MethodDelete, statusURL, nil, nil)
+		delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = b.client.Do(delCtx, http.MethodDelete, statusURL, nil, nil)
 	}()
 
 	// 2. Poll status URL until 200 manifest or deadline.
@@ -263,11 +269,16 @@ func (b *BulkClient) streamNDJSONFile(
 	onBatch func(ctx context.Context, records []BulkRecord, nextCP BulkCheckpoint) error,
 ) error {
 	hdrs := map[string]string{"Accept": "application/fhir+ndjson"}
-	if requiresAuth && !b.tokenAllowedForURL(file.URL) {
-		// Prevent leaking auth tokens to untrusted external storage hosts.
-		return errs.New(errs.KindForbidden, "fhir.bulk_token_host_denied", fmt.Sprintf("host for %s not in token_hosts", file.URL))
+	dlClient := b.client
+	if requiresAuth {
+		if !b.tokenAllowedForURL(file.URL) {
+			// Prevent leaking auth tokens to untrusted external storage hosts.
+			return errs.New(errs.KindForbidden, "fhir.bulk_token_host_denied", fmt.Sprintf("host for %s not in token_hosts", file.URL))
+		}
+	} else {
+		dlClient = b.client.CloneUnauthenticated()
 	}
-	resp, err := b.client.Do(ctx, http.MethodGet, file.URL, hdrs, nil)
+	resp, err := dlClient.Do(ctx, http.MethodGet, file.URL, hdrs, nil)
 	if err != nil {
 		return err
 	}
@@ -332,10 +343,15 @@ func (b *BulkClient) streamErrorFile(
 	res *BulkResult,
 	onError func(ctx context.Context, fileURL string, outcome json.RawMessage),
 ) error {
-	if requiresAuth && !b.tokenAllowedForURL(file.URL) {
-		return errs.New(errs.KindForbidden, "fhir.bulk_token_host_denied", fmt.Sprintf("host for %s not in token_hosts", file.URL))
+	dlClient := b.client
+	if requiresAuth {
+		if !b.tokenAllowedForURL(file.URL) {
+			return errs.New(errs.KindForbidden, "fhir.bulk_token_host_denied", fmt.Sprintf("host for %s not in token_hosts", file.URL))
+		}
+	} else {
+		dlClient = b.client.CloneUnauthenticated()
 	}
-	resp, err := b.client.Do(ctx, http.MethodGet, file.URL, map[string]string{"Accept": "application/fhir+ndjson"}, nil)
+	resp, err := dlClient.Do(ctx, http.MethodGet, file.URL, map[string]string{"Accept": "application/fhir+ndjson"}, nil)
 	if err != nil {
 		return err
 	}
@@ -359,19 +375,94 @@ func (b *BulkClient) streamErrorFile(
 
 func (b *BulkClient) tokenAllowedForURL(targetURL string) bool {
 	tu, err := url.Parse(targetURL)
-	if err != nil {
+	if err != nil || tu.User != nil {
 		return false
 	}
-	bu, err := url.Parse(b.cfg.BaseURL)
-	if err == nil && strings.EqualFold(tu.Hostname(), bu.Hostname()) {
-		return true
+	tScheme := strings.ToLower(tu.Scheme)
+	if tScheme != "http" && tScheme != "https" {
+		return false
 	}
-	for _, h := range b.cfg.TokenHosts {
-		if strings.EqualFold(strings.TrimSpace(h), tu.Hostname()) {
+	tHost := strings.ToLower(strings.TrimSuffix(tu.Hostname(), "."))
+	if tHost == "" {
+		return false
+	}
+	tPort := effectiveURLPort(tu, tScheme)
+	if tPort <= 0 {
+		return false
+	}
+
+	bu, buErr := url.Parse(b.cfg.BaseURL)
+	baseAllowsHTTP := buErr == nil && strings.EqualFold(bu.Scheme, "http")
+	if tScheme == "http" && !baseAllowsHTTP {
+		return false
+	}
+
+	if buErr == nil {
+		bScheme := strings.ToLower(bu.Scheme)
+		bHost := strings.ToLower(strings.TrimSuffix(bu.Hostname(), "."))
+		bPort := effectiveURLPort(bu, bScheme)
+		if bHost != "" && bPort > 0 && tScheme == bScheme && tHost == bHost && tPort == bPort {
+			return true
+		}
+	}
+	for _, raw := range b.cfg.TokenHosts {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "://") {
+			eu, eErr := url.Parse(entry)
+			if eErr != nil || eu.User != nil {
+				continue
+			}
+			eScheme := strings.ToLower(eu.Scheme)
+			eHost := strings.ToLower(strings.TrimSuffix(eu.Hostname(), "."))
+			ePort := effectiveURLPort(eu, eScheme)
+			if eScheme == "http" && !baseAllowsHTTP {
+				continue
+			}
+			if eHost != "" && ePort > 0 && tScheme == eScheme && tHost == eHost && tPort == ePort {
+				return true
+			}
+			continue
+		}
+		if h, p, sErr := net.SplitHostPort(entry); sErr == nil {
+			ep, pErr := strconv.Atoi(p)
+			if pErr != nil || ep <= 0 || ep > 65535 {
+				continue
+			}
+			if tHost == strings.ToLower(strings.TrimSuffix(h, ".")) && tPort == ep {
+				return true
+			}
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSuffix(entry, "."))
+		if tHost == norm && tPort == defaultSchemePort(tScheme) {
 			return true
 		}
 	}
 	return false
+}
+
+func defaultSchemePort(scheme string) int {
+	if scheme == "https" {
+		return 443
+	}
+	if scheme == "http" {
+		return 80
+	}
+	return 0
+}
+
+func effectiveURLPort(u *url.URL, scheme string) int {
+	if ps := u.Port(); ps != "" {
+		p, err := strconv.Atoi(ps)
+		if err != nil || p <= 0 || p > 65535 {
+			return 0
+		}
+		return p
+	}
+	return defaultSchemePort(scheme)
 }
 
 func parseRetryAfter(val string, fallback time.Duration) time.Duration {

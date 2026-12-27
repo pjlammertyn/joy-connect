@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -37,21 +39,21 @@ type ConvertOptions struct {
 
 // ReportEntry records one migration item and any operator follow-up notes.
 type ReportEntry struct {
-	Area        string       `json:"area"`
-	SourceName  string       `json:"source_name,omitempty"`
-	TargetRef   string       `json:"target_ref,omitempty"`
-	Status      ReportStatus `json:"status"`
-	Summary     string       `json:"summary"`
-	Notes       []string     `json:"notes,omitempty"`
+	Area       string       `json:"area"`
+	SourceName string       `json:"source_name,omitempty"`
+	TargetRef  string       `json:"target_ref,omitempty"`
+	Status     ReportStatus `json:"status"`
+	Summary    string       `json:"summary"`
+	Notes      []string     `json:"notes,omitempty"`
 }
 
 // MigrationReport summarizes the outcome of converting a Mirth XML channel.
 type MigrationReport struct {
-	ChannelName     string        `json:"channel_name"`
-	SourceChannelID string        `json:"source_channel_id,omitempty"`
-	TargetLanguage  string        `json:"target_language"`
+	ChannelName     string         `json:"channel_name"`
+	SourceChannelID string         `json:"source_channel_id,omitempty"`
+	TargetLanguage  string         `json:"target_language"`
 	Counts          map[string]int `json:"counts"`
-	Items           []ReportEntry `json:"items"`
+	Items           []ReportEntry  `json:"items"`
 }
 
 // ExtractedLibrary holds a converted Mirth code template library file.
@@ -63,12 +65,12 @@ type ExtractedLibrary struct {
 
 // Result contains the validated Joy Connect Flow input, YAML, extracted files, and migration report.
 type Result struct {
-	Input      flows.CreateInput   `json:"input"`
-	YAML       []byte              `json:"-"`
-	YAMLString string              `json:"yaml"`
-	Scripts    map[string]string   `json:"scripts,omitempty"`
-	Libraries  []ExtractedLibrary  `json:"libraries,omitempty"`
-	Report     MigrationReport     `json:"report"`
+	Input      flows.CreateInput  `json:"input"`
+	YAML       []byte             `json:"-"`
+	YAMLString string             `json:"yaml"`
+	Scripts    map[string]string  `json:"scripts,omitempty"`
+	Libraries  []ExtractedLibrary `json:"libraries,omitempty"`
+	Report     MigrationReport    `json:"report"`
 }
 
 var nonSlugRe = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -340,26 +342,47 @@ func WriteResult(res Result, outDir string) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
+	absOut, err := filepath.Abs(outDir)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(absOut)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	writeInRoot := func(relSlash string, data []byte) error {
+		clean := path.Clean(strings.TrimSpace(relSlash))
+		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || strings.ContainsRune(clean, 0) {
+			return fmt.Errorf("refusing to write path %q outside output directory", relSlash)
+		}
+		if err := mkdirAllInRoot(root, path.Dir(clean)); err != nil {
+			return err
+		}
+		f, err := root.OpenFile(filepath.FromSlash(clean), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		_, wErr := f.Write(data)
+		cErr := f.Close()
+		if wErr != nil {
+			return wErr
+		}
+		return cErr
+	}
+
 	slug := slugify(res.Input.Name)
-	flowFile := filepath.Join(outDir, slug+".yaml")
-	if err := os.WriteFile(flowFile, res.YAML, 0o600); err != nil {
+	if err := writeInRoot(slug+".yaml", res.YAML); err != nil {
 		return err
 	}
 	for rel, content := range res.Scripts {
-		full := filepath.Join(outDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+		if err := writeInRoot(filepath.ToSlash(rel), []byte(content)); err != nil {
 			return err
 		}
 	}
 	for _, lib := range res.Libraries {
-		full := filepath.Join(outDir, filepath.FromSlash(lib.Path))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(full, []byte(lib.Content), 0o600); err != nil {
+		if err := writeInRoot(filepath.ToSlash(lib.Path), []byte(lib.Content)); err != nil {
 			return err
 		}
 	}
@@ -367,7 +390,71 @@ func WriteResult(res Result, outDir string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(outDir, "migration-report.json"), repBytes, 0o600)
+	return writeInRoot("migration-report.json", repBytes)
+}
+
+func mkdirAllInRoot(root *os.Root, dirSlash string) error {
+	clean := path.Clean(dirSlash)
+	if clean == "." || clean == "" || clean == "/" {
+		return nil
+	}
+	cur := ""
+	for _, p := range strings.Split(clean, "/") {
+		if p == "" || p == "." {
+			continue
+		}
+		if p == ".." {
+			return fmt.Errorf("path escapes output directory")
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur += "/" + p
+		}
+		if err := root.Mkdir(filepath.FromSlash(cur), 0o755); err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+var jdbcSensitiveParamRe = regexp.MustCompile(`(?i)\b(password|pwd|token|secret)=([^;&\s]+)`)
+
+func scrubJDBCURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	// Strip jdbc: prefix for standard URL parsing when possible
+	prefix := ""
+	rest := trimmed
+	if strings.HasPrefix(strings.ToLower(trimmed), "jdbc:") {
+		prefix = trimmed[:5]
+		rest = trimmed[5:]
+	}
+	if u, err := url.Parse(rest); err == nil && u.Scheme != "" {
+		if u.User != nil {
+			u.User = url.User("[REDACTED]")
+		}
+		if u.RawQuery != "" {
+			q := u.Query()
+			changed := false
+			for k := range q {
+				lk := strings.ToLower(k)
+				if lk == "password" || lk == "pwd" || lk == "token" || lk == "secret" {
+					q.Set(k, "[REDACTED]")
+					changed = true
+				}
+			}
+			if changed {
+				u.RawQuery = q.Encode()
+			}
+		}
+		rest = u.String()
+	}
+	// Also scrub semicolon-delimited JDBC params (e.g. SQL Server ;password=foo)
+	rest = jdbcSensitiveParamRe.ReplaceAllString(rest, "$1=[REDACTED]")
+	return prefix + rest
 }
 
 func convertConnector(c XMLConnector, kind flows.NodeKind, id, channelSlug, lang string, addReport func(ReportEntry)) flows.Node {
@@ -549,7 +636,7 @@ func mapConnectorTransport(c XMLConnector, kind flows.NodeKind, id, channelSlug,
 			"Mirth JDBC Database connector mapped to Joy Connect script connector; configure a named DB connection profile & flow grant (`db.query`/`db.exec`)",
 		)
 		if p.Driver != "" || p.URL != "" {
-			notes = append(notes, fmt.Sprintf("original JDBC driver=%q url=%q", p.Driver, p.URL))
+			notes = append(notes, fmt.Sprintf("original JDBC driver=%q url=%q", p.Driver, scrubJDBCURL(p.URL)))
 		}
 		if strings.TrimSpace(p.Password) != "" {
 			notes = append(notes, "inline JDBC password was redacted")

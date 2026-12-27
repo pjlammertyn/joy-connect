@@ -111,18 +111,28 @@ func NewHandler(opts Options) (http.Handler, error) {
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		origHost := req.Host
+		origTLS := req.TLS != nil
+		clean := path.Clean("/" + req.URL.Path)
 		origDirector(req)
+		req.URL.Path = clean
+		req.URL.RawPath = ""
 		req.Header.Del("X-Joy-App")
-		if rProto := "http"; req.TLS != nil {
+		req.Header.Del("X-Forwarded-For")
+		rProto := "http"
+		if origTLS {
 			rProto = "https"
-		} else if existing := req.Header.Get("X-Forwarded-Proto"); existing == "" {
-			req.Header.Set("X-Forwarded-Proto", rProto)
 		}
-		if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && sameOriginMatchesHost(origin, origHost) {
+		req.Header.Set("X-Forwarded-Proto", rProto)
+		if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && sameOriginMatchesHostTLS(origin, origHost, origTLS) {
 			// Rewrite same-origin browser requests to match the upstream Host for CSRF origin validation.
 			req.Header.Set("Origin", targetURL.Scheme+"://"+targetURL.Host)
 		}
 		req.Host = targetURL.Host
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		isTLS := resp.Request != nil && strings.EqualFold(resp.Request.Header.Get("X-Forwarded-Proto"), "https")
+		applyBFFSecurityHeadersTLS(resp.Header, isTLS)
+		return nil
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, pErr error) {
 		if opts.Logger != nil {
@@ -134,11 +144,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		applyBFFSecurityHeaders(w.Header(), r)
 
-		rawReq := r.URL.Path
-		if r.URL.RawPath != "" {
-			rawReq = r.URL.RawPath
-		}
-		if hasUnsafePath(rawReq) || hasUnsafePath(r.RequestURI) {
+		if hasUnsafePath(r.URL.Path) || (r.URL.RawPath != "" && hasUnsafePath(r.URL.RawPath)) || hasUnsafePath(r.RequestURI) {
 			api.WriteProblem(w, r, errs.New(errs.KindBadRequest, "invalid_path", "malformed or unsafe request path"))
 			return
 		}
@@ -223,17 +229,25 @@ func serveFSFile(w http.ResponseWriter, r *http.Request, assets fs.FS, name stri
 }
 
 func applyBFFSecurityHeaders(hdr http.Header, r *http.Request) {
+	applyBFFSecurityHeadersTLS(hdr, r != nil && r.TLS != nil)
+}
+
+func applyBFFSecurityHeadersTLS(hdr http.Header, isTLS bool) {
 	hdr.Set("Content-Security-Policy", bffCSP)
 	hdr.Set("X-Content-Type-Options", "nosniff")
 	hdr.Set("Referrer-Policy", "no-referrer")
 	hdr.Set("Cross-Origin-Opener-Policy", "same-origin")
 	hdr.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
-	if r != nil && r.TLS != nil {
+	if isTLS {
 		hdr.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 }
 
 func sameOriginMatchesHost(origin, targetHost string) bool {
+	return sameOriginMatchesHostTLS(origin, targetHost, false)
+}
+
+func sameOriginMatchesHostTLS(origin, targetHost string, isTLS bool) bool {
 	if strings.TrimSpace(targetHost) == "" {
 		return false
 	}
@@ -241,7 +255,11 @@ func sameOriginMatchesHost(origin, targetHost string) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+	if isTLS {
+		if !strings.EqualFold(u.Scheme, "https") {
+			return false
+		}
+	} else if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
 	return strings.EqualFold(u.Host, strings.TrimSpace(targetHost))

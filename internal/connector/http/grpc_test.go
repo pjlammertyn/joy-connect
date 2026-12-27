@@ -9,7 +9,9 @@ import (
 	"sync"
 	"testing"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -85,8 +87,9 @@ func TestGRPCUnaryRawCodecOverNetPipe(t *testing.T) {
 	defer srv.Stop()
 
 	cli, err := NewGRPCClient(GRPCClientOptions{
-		Target: "passthrough:///pipe",
-		Dialer: lis.Dial,
+		Target:   "passthrough:///pipe",
+		Dialer:   lis.Dial,
+		DialOpts: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
 	})
 	if err != nil {
 		t.Fatalf("NewGRPCClient: %v", err)

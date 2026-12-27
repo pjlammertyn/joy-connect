@@ -27,19 +27,21 @@ const (
 
 // Session represents a server-side authenticated GUI session.
 type Session struct {
-	ID           string    `json:"id"`
-	UserID       string    `json:"user_id"`
-	App          string    `json:"app"`
-	CSRFToken    string    `json:"-"`
-	AuthMethod   string    `json:"auth_method"`
-	MFASatisfied bool      `json:"mfa_satisfied"`
-	Restricted   bool      `json:"restricted"`
-	IP           string    `json:"ip,omitempty"`
-	UserAgent    string    `json:"user_agent,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	LastSeenAt   time.Time  `json:"last_seen_at"`
-	ExpiresAt    time.Time  `json:"expires_at"`
-	StepUpAt     *time.Time `json:"step_up_at,omitempty"`
+	ID                 string     `json:"id"`
+	HandleID           string     `json:"handle_id,omitempty"`
+	UserID             string     `json:"user_id"`
+	App                string     `json:"app"`
+	CSRFToken          string     `json:"-"`
+	AuthMethod         string     `json:"auth_method"`
+	MFASatisfied       bool       `json:"mfa_satisfied"`
+	Restricted         bool       `json:"restricted"`
+	MustChangePassword bool       `json:"-"`
+	IP                 string     `json:"ip,omitempty"`
+	UserAgent          string     `json:"user_agent,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	LastSeenAt         time.Time  `json:"last_seen_at"`
+	ExpiresAt          time.Time  `json:"expires_at"`
+	StepUpAt           *time.Time `json:"step_up_at,omitempty"`
 }
 
 // BuildSessionCookie builds the normative __Host-joy-connect_session Set-Cookie value.

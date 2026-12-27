@@ -17,6 +17,7 @@ import (
 
 	"github.com/pjlammertyn/joy-connect/internal/config"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
+	"github.com/pjlammertyn/joy-connect/internal/hardening"
 )
 
 // CertReloader provides hot-reloadable TLS certificates for http.Server.
@@ -40,8 +41,11 @@ func NewCertReloader(certFile, keyFile string) (*CertReloader, error) {
 	return cr, nil
 }
 
-// Reload reads the certificate and key files from disk atomically.
+// Reload reads the certificate and key files from disk atomically after verifying key permissions.
 func (c *CertReloader) Reload() error {
+	if err := hardening.CheckFilePermissions(c.keyFile, false); err != nil {
+		return errs.Wrap(errs.KindValidation, "tls_insecure_key_permissions", "TLS private key permissions check failed", err)
+	}
 	cert, err := tls.LoadX509KeyPair(c.certFile, c.keyFile)
 	if err != nil {
 		return errs.Wrap(errs.KindValidation, "tls_load_failed", "load TLS certificate key pair", err)

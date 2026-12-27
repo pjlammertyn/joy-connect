@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,8 +60,22 @@ func ValidateEngine(cfg *EngineConfig) error {
 			add("/storage/sqlite/reader_pool", "out_of_range", "must be >= 1")
 		}
 	case "postgres":
-		if strings.TrimSpace(string(cfg.Storage.Postgres.DSN)) == "" {
-			add("/storage/postgres/dsn", "required", "storage.postgres.dsn is required when storage.backend = \"postgres\"")
+		dsnStr := strings.TrimSpace(string(cfg.Storage.Postgres.DSN))
+		hasDSNFile := strings.TrimSpace(cfg.Storage.Postgres.DSNFile) != ""
+		hasDSNEnv := strings.TrimSpace(cfg.Storage.Postgres.DSNEnv) != ""
+		if dsnStr == "" && !hasDSNFile && !hasDSNEnv {
+			add("/storage/postgres/dsn", "required", "one of storage.postgres.dsn, dsn_file, or dsn_env is required when storage.backend = \"postgres\"")
+		} else if dsnStr != "" && strings.HasPrefix(dsnStr, "${") {
+			if err := cfg.Storage.Postgres.DSN.ValidateSyntax(); err != nil {
+				add("/storage/postgres/dsn", "invalid_secret_ref", err.Error())
+			}
+		}
+		if sm := strings.ToLower(strings.TrimSpace(cfg.Storage.Postgres.SSLMode)); sm != "" {
+			switch sm {
+			case "verify-full", "verify-ca", "require":
+			default:
+				add("/storage/postgres/ssl_mode", "invalid_enum", "must be \"verify-full\", \"verify-ca\", or \"require\"")
+			}
 		}
 		if cfg.Storage.Postgres.MaxOpenConns < 1 {
 			add("/storage/postgres/max_open_conns", "out_of_range", "must be >= 1")
@@ -198,6 +213,12 @@ func ValidateEngine(cfg *EngineConfig) error {
 	if err := cfg.Auth.OIDC.ClientSecretRef.ValidateSyntax(); err != nil {
 		add("/auth/oidc/client_secret_ref", "invalid_secret_ref", err.Error())
 	}
+	if ru := strings.TrimSpace(cfg.Auth.OIDC.RedirectURL); ru != "" {
+		parsed, err := url.Parse(ru)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopbackHostName(parsed.Hostname()))) {
+			add("/auth/oidc/redirect_url", "insecure_value", "auth.oidc.redirect_url must use https:// (or loopback http for local dev)")
+		}
+	}
 	if err := cfg.Auth.LDAP.BindPasswordRef.ValidateSyntax(); err != nil {
 		add("/auth/ldap/bind_password_ref", "invalid_secret_ref", err.Error())
 	}
@@ -290,6 +311,10 @@ func ValidateProxy(cfg *ProxyConfig) error {
 		if tun.TLS.MinVersion != "1.2" && tun.TLS.MinVersion != "1.3" {
 			add(prefix+"/tls/min_version", "invalid_enum", "must be \"1.2\" or \"1.3\"")
 		}
+		validateTLSFiles(prefix+"/tls", TLSConfig{CertFile: tun.TLS.CertFile, KeyFile: tun.TLS.KeyFile}, add)
+		if tun.TLS.InsecureSkipVerify && !tun.TLS.IUnderstand {
+			add(prefix+"/tls/insecure_skip_verify", "insecure_value", "insecure_skip_verify requires i_understand=true")
+		}
 	}
 
 	if len(fe) > 0 {
@@ -369,11 +394,27 @@ func validateWebAuthnConfig(w WebAuthnConfig, add func(string, string, string)) 
 		add("/auth/webauthn/rp_origins", "required", "auth.webauthn.rp_origins must contain at least one pinned origin when enabled")
 	}
 	for _, orig := range w.RPOrigins {
-		o := strings.ToLower(strings.TrimSpace(orig))
-		if !strings.HasPrefix(o, "https://") && !strings.HasPrefix(o, "http://localhost") && !strings.HasPrefix(o, "http://127.0.0.1") {
+		parsed, err := url.Parse(strings.TrimSpace(orig))
+		var okHTTPS, okLoopback bool
+		if err == nil && parsed != nil {
+			scheme := strings.ToLower(parsed.Scheme)
+			host := strings.ToLower(parsed.Hostname())
+			okHTTPS = scheme == "https" && host != ""
+			okLoopback = scheme == "http" && isLoopbackHostName(host)
+		}
+		if !okHTTPS && !okLoopback {
 			add("/auth/webauthn/rp_origins", "insecure_value", fmt.Sprintf("webauthn origin %q must use https:// (or loopback http for local dev)", orig))
 		}
 	}
+}
+
+func isLoopbackHostName(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 func validateLogging(prefix string, l LoggingConfig, add func(string, string, string)) {

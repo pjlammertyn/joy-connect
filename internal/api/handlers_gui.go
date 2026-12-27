@@ -434,7 +434,7 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 					{ID: "all", Name: "All flows", Owner: "system", Shared: true, Layout: json.RawMessage(`{"nodes":{},"groups":[],"notes":[]}`), Revision: 1, UpdatedAt: clk.Now().UTC()},
 				}
 				if deps.DB != nil {
-					owner := actorNameFromReq(r)
+					owner := actorIDFromReq(r)
 					rows, err := deps.DB.Reader().QueryContext(r.Context(), `
 						SELECT id, name, owner, shared, layout_json, revision, updated_at_ns
 						FROM workspaces
@@ -500,7 +500,7 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 				ws := WorkspaceRecord{
 					ID:        uid.String(),
 					Name:      strings.TrimSpace(req.Name),
-					Owner:     actorNameFromReq(r),
+					Owner:     actorIDFromReq(r),
 					Shared:    req.Shared,
 					Layout:    layout,
 					Revision:  1,
@@ -553,7 +553,7 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 					WriteProblem(w, r, errs.New(errs.KindForbidden, "workspace.shared_forbidden", "config:write required to edit shared workspaces"))
 					return
 				}
-				actor := actorNameFromReq(r)
+				actor := actorIDFromReq(r)
 				layout := normalizeJSONObj(req.Layout)
 				now := clk.Now().UTC()
 				var updated WorkspaceRecord
@@ -569,8 +569,8 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 						if err != nil {
 							return err
 						}
-						if curShared == 0 && owner != actor && !hasGlobalPerm(r, deps.Authz, authz.PermConfigWrite) {
-							return errs.New(errs.KindForbidden, "workspace.not_owner", "cannot modify another user's private workspace")
+						if (curShared != 0 || owner != actor) && !hasGlobalPerm(r, deps.Authz, authz.PermConfigWrite) {
+							return errs.New(errs.KindForbidden, "workspace.not_owner", "cannot modify this workspace")
 						}
 						name := strings.TrimSpace(req.Name)
 						if name == "" {
@@ -614,7 +614,7 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 					return
 				}
 				id := strings.TrimSpace(r.PathValue("id"))
-				actor := actorNameFromReq(r)
+				actor := actorIDFromReq(r)
 				if err := deps.DB.Submit(r.Context(), sqlite.Unit{
 					Flow: "_workspaces",
 					Fn: func(ctx context.Context, tx *sql.Tx) error {
@@ -664,7 +664,7 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 					return
 				}
 				ac, _ := AuthFromContext(r.Context())
-				res, err := createCrossFlowLink(r.Context(), deps.Flows, req, actorNameFromReq(r), ac.ScopeFilter)
+				res, err := createCrossFlowLinkAuthorized(r.Context(), deps.Flows, deps.Authz, ac.Principal, req, actorIDFromReq(r))
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
@@ -688,8 +688,9 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 					WriteProblem(w, r, errs.New(errs.KindNotImplemented, "flows_not_configured", "flow store not configured"))
 					return
 				}
+				ac, _ := AuthFromContext(r.Context())
 				linkID := strings.TrimSpace(r.PathValue("id"))
-				if err := deleteCrossFlowLink(r.Context(), deps.Flows, linkID, actorNameFromReq(r)); err != nil {
+				if err := deleteCrossFlowLinkAuthorized(r.Context(), deps.Flows, deps.Authz, ac.Principal, linkID, actorIDFromReq(r)); err != nil {
 					WriteProblem(w, r, err)
 					return
 				}
@@ -725,16 +726,17 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 			}),
 		},
 		{
-			Method:       http.MethodGet,
-			Pattern:      "/api/v1/flows/{id}/messages/{mid}/related",
-			ID:           "getRelatedMessages",
-			Summary:      "Return messages sharing the same correlation_id across flows (Flow Trace)",
-			Tags:         []string{"gui", "messages"},
-			Permission:   authz.PermMessageReadMeta,
-			ResourceKind: authz.ResourceMessage,
-			Audit:        AuditNone,
-			RateClass:    RateDefault,
-			Responses:    map[int]reflect.Type{http.StatusOK: reflect.TypeOf(RelatedMessagesResponse{})},
+			Method:        http.MethodGet,
+			Pattern:       "/api/v1/flows/{id}/messages/{mid}/related",
+			ID:            "getRelatedMessages",
+			Summary:       "Return messages sharing the same correlation_id across flows (Flow Trace)",
+			Tags:          []string{"gui", "messages"},
+			Permission:    authz.PermMessageReadMeta,
+			ResourceKind:  authz.ResourceMessage,
+			ScopeResolver: flowScopeResolverOrNil(deps.Flows),
+			Audit:         AuditNone,
+			RateClass:     RateDefault,
+			Responses:     map[int]reflect.Type{http.StatusOK: reflect.TypeOf(RelatedMessagesResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if deps.DB == nil {
 					WriteProblem(w, r, errs.New(errs.KindNotImplemented, "live_not_configured", "database not configured"))
@@ -746,7 +748,8 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 					WriteProblem(w, r, errs.New(errs.KindValidation, "invalid_message_id", "message id must be a positive integer"))
 					return
 				}
-				resp, err := loadRelatedMessages(r.Context(), deps.DB, flowID, mid)
+				ac, _ := AuthFromContext(r.Context())
+				resp, err := loadRelatedMessagesScoped(r.Context(), deps.DB, deps.Flows, flowID, mid, ac.ScopeFilter)
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
@@ -759,7 +762,18 @@ func RegisterGUIRoutes(reg *Registry, deps GUIRouteDeps) error {
 	return reg.Register(routes...)
 }
 
+func flowScopeResolverOrNil(store *flows.Store) ScopeResolver {
+	if store == nil {
+		return nil
+	}
+	return flowScopeResolver(store)
+}
+
 func createCrossFlowLink(ctx context.Context, store *flows.Store, req CreateFlowLinkRequest, actor string, scope authz.FlowScopeFilter) (FlowLinkResponse, error) {
+	return createCrossFlowLinkAuthorized(ctx, store, nil, authz.Principal{}, req, actor)
+}
+
+func createCrossFlowLinkAuthorized(ctx context.Context, store *flows.Store, eval *authz.Evaluator, caller authz.Principal, req CreateFlowLinkRequest, actor string) (FlowLinkResponse, error) {
 	fromID := strings.TrimSpace(req.From)
 	toID := strings.TrimSpace(req.To)
 	if fromID == "" || toID == "" {
@@ -769,21 +783,34 @@ func createCrossFlowLink(ctx context.Context, store *flows.Store, req CreateFlow
 		return FlowLinkResponse{}, errs.New(errs.KindValidation, "flow_link.self_loop", "cannot link a flow to itself")
 	}
 
-	allFlows, err := store.List(ctx, flows.ListFilter{}, scope)
-	if err != nil {
-		return FlowLinkResponse{}, err
-	}
-	if wouldCreateCrossFlowCycle(allFlows, fromID, toID) {
-		return FlowLinkResponse{}, errs.New(errs.KindValidation, "flow_link.cycle", fmt.Sprintf("linking %s -> %s would create a cross-flow cycle", fromID, toID))
-	}
-
 	srcFlow, err := store.Get(ctx, fromID)
 	if err != nil {
 		return FlowLinkResponse{}, err
 	}
+	if eval != nil {
+		res := authz.Resource{Kind: authz.ResourceFlow, FlowID: srcFlow.ID, FlowTags: srcFlow.Tags, FlowGroup: srcFlow.Group}
+		if err := eval.Authorize(caller, authz.PermFlowWrite, res); err != nil {
+			return FlowLinkResponse{}, err
+		}
+	}
 	dstFlow, err := store.Get(ctx, toID)
 	if err != nil {
 		return FlowLinkResponse{}, err
+	}
+	if eval != nil {
+		res := authz.Resource{Kind: authz.ResourceFlow, FlowID: dstFlow.ID, FlowTags: dstFlow.Tags, FlowGroup: dstFlow.Group}
+		if err := eval.Authorize(caller, authz.PermFlowWrite, res); err != nil {
+			return FlowLinkResponse{}, err
+		}
+	}
+
+	// Perform cycle check across full flow graph internally without disclosing out-of-scope flow names (C-4).
+	allFlows, err := store.List(ctx, flows.ListFilter{}, authz.AllFlowsScope())
+	if err != nil {
+		return FlowLinkResponse{}, err
+	}
+	if wouldCreateCrossFlowCycle(allFlows, fromID, toID) {
+		return FlowLinkResponse{}, errs.New(errs.KindValidation, "flow_link.cycle", "linking these flows would create a cross-flow cycle")
 	}
 
 	// Ensure target has a flow-reader input node (or update existing accept_from).
@@ -891,6 +918,10 @@ func createCrossFlowLink(ctx context.Context, store *flows.Store, req CreateFlow
 }
 
 func deleteCrossFlowLink(ctx context.Context, store *flows.Store, linkID, actor string) error {
+	return deleteCrossFlowLinkAuthorized(ctx, store, nil, authz.Principal{}, linkID, actor)
+}
+
+func deleteCrossFlowLinkAuthorized(ctx context.Context, store *flows.Store, eval *authz.Evaluator, caller authz.Principal, linkID, actor string) error {
 	srcID, writerID, ok := strings.Cut(linkID, ":")
 	if !ok || srcID == "" || writerID == "" {
 		return errs.New(errs.KindValidation, "flow_link.bad_id", "link id must be <srcFlowID>:<writerNodeID>")
@@ -898,6 +929,12 @@ func deleteCrossFlowLink(ctx context.Context, store *flows.Store, linkID, actor 
 	srcFlow, err := store.Get(ctx, srcID)
 	if err != nil {
 		return err
+	}
+	if eval != nil {
+		res := authz.Resource{Kind: authz.ResourceFlow, FlowID: srcFlow.ID, FlowTags: srcFlow.Tags, FlowGroup: srcFlow.Group}
+		if err := eval.Authorize(caller, authz.PermFlowWrite, res); err != nil {
+			return err
+		}
 	}
 	var targetFlowID string
 	var keptNodes []flows.Node
@@ -916,6 +953,18 @@ func deleteCrossFlowLink(ctx context.Context, store *flows.Store, linkID, actor 
 	}
 	if !found {
 		return errs.New(errs.KindNotFound, "flow_link.not_found", fmt.Sprintf("flow link %q not found", linkID))
+	}
+	var dstFlow *flows.Flow
+	if targetFlowID != "" {
+		if df, dErr := store.Get(ctx, targetFlowID); dErr == nil {
+			if eval != nil {
+				res := authz.Resource{Kind: authz.ResourceFlow, FlowID: df.ID, FlowTags: df.Tags, FlowGroup: df.Group}
+				if err := eval.Authorize(caller, authz.PermFlowWrite, res); err != nil {
+					return err
+				}
+			}
+			dstFlow = &df
+		}
 	}
 	var keptEdges []flows.Edge
 	for _, e := range srcFlow.Definition.Edges {
@@ -941,7 +990,7 @@ func deleteCrossFlowLink(ctx context.Context, store *flows.Store, linkID, actor 
 	}
 
 	// Clean up unused accept_from entry on target flow if no other writer targets it.
-	if targetFlowID != "" {
+	if targetFlowID != "" && dstFlow != nil {
 		stillLinked := false
 		for _, n := range srcFlow.Definition.Nodes {
 			if n.Type == "flow-writer" || n.Type == "flow" {
@@ -956,37 +1005,35 @@ func deleteCrossFlowLink(ctx context.Context, store *flows.Store, linkID, actor 
 			}
 		}
 		if !stillLinked {
-			if dstFlow, err := store.Get(ctx, targetFlowID); err == nil {
-				changed := false
-				for i, n := range dstFlow.Definition.Nodes {
-					if n.Kind == flows.NodeInput && n.Type == "flow-reader" {
-						props := map[string]any{}
-						_ = json.Unmarshal(n.Properties, &props)
-						accept := toStringSlice(props["accept_from"])
-						filtered := make([]string, 0, len(accept))
-						for _, a := range accept {
-							if a != srcID {
-								filtered = append(filtered, a)
-							} else {
-								changed = true
-							}
+			changed := false
+			for i, n := range dstFlow.Definition.Nodes {
+				if n.Kind == flows.NodeInput && n.Type == "flow-reader" {
+					props := map[string]any{}
+					_ = json.Unmarshal(n.Properties, &props)
+					accept := toStringSlice(props["accept_from"])
+					filtered := make([]string, 0, len(accept))
+					for _, a := range accept {
+						if a != srcID {
+							filtered = append(filtered, a)
+						} else {
+							changed = true
 						}
-						props["accept_from"] = filtered
-						dstFlow.Definition.Nodes[i].Properties, _ = json.Marshal(props)
 					}
+					props["accept_from"] = filtered
+					dstFlow.Definition.Nodes[i].Properties, _ = json.Marshal(props)
 				}
-				if changed {
-					_, _ = store.Update(ctx, dstFlow.ID, dstFlow.Revision, flows.UpdateInput{
-						Name:        dstFlow.Name,
-						Description: dstFlow.Description,
-						Enabled:     dstFlow.Enabled,
-						Group:       dstFlow.Group,
-						Tags:        dstFlow.Tags,
-						Definition:  dstFlow.Definition,
-						Comment:     fmt.Sprintf("Remove accept_from %s", srcID),
-						ActorID:     actor,
-					})
-				}
+			}
+			if changed {
+				_, _ = store.Update(ctx, dstFlow.ID, dstFlow.Revision, flows.UpdateInput{
+					Name:        dstFlow.Name,
+					Description: dstFlow.Description,
+					Enabled:     dstFlow.Enabled,
+					Group:       dstFlow.Group,
+					Tags:        dstFlow.Tags,
+					Definition:  dstFlow.Definition,
+					Comment:     fmt.Sprintf("Remove accept_from %s", srcID),
+					ActorID:     actor,
+				})
 			}
 		}
 	}
@@ -1029,6 +1076,10 @@ func wouldCreateCrossFlowCycle(allFlows []flows.Flow, fromID, toID string) bool 
 }
 
 func loadRelatedMessages(ctx context.Context, db *sqlite.Store, flowID string, mid int64) (RelatedMessagesResponse, error) {
+	return loadRelatedMessagesScoped(ctx, db, nil, flowID, mid, authz.AllFlowsScope())
+}
+
+func loadRelatedMessagesScoped(ctx context.Context, db *sqlite.Store, flowStore *flows.Store, flowID string, mid int64, scope authz.FlowScopeFilter) (RelatedMessagesResponse, error) {
 	var corrID string
 	err := db.Reader().QueryRowContext(ctx,
 		`SELECT COALESCE(correlation_id, '') FROM live_messages WHERE flow_id = ? AND message_id = ?`,
@@ -1055,11 +1106,28 @@ func loadRelatedMessages(ctx context.Context, db *sqlite.Store, flowID string, m
 	}
 	defer func() { _ = rows.Close() }()
 
+	flowCache := make(map[string]bool)
 	var items []RelatedMessageEntry
 	for rows.Next() {
 		var e RelatedMessageEntry
 		if err := rows.Scan(&e.FlowID, &e.FlowName, &e.MessageID, &e.CorrelationID, &e.Status, &e.ReceivedAtNs); err != nil {
 			return RelatedMessagesResponse{}, err
+		}
+		allowed, cached := flowCache[e.FlowID]
+		if !cached {
+			if flowStore != nil {
+				if fl, fErr := flowStore.Get(ctx, e.FlowID); fErr == nil {
+					allowed = scope.Allows(fl.ID, fl.Tags, fl.Group)
+				} else {
+					allowed = false
+				}
+			} else {
+				allowed = scope.Allows(e.FlowID, nil, "")
+			}
+			flowCache[e.FlowID] = allowed
+		}
+		if !allowed {
+			continue
 		}
 		items = append(items, e)
 	}
@@ -1067,6 +1135,13 @@ func loadRelatedMessages(ctx context.Context, db *sqlite.Store, flowID string, m
 		items = []RelatedMessageEntry{}
 	}
 	return RelatedMessagesResponse{CorrelationID: corrID, Items: items}, rows.Err()
+}
+
+func actorIDFromReq(r *http.Request) string {
+	if ac, ok := AuthFromContext(r.Context()); ok && ac.Principal.ID != "" {
+		return ac.Principal.ID
+	}
+	return "system"
 }
 
 func actorNameFromReq(r *http.Request) string {
@@ -1078,7 +1153,7 @@ func actorNameFromReq(r *http.Request) string {
 
 func hasGlobalPerm(r *http.Request, eval *authz.Evaluator, perm authz.Perm) bool {
 	if eval == nil {
-		return true
+		return false
 	}
 	ac, ok := AuthFromContext(r.Context())
 	if !ok {

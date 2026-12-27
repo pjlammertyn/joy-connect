@@ -5,6 +5,8 @@ package dicom
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -23,9 +26,44 @@ import (
 )
 
 const (
-	DefaultSTOWMaxParts      = 10000
-	DefaultSTOWMaxObjectSize = 64 << 20
+	DefaultSTOWMaxParts         = 10000
+	DefaultSTOWMaxObjectSize    = 64 << 20
+	DefaultSTOWMaxTotalReqBytes = 256 << 20
 )
+
+var dicomUIDRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
+
+func validateDICOMUID(uid string) error {
+	s := strings.TrimSpace(uid)
+	if s == "" || len(s) > 64 || !dicomUIDRe.MatchString(s) {
+		return errs.New(errs.KindValidation, "dicomweb.invalid_uid", fmt.Sprintf("invalid DICOM UID %q", uid))
+	}
+	return nil
+}
+
+func validateQIDOLevel(level string) (string, error) {
+	lvl := strings.Trim(strings.ToLower(strings.TrimSpace(level)), "/")
+	if lvl == "" {
+		return "studies", nil
+	}
+	switch lvl {
+	case "studies", "series", "instances":
+		return lvl, nil
+	}
+	parts := strings.Split(lvl, "/")
+	switch len(parts) {
+	case 3:
+		if parts[0] == "studies" && (parts[2] == "series" || parts[2] == "instances") && validateDICOMUID(parts[1]) == nil {
+			return lvl, nil
+		}
+	case 5:
+		if parts[0] == "studies" && parts[2] == "series" && parts[4] == "instances" &&
+			validateDICOMUID(parts[1]) == nil && validateDICOMUID(parts[3]) == nil {
+			return lvl, nil
+		}
+	}
+	return "", errs.New(errs.KindValidation, "dicomweb.invalid_qido_level", fmt.Sprintf("invalid QIDO level %q", level))
+}
 
 // STOWInstanceOutcome records one referenced or failed SOP instance in a STOW-RS response.
 type STOWInstanceOutcome struct {
@@ -83,8 +121,11 @@ func (c *DICOMwebClient) STOW(ctx context.Context, studyUID string, instances []
 	}
 
 	target := c.BaseURL + "/studies"
-	if strings.TrimSpace(studyUID) != "" {
-		target += "/" + url.PathEscape(strings.TrimSpace(studyUID))
+	if s := strings.TrimSpace(studyUID); s != "" {
+		if err := validateDICOMUID(s); err != nil {
+			return STOWResult{}, err
+		}
+		target += "/" + url.PathEscape(s)
 	}
 	hdrs := map[string]string{
 		"Content-Type": fmt.Sprintf(`multipart/related; type="application/dicom"; boundary=%q`, mw.Boundary()),
@@ -122,9 +163,9 @@ func (c *DICOMwebClient) QIDO(ctx context.Context, level string, params map[stri
 	if c == nil || c.Client == nil {
 		return nil, errs.New(errs.KindValidation, "dicomweb.nil_client", "httpx client required")
 	}
-	lvl := strings.Trim(strings.ToLower(strings.TrimSpace(level)), "/")
-	if lvl == "" {
-		lvl = "studies"
+	lvl, err := validateQIDOLevel(level)
+	if err != nil {
+		return nil, err
 	}
 	u, err := url.Parse(c.BaseURL + "/" + lvl)
 	if err != nil {
@@ -159,7 +200,11 @@ func (c *DICOMwebClient) WADOMetadata(ctx context.Context, studyUID, seriesUID, 
 	if c == nil || c.Client == nil {
 		return nil, errs.New(errs.KindValidation, "dicomweb.nil_client", "httpx client required")
 	}
-	path := buildWADOPath(c.BaseURL, studyUID, seriesUID, sopUID) + "/metadata"
+	wadoPath, err := buildWADOPath(c.BaseURL, studyUID, seriesUID, sopUID)
+	if err != nil {
+		return nil, err
+	}
+	path := wadoPath + "/metadata"
 	resp, err := c.Client.Do(ctx, http.MethodGet, path, map[string]string{
 		"Accept": "application/dicom+json",
 	}, nil)
@@ -178,10 +223,16 @@ func (c *DICOMwebClient) WADOInstance(ctx context.Context, studyUID, seriesUID, 
 		return blob.Ref{}, errs.New(errs.KindValidation, "dicomweb.nil_deps", "httpx client and blob store required")
 	}
 	accept := `application/dicom`
-	if strings.TrimSpace(transferSyntax) != "" {
-		accept = fmt.Sprintf(`application/dicom; transfer-syntax=%s`, strings.TrimSpace(transferSyntax))
+	if ts := strings.TrimSpace(transferSyntax); ts != "" {
+		if err := validateDICOMUID(ts); err != nil {
+			return blob.Ref{}, err
+		}
+		accept = fmt.Sprintf(`application/dicom; transfer-syntax=%s`, ts)
 	}
-	path := buildWADOPath(c.BaseURL, studyUID, seriesUID, sopUID)
+	path, err := buildWADOPath(c.BaseURL, studyUID, seriesUID, sopUID)
+	if err != nil {
+		return blob.Ref{}, err
+	}
 	resp, err := c.Client.Do(ctx, http.MethodGet, path, map[string]string{"Accept": accept}, nil)
 	if err != nil {
 		return blob.Ref{}, err
@@ -208,7 +259,11 @@ func (c *DICOMwebClient) WADOFrames(ctx context.Context, studyUID, seriesUID, so
 	for i, f := range frames {
 		nums[i] = strconv.Itoa(f)
 	}
-	path := buildWADOPath(c.BaseURL, studyUID, seriesUID, sopUID) + "/frames/" + strings.Join(nums, ",")
+	wadoPath, err := buildWADOPath(c.BaseURL, studyUID, seriesUID, sopUID)
+	if err != nil {
+		return nil, err
+	}
+	path := wadoPath + "/frames/" + strings.Join(nums, ",")
 	resp, err := c.Client.Do(ctx, http.MethodGet, path, map[string]string{
 		"Accept": `multipart/related; type="application/octet-stream"`,
 	}, nil)
@@ -250,9 +305,11 @@ func (c *DICOMwebClient) WADOFrames(ctx context.Context, studyUID, seriesUID, so
 
 // STOWListenerConfig configures the streaming DICOMweb STOW-RS HTTP listener.
 type STOWListenerConfig struct {
-	MaxObjectSize int64
-	MaxParts      int
-	InlineLimit   int
+	MaxObjectSize        int64
+	MaxParts             int
+	MaxTotalRequestBytes int64
+	InlineLimit          int
+	AuthConfig           *httpx.AuthConfig // optional inbound bearer/basic auth check
 }
 
 // STOWListener streams multipart/related DICOM Part 10 uploads without whole-request buffering.
@@ -270,12 +327,57 @@ func NewSTOWListener(cfg STOWListenerConfig, blobs *blob.Store, onInstance func(
 	if cfg.MaxParts <= 0 {
 		cfg.MaxParts = DefaultSTOWMaxParts
 	}
+	if cfg.MaxTotalRequestBytes <= 0 {
+		cfg.MaxTotalRequestBytes = DefaultSTOWMaxTotalReqBytes
+	}
 	return &STOWListener{cfg: cfg, blobs: blobs, onInstance: onInstance}
+}
+
+func (l *STOWListener) authenticate(r *http.Request) bool {
+	if l.cfg.AuthConfig == nil {
+		return true
+	}
+	ac := l.cfg.AuthConfig
+	switch ac.Type {
+	case "", httpx.AuthNone:
+		return true
+	case httpx.AuthBearer:
+		if ac.Token == "" {
+			return false
+		}
+		authz := r.Header.Get("Authorization")
+		const prefix = "Bearer "
+		if !strings.HasPrefix(authz, prefix) {
+			return false
+		}
+		return subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(authz, prefix)), []byte(ac.Token)) == 1
+	case httpx.AuthBasic:
+		if ac.Username == "" || ac.Password == "" {
+			return false
+		}
+		authz := r.Header.Get("Authorization")
+		const prefix = "Basic "
+		if !strings.HasPrefix(authz, prefix) {
+			return false
+		}
+		dec, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(authz, prefix))
+		if err != nil {
+			return false
+		}
+		expected := ac.Username + ":" + ac.Password
+		return subtle.ConstantTimeCompare(dec, []byte(expected)) == 1
+	default:
+		return false
+	}
 }
 
 func (l *STOWListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !l.authenticate(r) {
+		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -286,9 +388,16 @@ func (l *STOWListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	studyUID := ""
 	if idx := strings.Index(r.URL.Path, "/studies/"); idx >= 0 {
 		studyUID = strings.Trim(r.URL.Path[idx+len("/studies/"):], "/")
+		if studyUID != "" {
+			if err := validateDICOMUID(studyUID); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
 	}
 
-	mr := multipart.NewReader(r.Body, params["boundary"])
+	body := http.MaxBytesReader(w, r.Body, l.cfg.MaxTotalRequestBytes)
+	mr := multipart.NewReader(body, params["boundary"])
 	var referenced []any
 	var failed []any
 	count := 0
@@ -404,13 +513,23 @@ func decodeDICOMJSONArray(raw []byte) ([]*dicomdt.Document, error) {
 	return docs, nil
 }
 
-func buildWADOPath(baseURL, studyUID, seriesUID, sopUID string) string {
-	p := strings.TrimRight(baseURL, "/") + "/studies/" + url.PathEscape(strings.TrimSpace(studyUID))
-	if strings.TrimSpace(seriesUID) != "" {
-		p += "/series/" + url.PathEscape(strings.TrimSpace(seriesUID))
+func buildWADOPath(baseURL, studyUID, seriesUID, sopUID string) (string, error) {
+	st := strings.TrimSpace(studyUID)
+	if err := validateDICOMUID(st); err != nil {
+		return "", err
 	}
-	if strings.TrimSpace(sopUID) != "" {
-		p += "/instances/" + url.PathEscape(strings.TrimSpace(sopUID))
+	p := strings.TrimRight(baseURL, "/") + "/studies/" + url.PathEscape(st)
+	if sr := strings.TrimSpace(seriesUID); sr != "" {
+		if err := validateDICOMUID(sr); err != nil {
+			return "", err
+		}
+		p += "/series/" + url.PathEscape(sr)
 	}
-	return p
+	if sp := strings.TrimSpace(sopUID); sp != "" {
+		if err := validateDICOMUID(sp); err != nil {
+			return "", err
+		}
+		p += "/instances/" + url.PathEscape(sp)
+	}
+	return p, nil
 }

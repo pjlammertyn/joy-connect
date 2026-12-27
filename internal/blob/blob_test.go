@@ -178,7 +178,11 @@ func TestStorePlainPutOpenDedupeGCVerify(t *testing.T) {
 	if err != nil || rep.Checked != 1 || len(rep.Missing) != 0 || len(rep.Corrupt) != 0 {
 		t.Fatalf("Verify healthy = (%+v, %v)", rep, err)
 	}
-	_ = os.Remove(st.blobPath(ref1.Hex()))
+	pRef1, err := st.blobPath(ref1.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(pRef1)
 	rep2, err := st.Verify(ctx)
 	if err != nil || len(rep2.Missing) != 1 {
 		t.Fatalf("Verify missing = (%+v, %v)", rep2, err)
@@ -277,7 +281,10 @@ func TestStoreEncryptedChunkSeekAndRotation(t *testing.T) {
 	}
 
 	// Verify catches corrupt blob bytes on disk.
-	p := st.blobPath(ref.Hex())
+	p, err := st.blobPath(ref.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
 	rawDisk, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)

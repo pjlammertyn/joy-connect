@@ -74,7 +74,7 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 		fieldDefs[f.Name] = f
 	}
 
-	wantPayloads := requestedStages(q.Project)
+	wantPayloads := RequestedPayloadStages(q.Project)
 	if q.Payload != nil {
 		st := normalizeStage(q.Payload.Stage)
 		if msglog.StageIndex(st) < 0 {
@@ -87,9 +87,12 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 	seenKey := make(map[rowKey]struct{})
 
 	// 1. Scan live store first.
-	liveHits, liveErr := s.queryLive(ctx, q, fieldDefs, tombstones, wantPayloads, &res.Stats)
+	liveHits, liveTrunc, liveErr := s.queryLiveWithBudget(ctx, q, fieldDefs, tombstones, wantPayloads, &res.Stats)
 	if liveErr != nil {
 		return nil, liveErr
+	}
+	if liveTrunc {
+		res.Truncated = true
 	}
 	for _, h := range liveHits {
 		allHits = append(allHits, h)
@@ -195,7 +198,7 @@ func (s *Searcher) Get(ctx context.Context, flowID string, messageID int64, proj
 	if flowID == "" || messageID <= 0 {
 		return nil, errs.New(errs.KindValidation, "invalid_get_args", "flow_id and positive message_id are required")
 	}
-	wantStages := requestedStages(project)
+	wantStages := RequestedPayloadStages(project)
 	var tombstones map[int64]map[string]struct{}
 	var schema msglog.Schema
 	var err error
@@ -212,7 +215,7 @@ func (s *Searcher) Get(ctx context.Context, flowID string, messageID int64, proj
 	seen := make(map[rowKey]struct{})
 	stats := &Stats{}
 
-	liveRows, err := s.queryLive(ctx, Query{FlowID: flowID, Direction: DirAsc}, fieldDefs, tombstones, wantStages, stats)
+	liveRows, _, err := s.queryLiveWithBudget(ctx, Query{FlowID: flowID, Direction: DirAsc}, fieldDefs, tombstones, wantStages, stats)
 	if err != nil {
 		return nil, err
 	}
@@ -274,15 +277,62 @@ func (s *Searcher) queryLive(
 	wantStages []string,
 	stats *Stats,
 ) ([]Hit, error) {
+	hits, _, err := s.queryLiveWithBudget(ctx, q, fieldDefs, tombstones, wantStages, stats)
+	return hits, err
+}
+
+func (s *Searcher) queryLiveWithBudget(
+	ctx context.Context,
+	q Query,
+	fieldDefs map[string]msglog.FieldDef,
+	tombstones map[int64]map[string]struct{},
+	wantStages []string,
+	stats *Stats,
+) ([]Hit, bool, error) {
+	var args []any
+	args = append(args, q.FlowID)
 	sqlStr := `
 		SELECT m.message_id, m.received_at_ns, m.message_type,
 			n.node_id, n.node_kind, n.node_seq, n.status, n.updated_at_ns
 		FROM live_messages m
 		JOIN live_node_messages n ON n.flow_id=m.flow_id AND n.message_id=m.message_id
 		WHERE m.flow_id=?`
-	rows, err := s.db.Reader().QueryContext(ctx, sqlStr, q.FlowID)
+	if q.From > 0 {
+		sqlStr += ` AND m.received_at_ns >= ?`
+		args = append(args, q.From)
+	}
+	if q.To > 0 {
+		sqlStr += ` AND m.received_at_ns < ?`
+		args = append(args, q.To)
+	}
+	if len(q.Status) > 0 {
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(q.Status)), ",")
+		sqlStr += ` AND UPPER(n.status) IN (` + ph + `)`
+		for _, st := range q.Status {
+			args = append(args, strings.ToUpper(st))
+		}
+	}
+	if len(q.Connector) > 0 {
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(q.Connector)), ",")
+		sqlStr += ` AND n.node_id IN (` + ph + `)`
+		for _, cn := range q.Connector {
+			args = append(args, cn)
+		}
+	}
+	if len(q.MessageType) > 0 {
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(q.MessageType)), ",")
+		sqlStr += ` AND m.message_type IN (` + ph + `)`
+		for _, mt := range q.MessageType {
+			args = append(args, mt)
+		}
+	}
+
+	rows, err := s.db.Reader().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
-		return nil, errs.Wrap(errs.KindInternal, "query_live_search_failed", "query live store", err)
+		if ctx.Err() != nil {
+			return nil, true, nil
+		}
+		return nil, false, errs.Wrap(errs.KindInternal, "query_live_search_failed", "query live store", err)
 	}
 	defer rows.Close()
 
@@ -292,11 +342,16 @@ func (s *Searcher) queryLive(
 		nid, nkind, st    string
 		nseq              int32
 	}
+	truncated := false
 	var cands []liveCandidate
 	for rows.Next() {
+		if ctx.Err() != nil {
+			truncated = true
+			break
+		}
 		var lc liveCandidate
 		if err := rows.Scan(&lc.mid, &lc.tsNs, &lc.mType, &lc.nid, &lc.nkind, &lc.nseq, &lc.st, &lc.compNs); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		stats.LiveRows++
 		if msglog.IsTombstoned(tombstones, lc.mid, lc.nid) {
@@ -319,15 +374,27 @@ func (s *Searcher) queryLive(
 		}
 		cands = append(cands, lc)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if err := rows.Err(); err != nil && !truncated {
+		return nil, false, err
 	}
 
 	var hits []Hit
 	for _, lc := range cands {
+		if ctx.Err() != nil {
+			truncated = true
+			break
+		}
+		if q.Budget.MaxPayloadBytes > 0 && stats.PayloadBytesDecompressed >= q.Budget.MaxPayloadBytes {
+			truncated = true
+			break
+		}
 		metaMap, err := s.loadLiveTypedMeta(ctx, q.FlowID, lc.mid, lc.nid, fieldDefs)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				truncated = true
+				break
+			}
+			return nil, false, err
 		}
 		if !matchPreds(q.Preds, metaMap, fieldDefs) {
 			continue
@@ -338,12 +405,23 @@ func (s *Searcher) queryLive(
 		if q.Payload != nil || len(wantStages) > 0 {
 			stageMap, err := s.loadLiveStages(ctx, q.FlowID, lc.mid, lc.nid)
 			if err != nil {
-				return nil, err
+				if ctx.Err() != nil {
+					truncated = true
+					break
+				}
+				return nil, false, err
 			}
 			if q.Payload != nil {
 				st := normalizeStage(q.Payload.Stage)
 				raw, ok := stageMap[st]
+				if ok {
+					stats.PayloadBytesDecompressed += int64(len(raw))
+				}
 				if !ok || !matchPayloadBytes(raw, q.Payload) {
+					if q.Budget.MaxPayloadBytes > 0 && stats.PayloadBytesDecompressed >= q.Budget.MaxPayloadBytes {
+						truncated = true
+						break
+					}
 					continue
 				}
 				stats.RowsMatchedPayload++
@@ -351,9 +429,15 @@ func (s *Searcher) queryLive(
 			if len(wantStages) > 0 {
 				payloads = make(map[string]string)
 				for _, st := range wantStages {
+					if q.Budget.MaxPayloadBytes > 0 && stats.PayloadBytesDecompressed >= q.Budget.MaxPayloadBytes {
+						truncated = true
+						break
+					}
 					if raw, ok := stageMap[st]; ok {
 						payloads[st] = string(raw)
-						stats.PayloadBytesDecompressed += int64(len(raw))
+						if q.Payload == nil || st != normalizeStage(q.Payload.Stage) {
+							stats.PayloadBytesDecompressed += int64(len(raw))
+						}
 					}
 				}
 			}
@@ -374,8 +458,12 @@ func (s *Searcher) queryLive(
 			Meta:          metaMap,
 			Payloads:      payloads,
 		})
+		if q.Budget.MaxPayloadBytes > 0 && stats.PayloadBytesDecompressed >= q.Budget.MaxPayloadBytes {
+			truncated = true
+			break
+		}
 	}
-	return hits, nil
+	return hits, truncated, nil
 }
 
 func (s *Searcher) loadLiveTypedMeta(ctx context.Context, flowID string, msgID int64, nodeID string, defs map[string]msglog.FieldDef) (map[string]msglog.Value, error) {
@@ -644,9 +732,17 @@ func (s *Searcher) scanParquetFile(
 			truncated = true
 			break
 		}
+		if q.Budget.MaxPayloadBytes > 0 && stats.PayloadBytesDecompressed >= q.Budget.MaxPayloadBytes {
+			truncated = true
+			break
+		}
 		stats.RowGroupsRead++
 		rowCells, err := fh.ReadColumns(ctx, rg.Index, colsToRead)
 		if err != nil {
+			if ctx.Err() != nil {
+				truncated = true
+				break
+			}
 			return nil, false, err
 		}
 
@@ -654,6 +750,10 @@ func (s *Searcher) scanParquetFile(
 		var candidateIndices []int
 		candidateRows := make([]Hit, 0)
 		for rIdx, cells := range rowCells {
+			if ctx.Err() != nil {
+				truncated = true
+				break
+			}
 			mid := cells["message_id"].I
 			nid := cells["node_id"].S
 			if msglog.IsTombstoned(tombstones, mid, nid) {
@@ -724,11 +824,23 @@ func (s *Searcher) scanParquetFile(
 		if needPayloadFilter {
 			rawCol, err := fh.ReadPayload(ctx, rg.Index, filterStage, candidateIndices)
 			if err != nil {
+				if ctx.Err() != nil {
+					truncated = true
+					break
+				}
 				return nil, false, err
 			}
 			var keptIdx []int
 			var keptHits []Hit
 			for i, raw := range rawCol {
+				if ctx.Err() != nil {
+					truncated = true
+					break
+				}
+				if q.Budget.MaxPayloadBytes > 0 && stats.PayloadBytesDecompressed >= q.Budget.MaxPayloadBytes {
+					truncated = true
+					break
+				}
 				if raw == nil {
 					continue
 				}
@@ -760,16 +872,36 @@ func (s *Searcher) scanParquetFile(
 			candidateRows = keptHits
 		}
 
-		if len(candidateIndices) > 0 && len(wantStages) > 0 {
+		if len(candidateIndices) > 0 && len(wantStages) > 0 && !truncated {
 			for _, stName := range wantStages {
+				if ctx.Err() != nil {
+					truncated = true
+					break
+				}
+				if q.Budget.MaxPayloadBytes > 0 && stats.PayloadBytesDecompressed >= q.Budget.MaxPayloadBytes {
+					truncated = true
+					break
+				}
 				if needPayloadFilter && stName == filterStage {
 					continue
 				}
 				rawCol, err := fh.ReadPayload(ctx, rg.Index, stName, candidateIndices)
 				if err != nil {
+					if ctx.Err() != nil {
+						truncated = true
+						break
+					}
 					return nil, false, err
 				}
 				for i, raw := range rawCol {
+					if ctx.Err() != nil {
+						truncated = true
+						break
+					}
+					if q.Budget.MaxPayloadBytes > 0 && stats.PayloadBytesDecompressed >= q.Budget.MaxPayloadBytes {
+						truncated = true
+						break
+					}
 					if raw == nil {
 						continue
 					}
@@ -789,6 +921,9 @@ func (s *Searcher) scanParquetFile(
 						candidateRows[i].Payloads = make(map[string]string)
 					}
 					candidateRows[i].Payloads[stName] = string(raw)
+				}
+				if truncated {
+					break
 				}
 			}
 		}
@@ -991,10 +1126,16 @@ func matchPayloadBytes(raw []byte, p *PayloadPred) bool {
 	return bytes.Contains(raw, []byte(p.Contains))
 }
 
-func requestedStages(project []string) []string {
+// RequestedPayloadStages returns the deduplicated, normalized payload stage names
+// explicitly requested in project. Empty or whitespace-only entries are ignored
+// (never defaulted to "raw") so projection callers cannot silently materialize PHI.
+func RequestedPayloadStages(project []string) []string {
 	var out []string
 	for _, p := range project {
-		st := normalizeStage(p)
+		st := strings.ToLower(strings.TrimSpace(p))
+		if st == "" {
+			continue
+		}
 		if msglog.StageIndex(st) >= 0 && !containsExact(out, st) {
 			out = append(out, st)
 		}

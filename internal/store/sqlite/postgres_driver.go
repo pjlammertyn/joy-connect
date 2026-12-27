@@ -8,9 +8,13 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	pgxstdlib "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 )
@@ -104,15 +108,70 @@ func (c *pgRewriteConn) CheckNamedValue(nv *driver.NamedValue) error {
 	return driver.ErrSkip
 }
 
-func openPostgres(ctx context.Context, opts Options) (*Store, error) {
+var (
+	validPGSSLModes = map[string]struct{}{
+		"verify-full": {},
+		"verify-ca":   {},
+		"require":     {},
+		"prefer":      {},
+		"disable":     {},
+	}
+	rePGSchemaIdent = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+)
+
+func parseAndConfigurePostgresDSN(opts Options) (string, error) {
 	dsn := opts.PostgresDSN
-	if dsn == "" {
-		return nil, errs.New(errs.KindValidation, "empty_postgres_dsn", "postgres DSN must not be empty")
+	if strings.TrimSpace(dsn) == "" {
+		return "", errs.New(errs.KindValidation, "empty_postgres_dsn", "postgres DSN must not be empty")
+	}
+	sslMode := strings.ToLower(strings.TrimSpace(opts.SSLMode))
+	if sslMode != "" {
+		if _, ok := validPGSSLModes[sslMode]; !ok {
+			return "", errs.New(errs.KindValidation, "invalid_postgres_sslmode",
+				fmt.Sprintf("invalid postgres sslmode %q (allowed: verify-full, verify-ca, require, prefer, disable)", opts.SSLMode))
+		}
+	}
+	schema := strings.TrimSpace(opts.Schema)
+	if schema != "" && !rePGSchemaIdent.MatchString(schema) {
+		return "", errs.New(errs.KindValidation, "invalid_postgres_schema",
+			fmt.Sprintf("invalid postgres schema identifier %q", opts.Schema))
+	}
+
+	if sslMode != "" {
+		if strings.Contains(dsn, "://") {
+			sep := "?"
+			if strings.Contains(dsn, "?") {
+				sep = "&"
+			}
+			dsn = dsn + sep + "sslmode=" + sslMode
+		} else {
+			dsn = dsn + " sslmode=" + sslMode
+		}
+	}
+
+	connCfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return "", errs.Wrap(errs.KindValidation, "invalid_postgres_dsn", "parse postgres DSN", err)
+	}
+	if schema != "" {
+		if connCfg.RuntimeParams == nil {
+			connCfg.RuntimeParams = make(map[string]string)
+		}
+		connCfg.RuntimeParams["search_path"] = schema
+	}
+	return pgxstdlib.RegisterConnConfig(connCfg), nil
+}
+
+func openPostgres(ctx context.Context, opts Options) (*Store, error) {
+	connName, err := parseAndConfigurePostgresDSN(opts)
+	if err != nil {
+		return nil, err
 	}
 	ensurePGDriverRegistered()
 
-	db, err := sql.Open(pgRewriteDriverName, dsn)
+	db, err := sql.Open(pgRewriteDriverName, connName)
 	if err != nil {
+		pgxstdlib.UnregisterConnConfig(connName)
 		return nil, errs.Wrap(errs.KindInternal, "postgres_open_failed", "open postgres connection pool", err)
 	}
 	maxOpen := opts.MaxOpenConns

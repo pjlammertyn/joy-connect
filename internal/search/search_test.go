@@ -438,3 +438,86 @@ func TestSearchEquivalenceOraclePruningPaginationAndEncrypted(t *testing.T) {
 	_ = cmp.Compare(0, 0)
 	_ = strings.ToLower
 }
+
+func TestRequestedPayloadStagesIgnoresEmptyAndWhitespace(t *testing.T) {
+	if got := RequestedPayloadStages(nil); len(got) != 0 {
+		t.Fatalf("nil project = %v, want empty", got)
+	}
+	for _, tc := range [][]string{
+		{""},
+		{"   ", "\t"},
+		{"status", "unknown"},
+	} {
+		if got := RequestedPayloadStages(tc); len(got) != 0 {
+			t.Fatalf("RequestedPayloadStages(%q) = %v, want empty", tc, got)
+		}
+	}
+	if got := RequestedPayloadStages([]string{"", " RAW ", "encoded", "raw"}); !reflect.DeepEqual(got, []string{"raw", "encoded"}) {
+		t.Fatalf("RequestedPayloadStages mixed = %v, want [raw encoded]", got)
+	}
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "c1.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	ls, _ := livestore.New(db, clk, idg)
+	cat, _ := msglog.NewCatalog(db, clk, filepath.Join(tmp, "parquet"))
+	codec := msglog.NewParquetCodec()
+	flusher, _ := msglog.NewFlusher(db, cat, codec, clk, idg)
+	searcher, err := NewSearcher(db, cat, codec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const flowID = "flow-c1"
+	addMsg := func(mid int64, raw string) {
+		if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+			FlowID: flowID, MessageID: mid, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+			InboundType: "hl7v2", RawPayload: []byte(raw), Preset: flows.PresetProduction,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+			FlowID: flowID, MessageID: mid, Preset: flows.PresetProduction,
+			Source: livestore.NodeOutcome{NodeID: "in1", NodeKind: "input", Status: livestore.StatusTransformed},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Message 1 flushed to Parquet archive; message 2 remains live.
+	addMsg(1, "MSH|ARCHIVE_SECRET_PHI")
+	if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{Preset: flows.PresetProduction}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	addMsg(2, "MSH|LIVE_SECRET_PHI")
+
+	res, err := searcher.Search(ctx, Query{FlowID: flowID, Project: []string{"", "   "}, Limit: 10})
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if len(res.Rows) != 2 {
+		t.Fatalf("Search returned %d rows, want 2", len(res.Rows))
+	}
+	for _, h := range res.Rows {
+		if len(h.Payloads) != 0 {
+			t.Fatalf("Search materialized payloads %+v for %s message %d", h.Payloads, h.Source, h.MessageID)
+		}
+	}
+	for _, mid := range []int64{1, 2} {
+		hits, err := searcher.Get(ctx, flowID, mid, []string{"", "   "})
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("Get(%d) = (%d hits, %v), want 1 hit", mid, len(hits), err)
+		}
+		if len(hits[0].Payloads) != 0 {
+			t.Fatalf("Get(%d) materialized payloads %+v", mid, hits[0].Payloads)
+		}
+	}
+}

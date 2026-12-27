@@ -929,17 +929,29 @@ func installTimeModule(L *lua.LState, g *lua.LTable, nowFn func() time.Time) {
 		return 1
 	}))
 	methods.RawSetString("unix", L.NewFunction(func(L *lua.LState) int {
-		tm := L.CheckUserData(1).Value.(time.Time)
+		tm, ok := L.CheckUserData(1).Value.(time.Time)
+		if !ok {
+			L.RaiseError("expected time object")
+			return 0
+		}
 		L.Push(lua.LNumber(tm.Unix()))
 		return 1
 	}))
 	methods.RawSetString("unix_ms", L.NewFunction(func(L *lua.LState) int {
-		tm := L.CheckUserData(1).Value.(time.Time)
+		tm, ok := L.CheckUserData(1).Value.(time.Time)
+		if !ok {
+			L.RaiseError("expected time object")
+			return 0
+		}
 		L.Push(lua.LNumber(tm.UnixMilli()))
 		return 1
 	}))
 	methods.RawSetString("add", L.NewFunction(func(L *lua.LState) int {
-		tm := L.CheckUserData(1).Value.(time.Time)
+		tm, ok := L.CheckUserData(1).Value.(time.Time)
+		if !ok {
+			L.RaiseError("expected time object")
+			return 0
+		}
 		secs := float64(L.CheckNumber(2))
 		next := tm.Add(time.Duration(secs * float64(time.Second)))
 		ud := L.NewUserData()
@@ -949,7 +961,11 @@ func installTimeModule(L *lua.LState, g *lua.LTable, nowFn func() time.Time) {
 		return 1
 	}))
 	methods.RawSetString("date", L.NewFunction(func(L *lua.LState) int {
-		tm := L.CheckUserData(1).Value.(time.Time)
+		tm, ok := L.CheckUserData(1).Value.(time.Time)
+		if !ok {
+			L.RaiseError("expected time object")
+			return 0
+		}
 		L.Push(lua.LString(tm.Format("2006-01-02")))
 		return 1
 	}))

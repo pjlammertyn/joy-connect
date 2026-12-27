@@ -38,10 +38,11 @@ func (s *Service) LoginExternal(ctx context.Context, id ExternalIdentity, app, i
 	}
 
 	// Look up user by (auth_source, external_id), fallback by username.
+	// Reject ANY auth_source mismatch (including local accounts) to prevent account takeover (C-3).
 	u, _, _, err := s.lookupUser(ctx, "auth_source = ? AND external_id = ?", source, extID)
 	if err != nil {
 		u, _, _, err = s.lookupUser(ctx, "username = ?", username)
-		if err == nil && u.AuthSource != source && u.AuthSource != "" && u.AuthSource != "local" {
+		if err == nil && u.AuthSource != source {
 			return LoginResult{}, errs.New(errs.KindConflict, "auth_source_mismatch", fmt.Sprintf("user %q belongs to auth source %q", username, u.AuthSource))
 		}
 	}
@@ -94,10 +95,8 @@ func (s *Service) LoginExternal(ctx context.Context, id ExternalIdentity, app, i
 	if len(rolesToBind) == 0 {
 		rolesToBind = uniqueStrings(defaultRoles)
 	}
-	if len(rolesToBind) > 0 {
-		if syncErr := s.syncExternalRoleBindings(ctx, u.ID, rolesToBind, source); syncErr != nil {
-			return LoginResult{}, syncErr
-		}
+	if syncErr := s.syncExternalRoleBindings(ctx, u.ID, rolesToBind, source); syncErr != nil {
+		return LoginResult{}, syncErr
 	}
 
 	if err := s.checkAppAccess(ctx, u.ID, app); err != nil {
@@ -105,10 +104,13 @@ func (s *Service) LoginExternal(ctx context.Context, id ExternalIdentity, app, i
 		return LoginResult{}, err
 	}
 
+	mfaSatisfied := id.MFASatisfied
+	restricted := !mfaSatisfied && s.mfaRequiredForUser(ctx, u.ID)
+
 	if err := s.finalizeLoginState(ctx, u.ID, 0, nowNs); err != nil {
 		return LoginResult{}, err
 	}
-	sess, err := s.CreateSession(ctx, u.ID, app, source, true, false, normalizeIP(ip), userAgent)
+	sess, err := s.CreateSession(ctx, u.ID, app, source, mfaSatisfied, restricted, normalizeIP(ip), userAgent)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -124,10 +126,45 @@ func (s *Service) LoginExternal(ctx context.Context, id ExternalIdentity, app, i
 
 func (s *Service) syncExternalRoleBindings(ctx context.Context, userID string, roleNames []string, source string) error {
 	nowNs := s.clk.Now().UnixNano()
+	syncActor := source + "_sync"
+	desired := make(map[string]struct{}, len(roleNames))
+	for _, r := range roleNames {
+		desired[r] = struct{}{}
+	}
 	return s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_auth",
 		Prio: sqlite.PrioHigh,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			// Revoke any previously synced bindings for this source that are no longer granted (even when roleNames is empty).
+			rows, err := tx.QueryContext(ctx, `
+				SELECT id, role_name FROM role_bindings
+				WHERE principal_id = ? AND created_by = ?`,
+				userID, syncActor)
+			if err != nil {
+				return err
+			}
+			var staleIDs []string
+			for rows.Next() {
+				var bid, rname string
+				if err := rows.Scan(&bid, &rname); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				if _, keep := desired[rname]; !keep {
+					staleIDs = append(staleIDs, bid)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+			for _, bid := range staleIDs {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM role_bindings WHERE id = ?`, bid); err != nil {
+					return err
+				}
+			}
+
 			for _, roleName := range roleNames {
 				var existsRole int
 				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM roles WHERE name = ?`, roleName).Scan(&existsRole); err != nil || existsRole == 0 {
@@ -150,7 +187,7 @@ func (s *Service) syncExternalRoleBindings(ctx context.Context, userID string, r
 				if _, err := tx.ExecContext(ctx, `
 					INSERT INTO role_bindings(id, principal_id, role_name, scope_kind, scope_value, created_at_ns, created_by)
 					VALUES (?, ?, ?, 'global', '', ?, ?)`,
-					bid.String(), userID, roleName, nowNs, source+"_sync"); err != nil {
+					bid.String(), userID, roleName, nowNs, syncActor); err != nil {
 					return err
 				}
 			}

@@ -170,8 +170,16 @@ func (s *Store) Rekey(ctx context.Context, newMaster MasterKey, updatedBy string
 		return 0, errs.New(errs.KindValidation, "invalid_key_id", "new master key id must be > 0")
 	}
 
+	// Register newMaster in the ring before committing the DB transaction so concurrent Get calls
+	// never observe unknown_key_id right after commit, while Put continues using the old active key
+	// until SetActive promotes newMaster after commit.
+	added, err := s.ring.addKeyIfAbsent(newMaster)
+	if err != nil {
+		return 0, err
+	}
+
 	var rewrapped int
-	err := s.db.Submit(ctx, sqlite.Unit{
+	err = s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_secrets",
 		Prio: sqlite.PrioNormal,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
@@ -217,6 +225,9 @@ func (s *Store) Rekey(ctx context.Context, newMaster MasterKey, updatedBy string
 		},
 	})
 	if err != nil {
+		if added {
+			s.ring.removeKey(newMaster.ID)
+		}
 		return 0, err
 	}
 	if err := s.ring.SetActive(newMaster); err != nil {

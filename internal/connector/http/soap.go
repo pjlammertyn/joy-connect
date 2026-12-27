@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/clock"
@@ -27,6 +28,9 @@ const (
 	wsseNS   = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
 	wsuNS    = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
 	wsaNS    = "http://www.w3.org/2005/08/addressing"
+
+	defaultWSSMaxSkew = 5 * time.Minute
+	maxSeenWSSEnonces = 10_000
 )
 
 // WSSecurityConfig configures OASIS WS-Security UsernameToken (text or SHA-1 digest) + Timestamp.
@@ -98,8 +102,16 @@ func (s *SOAPClient) Call(ctx context.Context, action string, bodyXML []byte) ([
 
 	var envelope []byte
 	if strings.EqualFold(s.opts.EnvelopeMode, "full") {
+		if err := rejectXMLDTDStrict(bodyXML); err != nil {
+			return nil, err
+		}
 		envelope = bodyXML
 	} else {
+		for _, hdr := range s.opts.ExtraHeaders {
+			if err := rejectXMLDTD([]byte(hdr)); err != nil {
+				return nil, err
+			}
+		}
 		hdrXML := s.buildHeaders(action)
 		if hdrXML == "" {
 			envelope = []byte(fmt.Sprintf(`<soapenv:Envelope xmlns:soapenv="%s"><soapenv:Header/><soapenv:Body>%s</soapenv:Body></soapenv:Envelope>`,
@@ -119,7 +131,7 @@ func (s *SOAPClient) Call(ctx context.Context, action string, bodyXML []byte) ([
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectXMLDTD(resp.Body); err != nil {
+	if err := rejectXMLDTDStrict(resp.Body); err != nil {
 		return nil, err
 	}
 
@@ -216,10 +228,12 @@ func (s *SOAPClient) buildHeaders(action string) string {
 
 // SOAPListenerConfig configures an inbound SOAP 1.1/1.2 XML endpoint with optional WSDL and WS-Security.
 type SOAPListenerConfig struct {
-	MaxBodyBytes int64
-	WSDLDocument []byte            // served on GET ?wsdl when non-empty
-	Users        map[string]string // optional username -> plaintext password for WS-Security verification
-	Clock        clock.Clock
+	MaxBodyBytes  int64
+	WSDLDocument  []byte            // served on GET ?wsdl when non-empty
+	Users         map[string]string // optional username -> plaintext password for WS-Security verification
+	RequireDigest bool              // reject PasswordText when true
+	MaxSkew       time.Duration     // WS-Security Created/Timestamp freshness tolerance (default 5m)
+	Clock         clock.Clock
 }
 
 // SOAPRequest carries extracted SOAP metadata and body XML to the handler.
@@ -232,8 +246,10 @@ type SOAPRequest struct {
 
 // SOAPListener serves SOAP 1.1/1.2 XML envelopes, validates WS-Security when configured, and publishes ?wsdl.
 type SOAPListener struct {
-	cfg     SOAPListenerConfig
-	handler func(ctx context.Context, req SOAPRequest) ([]byte, error)
+	cfg        SOAPListenerConfig
+	handler    func(ctx context.Context, req SOAPRequest) ([]byte, error)
+	mu         sync.Mutex
+	seenNonces map[string]time.Time
 }
 
 // NewSOAPListener builds a SOAP XML HTTP handler.
@@ -241,10 +257,17 @@ func NewSOAPListener(cfg SOAPListenerConfig, handler func(ctx context.Context, r
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 16 << 20
 	}
+	if cfg.MaxSkew <= 0 {
+		cfg.MaxSkew = defaultWSSMaxSkew
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = clock.Real()
 	}
-	return &SOAPListener{cfg: cfg, handler: handler}
+	return &SOAPListener{
+		cfg:        cfg,
+		handler:    handler,
+		seenNonces: make(map[string]time.Time),
+	}
 }
 
 func (l *SOAPListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -268,25 +291,15 @@ func (l *SOAPListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSOAPFault(w, false, "Client", "request body invalid or too large")
 		return
 	}
-	if err := rejectXMLDTD(raw); err != nil {
-		writeSOAPFault(w, false, "Client", "XML DTD/ENTITY forbidden")
+	if err := rejectXMLDTDStrict(raw); err != nil {
+		writeSOAPFault(w, false, "Client", "XML DTD/ENTITY forbidden or malformed")
 		return
 	}
 
 	var env struct {
 		XMLName xml.Name
 		Header  struct {
-			Security *struct {
-				UsernameToken *struct {
-					Username string `xml:"Username"`
-					Password struct {
-						Type  string `xml:"Type,attr"`
-						Value string `xml:",chardata"`
-					} `xml:"Password"`
-					Nonce   string `xml:"Nonce"`
-					Created string `xml:"Created"`
-				} `xml:"UsernameToken"`
-			} `xml:"Security"`
+			Security *wsseSecurity `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd Security"`
 		} `xml:"Header"`
 		Body struct {
 			Inner []byte `xml:",innerxml"`
@@ -324,7 +337,7 @@ func (l *SOAPListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			BodyXML:     bytes.TrimSpace(env.Body.Inner),
 		})
 		if herr != nil {
-			writeSOAPFault(w, soap12, "Server", herr.Error())
+			writeSOAPFault(w, soap12, "Server", "internal SOAP processing error")
 			return
 		}
 		if len(out) > 0 {
@@ -343,34 +356,112 @@ func (l *SOAPListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, `<soapenv:Envelope xmlns:soapenv="%s"><soapenv:Body>%s</soapenv:Body></soapenv:Envelope>`, ns, string(respInner))
 }
 
-func (l *SOAPListener) verifyWSSecurity(sec *struct {
+type wsseSecurity struct {
+	Timestamp *struct {
+		Created string `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd Created"`
+		Expires string `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd Expires"`
+	} `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd Timestamp"`
 	UsernameToken *struct {
-		Username string `xml:"Username"`
+		Username string `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd Username"`
 		Password struct {
 			Type  string `xml:"Type,attr"`
 			Value string `xml:",chardata"`
-		} `xml:"Password"`
-		Nonce   string `xml:"Nonce"`
-		Created string `xml:"Created"`
-	} `xml:"UsernameToken"`
-}) bool {
+		} `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd Password"`
+		Nonce   string `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd Nonce"`
+		Created string `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd Created"`
+	} `xml:"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd UsernameToken"`
+}
+
+func (l *SOAPListener) verifyWSSecurity(sec *wsseSecurity) bool {
 	if sec == nil || sec.UsernameToken == nil {
 		return false
 	}
+	now := l.cfg.Clock.Now().UTC()
+	maxSkew := l.cfg.MaxSkew
+	if maxSkew <= 0 {
+		maxSkew = defaultWSSMaxSkew
+	}
+	if sec.Timestamp != nil {
+		if tsCreated := strings.TrimSpace(sec.Timestamp.Created); tsCreated != "" {
+			ct, err := parseWSSDateTime(tsCreated)
+			if err != nil || absDuration(now.Sub(ct)) > maxSkew {
+				return false
+			}
+		}
+		if tsExpires := strings.TrimSpace(sec.Timestamp.Expires); tsExpires != "" {
+			et, err := parseWSSDateTime(tsExpires)
+			if err != nil || now.After(et) {
+				return false
+			}
+		}
+	}
+
 	ut := sec.UsernameToken
-	expected, ok := l.cfg.Users[strings.TrimSpace(ut.Username)]
-	if !ok {
+	username := strings.TrimSpace(ut.Username)
+	expected, ok := l.cfg.Users[username]
+	if !ok || username == "" || expected == "" {
 		return false
 	}
-	if strings.Contains(ut.Password.Type, "PasswordDigest") {
-		nonce, err := base64.StdEncoding.DecodeString(strings.TrimSpace(ut.Nonce))
-		if err != nil {
+	isDigest := strings.Contains(ut.Password.Type, "PasswordDigest")
+	if l.cfg.RequireDigest && !isDigest {
+		return false
+	}
+	if isDigest {
+		createdStr := strings.TrimSpace(ut.Created)
+		createdTime, err := parseWSSDateTime(createdStr)
+		if err != nil || absDuration(now.Sub(createdTime)) > maxSkew {
 			return false
 		}
-		want := ComputeUsernameTokenDigest(nonce, strings.TrimSpace(ut.Created), expected)
-		return subtle.ConstantTimeCompare([]byte(want), []byte(strings.TrimSpace(ut.Password.Value))) == 1
+		nonce, err := base64.StdEncoding.DecodeString(strings.TrimSpace(ut.Nonce))
+		if err != nil || len(nonce) == 0 {
+			return false
+		}
+		want := ComputeUsernameTokenDigest(nonce, createdStr, expected)
+		if subtle.ConstantTimeCompare([]byte(want), []byte(strings.TrimSpace(ut.Password.Value))) != 1 {
+			return false
+		}
+		replayKey := username + "\x00" + base64.StdEncoding.EncodeToString(nonce)
+		return l.recordWSSNonce(replayKey, now, maxSkew*2)
 	}
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(strings.TrimSpace(ut.Password.Value))) == 1
+}
+
+func (l *SOAPListener) recordWSSNonce(key string, now time.Time, ttl time.Duration) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seenNonces == nil {
+		l.seenNonces = make(map[string]time.Time)
+	}
+	for k, exp := range l.seenNonces {
+		if !now.Before(exp) {
+			delete(l.seenNonces, k)
+		}
+	}
+	if exp, exists := l.seenNonces[key]; exists && now.Before(exp) {
+		return false
+	}
+	if len(l.seenNonces) >= maxSeenWSSEnonces {
+		return false
+	}
+	l.seenNonces[key] = now.Add(ttl)
+	return true
+}
+
+func parseWSSDateTime(s string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid WS-Security timestamp")
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
 }
 
 // WSDLOperation describes one operation parsed from a WSDL 1.1 document.
@@ -383,7 +474,7 @@ type WSDLOperation struct {
 
 // ParseWSDL parses a WSDL 1.1 document subset into an operation catalog, rejecting DTD/XXE.
 func ParseWSDL(raw []byte) ([]WSDLOperation, error) {
-	if err := rejectXMLDTD(raw); err != nil {
+	if err := rejectXMLDTDStrict(raw); err != nil {
 		return nil, err
 	}
 	var defs struct {
@@ -453,8 +544,9 @@ func ParseWSDL(raw []byte) ([]WSDLOperation, error) {
 }
 
 func writeSOAPFault(w http.ResponseWriter, soap12 bool, code, msg string) {
-	w.WriteHeader(http.StatusInternalServerError)
 	if soap12 {
+		w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
 		c12 := "soapenv:Sender"
 		if strings.EqualFold(code, "Server") {
 			c12 = "soapenv:Receiver"
@@ -462,10 +554,20 @@ func writeSOAPFault(w http.ResponseWriter, soap12 bool, code, msg string) {
 		_, _ = fmt.Fprintf(w, `<soapenv:Envelope xmlns:soapenv="%s"><soapenv:Body><soapenv:Fault><soapenv:Code><soapenv:Value>%s</soapenv:Value></soapenv:Code><soapenv:Reason><soapenv:Text xml:lang="en">%s</soapenv:Text></soapenv:Reason></soapenv:Fault></soapenv:Body></soapenv:Envelope>`, soap12NS, c12, xmlEscape(msg))
 		return
 	}
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
 	_, _ = fmt.Fprintf(w, `<soapenv:Envelope xmlns:soapenv="%s"><soapenv:Body><soapenv:Fault><faultcode>soapenv:%s</faultcode><faultstring>%s</faultstring></soapenv:Fault></soapenv:Body></soapenv:Envelope>`, soap11NS, xmlEscape(code), xmlEscape(msg))
 }
 
 func rejectXMLDTD(raw []byte) error {
+	return scanXMLDTD(raw, false)
+}
+
+func rejectXMLDTDStrict(raw []byte) error {
+	return scanXMLDTD(raw, true)
+}
+
+func scanXMLDTD(raw []byte, failOnErr bool) error {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	dec.Entity = map[string]string{}
 	for {
@@ -474,6 +576,9 @@ func rejectXMLDTD(raw []byte) error {
 			return nil
 		}
 		if err != nil {
+			if failOnErr {
+				return errs.Wrap(errs.KindValidation, "soap.xml_invalid", "malformed XML", err)
+			}
 			// Let main unmarshal handle syntax errors on partial XML fragments.
 			return nil
 		}

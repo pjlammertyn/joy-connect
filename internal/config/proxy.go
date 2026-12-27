@@ -48,6 +48,7 @@ type ProxyTLSConfig struct {
 	ServerName         string   `toml:"server_name" json:"server_name"`
 	PinSHA256          []string `toml:"pin_sha256" json:"pin_sha256"`
 	InsecureSkipVerify bool     `toml:"insecure_skip_verify" json:"insecure_skip_verify"`
+	IUnderstand        bool     `toml:"i_understand" json:"i_understand"`
 }
 
 // DefaultProxyConfig returns defaults for mllp-proxy.toml.

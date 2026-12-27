@@ -22,6 +22,7 @@ const (
 	DefaultEnd2Byte  = byte(0x0D) // <CR>
 
 	DefaultMaxFrameSize      = 16 << 20 // 16 MiB
+	DefaultMaxGarbageBytes   = 4 << 10  // 4 KiB inter-frame garbage cap
 	DefaultReadBufSize       = 64 << 10 // 64 KiB
 	DefaultConsecutiveErrors = 5
 )
@@ -137,6 +138,7 @@ type FrameReader struct {
 	pendingStart  bool
 	garbageBytes  int
 	garbageSample []byte
+	frameDeadline time.Time
 }
 
 // NewFrameReader constructs a FrameReader over r (if r implements net.Conn, deadlines are applied).
@@ -196,14 +198,19 @@ func (fr *FrameReader) setDeadline() {
 	if fr.conn == nil {
 		return
 	}
-	var d time.Duration
 	if fr.state == stateIdle {
-		d = fr.idleTimeout
-	} else {
-		d = fr.receiveTimeout
+		if fr.idleTimeout > 0 {
+			_ = fr.conn.SetReadDeadline(time.Now().Add(fr.idleTimeout))
+		} else {
+			_ = fr.conn.SetReadDeadline(time.Time{})
+		}
+		return
 	}
-	if d > 0 {
-		_ = fr.conn.SetReadDeadline(time.Now().Add(d))
+	if fr.receiveTimeout > 0 {
+		if fr.frameDeadline.IsZero() {
+			fr.frameDeadline = time.Now().Add(fr.receiveTimeout)
+		}
+		_ = fr.conn.SetReadDeadline(fr.frameDeadline)
 	} else {
 		_ = fr.conn.SetReadDeadline(time.Time{})
 	}
@@ -228,9 +235,13 @@ func (fr *FrameReader) Next() ([]byte, error) {
 
 	defer fr.clearDeadline()
 	fr.payload = fr.payload[:0]
+	fr.frameDeadline = time.Time{}
 	if fr.pendingStart {
 		fr.state = stateInFrame
 		fr.pendingStart = false
+		if fr.receiveTimeout > 0 {
+			fr.frameDeadline = time.Now().Add(fr.receiveTimeout)
+		}
 	} else {
 		fr.state = stateIdle
 	}
@@ -247,10 +258,15 @@ func (fr *FrameReader) Next() ([]byte, error) {
 				if b == fr.framing.Start {
 					fr.flushGarbage()
 					fr.state = stateInFrame
+					fr.frameDeadline = time.Time{}
 					fr.setDeadline()
 					continue
 				}
 				fr.recordGarbage(b)
+				if fr.garbageBytes > DefaultMaxGarbageBytes {
+					fr.flushGarbage()
+					return nil, fmt.Errorf("%w: exceeded %d inter-frame garbage bytes", ErrProtocol, DefaultMaxGarbageBytes)
+				}
 
 			case stateInFrame:
 				if b == fr.framing.End1 {

@@ -19,21 +19,23 @@ func TestValidateWindowsDACLEntriesPolicy(t *testing.T) {
 		{SID: userSID, Mask: 0x001F01FF},
 		{SID: "S-1-5-18", Mask: 0x001F01FF},
 		{SID: "S-1-5-32-544", Mask: 0x001F01FF},
-		{SID: "S-1-5-19", Mask: 0x00120089},
-		{SID: "S-1-5-20", Mask: 0x00120089},
-		{SID: "S-1-3-0", Mask: 0x10000000},
 		{SID: "S-1-15-3-1024-999", Mask: traverseOnlyMask},
 	}
 	if err := validateWindowsDACLEntries("master.key", good, userSID); err != nil {
 		t.Fatalf("expected strict ACL entries to pass, got %v", err)
 	}
 
-	for _, badSID := range []string{"S-1-1-0", "S-1-5-11", "S-1-5-32-545"} {
+	for _, badSID := range []string{"S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-19", "S-1-5-20", "S-1-3-0"} {
 		bad := append(append([]daclEntry(nil), good...), daclEntry{SID: badSID, Mask: 0x00120089})
 		err := validateWindowsDACLEntries("master.key", bad, userSID)
 		if !errs.HasKind(err, errs.KindValidation) {
 			t.Fatalf("expected insecure_ntfs_acl error for SID %s, got %v", badSID, err)
 		}
+	}
+
+	unsupported := []daclEntry{{AceType: 9, SID: userSID, Mask: 0x00120089}}
+	if err := validateWindowsDACLEntries("master.key", unsupported, userSID); !errs.HasKind(err, errs.KindValidation) {
+		t.Fatalf("expected unsupported ACE type 9 to fail closed, got %v", err)
 	}
 }
 

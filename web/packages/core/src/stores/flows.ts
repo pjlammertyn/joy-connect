@@ -18,6 +18,14 @@ export class FlowsStore {
     this.stale.set(true);
   }
 
+  clear() {
+    this.items.set([]);
+    this.selected.set(null);
+    this.nextCursor.set("");
+    this.stale.set(false);
+    this.error.set("");
+  }
+
   async list(cursor = "", signalArg?: AbortSignal): Promise<Flow[]> {
     this.loading.set(true);
     this.error.set("");

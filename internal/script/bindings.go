@@ -65,6 +65,11 @@ func (e *Engine) Run(ctx context.Context, comp *Compiled, in Input) (Output, err
 	defer cancel()
 	vm.L.SetContext(runCtx)
 
+	if in.Cleanup == nil {
+		in.Cleanup = &CleanupList{}
+	}
+	defer in.Cleanup.Run()
+
 	st := &runState{
 		engine:       e,
 		limits:       lim,
