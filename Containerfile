@@ -2,7 +2,7 @@
 # Multi-stage static OCI Containerfile (CGO_ENABLED=0, distroless/static nonroot).
 # Targets: engine, designer, viewer, mllp-proxy
 
-FROM docker.io/library/node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS web-builder
+FROM docker.io/library/node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -10,7 +10,7 @@ COPY web/ ./
 COPY cmd/ /src/cmd/
 RUN npm run build
 
-FROM docker.io/library/golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS go-builder
+FROM docker.io/library/golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
