@@ -206,19 +206,25 @@ func TestStartListenErrorsAndServeAcceptErrorAndStopTimeout(t *testing.T) {
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
+	releaseDone := make(chan struct{})
 	go func() {
-		time.Sleep(40 * time.Millisecond)
+		defer close(releaseDone)
+		_, _ = clientConn.Read(make([]byte, 1))
 		close(releaseDial)
 	}()
 	if err := p3.Stop(stopCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded from Stop, got %v", err)
 	}
+	<-releaseDone
 	<-serveDone
 
 	// Direct dialUpstreamTLS handshake failure.
+	badPeerDone := make(chan struct{})
 	badPeer := func(_ context.Context, _, _ string) (net.Conn, error) {
 		c1, c2 := net.Pipe()
 		go func() {
+			defer close(badPeerDone)
+			_, _ = c2.Read(make([]byte, 1024))
 			_, _ = c2.Write([]byte("not-tls"))
 			_ = c2.Close()
 		}()
@@ -228,46 +234,62 @@ func TestStartListenErrorsAndServeAcceptErrorAndStopTimeout(t *testing.T) {
 	if _, _, err := tun.dialUpstreamTLS(context.Background()); err == nil {
 		t.Fatal("expected TLS handshake failure")
 	}
+	<-badPeerDone
 
 	// pipeMLLP canceled context branch and upstream write/ACK failures.
-	canceled, cxl := context.WithCancel(context.Background())
-	cxl()
-	lc1, lc2 := net.Pipe()
-	uc1, uc2 := net.Pipe()
-	tun.pipeMLLP(canceled, lc1, uc1)
-	_ = lc1.Close()
-	_ = lc2.Close()
-	_ = uc1.Close()
-	_ = uc2.Close()
+	{
+		canceled, cxl := context.WithCancel(context.Background())
+		cxl()
+		lc1, lc2 := net.Pipe()
+		uc1, uc2 := net.Pipe()
+		tun.pipeMLLP(canceled, lc1, uc1)
+		_ = lc1.Close()
+		_ = lc2.Close()
+		_ = uc1.Close()
+		_ = uc2.Close()
+	}
 
 	// pipeMLLP upstream write fails immediately.
-	lc1, lc2 = net.Pipe()
-	uc1, uc2 = net.Pipe()
-	_ = uc2.Close()
-	go func() {
-		_ = mllp.WriteFrame(lc2, mllp.DefaultFraming(), []byte("MSH|^~\\&|A"), time.Second)
-		_ = lc2.Close()
-	}()
-	tun.cfg.ExpectACK = true
-	tun.pipeMLLP(context.Background(), lc1, uc1)
-	_ = lc1.Close()
-	_ = uc1.Close()
+	{
+		lc1, lc2 := net.Pipe()
+		uc1, uc2 := net.Pipe()
+		_ = uc2.Close()
+		done := make(chan struct{})
+		go func(c net.Conn) {
+			defer close(done)
+			_ = mllp.WriteFrame(c, mllp.DefaultFraming(), []byte("MSH|^~\\&|A"), time.Second)
+			_ = c.Close()
+		}(lc2)
+		tun.cfg.ExpectACK = true
+		tun.pipeMLLP(context.Background(), lc1, uc1)
+		_ = lc1.Close()
+		_ = uc1.Close()
+		<-done
+	}
 
 	// pipeMLLP upstream closes before sending ACK.
-	lc1, lc2 = net.Pipe()
-	uc1, uc2 = net.Pipe()
-	go func() {
-		_ = mllp.WriteFrame(lc2, mllp.DefaultFraming(), []byte("MSH|^~\\&|B"), time.Second)
-		_ = lc2.Close()
-	}()
-	go func() {
-		r := mllp.NewFrameReader(uc2, mllp.ReaderOptions{Framing: mllp.DefaultFraming(), MaxFrameSize: 1024, ReceiveTimeout: time.Second, IdleTimeout: time.Second})
-		_, _ = r.Next()
-		_ = uc2.Close()
-	}()
-	tun.pipeMLLP(context.Background(), lc1, uc1)
-	_ = lc1.Close()
-	_ = uc1.Close()
+	{
+		lc1, lc2 := net.Pipe()
+		uc1, uc2 := net.Pipe()
+		doneLocal := make(chan struct{})
+		go func(c net.Conn) {
+			defer close(doneLocal)
+			_ = mllp.WriteFrame(c, mllp.DefaultFraming(), []byte("MSH|^~\\&|B"), time.Second)
+			_ = c.Close()
+		}(lc2)
+		doneUp := make(chan struct{})
+		go func(c net.Conn) {
+			defer close(doneUp)
+			r := mllp.NewFrameReader(c, mllp.ReaderOptions{Framing: mllp.DefaultFraming(), MaxFrameSize: 1024, ReceiveTimeout: time.Second, IdleTimeout: time.Second})
+			_, _ = r.Next()
+			_ = c.Close()
+		}(uc2)
+		tun.pipeMLLP(context.Background(), lc1, uc1)
+		_ = lc1.Close()
+		_ = uc1.Close()
+		<-doneLocal
+		<-doneUp
+	}
 
 	_ = tls.VersionTLS13
 }
