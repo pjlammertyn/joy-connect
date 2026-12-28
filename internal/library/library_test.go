@@ -224,3 +224,33 @@ func TestLibraryLifecycleGitOpsWhereUsedAndMocks(t *testing.T) {
 		t.Fatal("expected ValidateName empty error")
 	}
 }
+
+func TestDeleteAll(t *testing.T) {
+	ctx := context.Background()
+	db := openLibDB(t)
+	st, err := NewStore(StoreOptions{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteAll(ctx, "std.hl7util"); !errs.HasKind(err, errs.KindForbidden) {
+		t.Fatalf("expected Forbidden deleting std.*, got %v", err)
+	}
+	if err := st.DeleteAll(ctx, "acme.missing"); !errs.HasKind(err, errs.KindNotFound) {
+		t.Fatalf("expected NotFound deleting absent library, got %v", err)
+	}
+	for _, v := range []string{"1.0.0", "1.1.0"} {
+		if _, err := st.SaveDraft(ctx, LibraryVersion{
+			Name:    "acme.multi",
+			Version: v,
+			Code:    `local M = {}; function M.v() return "` + v + `" end; return M`,
+		}); err != nil {
+			t.Fatalf("SaveDraft %s: %v", v, err)
+		}
+	}
+	if err := st.DeleteAll(ctx, "acme.multi"); err != nil {
+		t.Fatalf("DeleteAll: %v", err)
+	}
+	if _, err := st.Get(ctx, "acme.multi", ""); !errs.HasKind(err, errs.KindNotFound) {
+		t.Fatalf("expected library deleted, got %v", err)
+	}
+}

@@ -27,6 +27,7 @@ function makeServices(permissions: string[]): AppServices {
     restricted: false,
     csrf_token: "csrf",
     permissions,
+    local_auth_enabled: true,
   });
   session.permissions.set(permissions);
   return {

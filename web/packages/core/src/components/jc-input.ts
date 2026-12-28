@@ -26,6 +26,7 @@ export class JcInput extends LitElement {
     required: { type: Boolean },
     disabled: { type: Boolean },
     readonly: { type: Boolean },
+    compact: { type: Boolean, reflect: true },
     revealed: { type: Boolean, state: true },
   };
 
@@ -46,6 +47,7 @@ export class JcInput extends LitElement {
   declare required: boolean;
   declare disabled: boolean;
   declare readonly: boolean;
+  declare compact: boolean;
   declare revealed: boolean;
 
   private readonly inputID = `jc-in-${++nextInputID}`;
@@ -55,13 +57,26 @@ export class JcInput extends LitElement {
 
   static styles = css`
     :host {
+      display: block;
+    }
+    :host([compact]) {
+      container-type: inline-size;
+    }
+    .ctrl {
       display: grid;
       gap: 4px;
+    }
+    :host([compact]) .ctrl {
+      gap: 2px;
     }
     label {
       font-size: var(--jc-text-sm, 13px);
       font-weight: 500;
       color: var(--jc-text);
+    }
+    :host([compact]) label {
+      font-size: 12px;
+      line-height: 1.2;
     }
     .hint {
       font-size: var(--jc-text-xs, 12px);
@@ -71,8 +86,10 @@ export class JcInput extends LitElement {
       display: flex;
       align-items: stretch;
       gap: 4px;
+      min-inline-size: 0;
     }
     input {
+      box-sizing: border-box;
       flex: 1 1 auto;
       inline-size: 100%;
       min-block-size: 34px;
@@ -82,6 +99,13 @@ export class JcInput extends LitElement {
       background: var(--jc-surface);
       color: var(--jc-text);
       font: inherit;
+    }
+    :host([compact]) input {
+      min-block-size: 28px;
+      block-size: 28px;
+      padding: 3px 8px;
+      font-size: 12px;
+      border-radius: var(--jc-radius-sm, 5px);
     }
     input:is(:user-invalid, [aria-invalid="true"]) {
       border-color: var(--jc-err);
@@ -95,6 +119,7 @@ export class JcInput extends LitElement {
       outline-offset: 1px;
     }
     button.reveal {
+      box-sizing: border-box;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -105,10 +130,30 @@ export class JcInput extends LitElement {
       color: var(--jc-text);
       cursor: pointer;
     }
+    :host([compact]) button.reveal {
+      min-inline-size: 28px;
+      block-size: 28px;
+      border-radius: var(--jc-radius-sm, 5px);
+    }
     .err {
       min-block-size: 16px;
       font-size: var(--jc-text-xs, 12px);
       color: var(--jc-err);
+    }
+    @container (inline-size >= 300px) {
+      :host([compact]) .ctrl.has-label {
+        grid-template-columns: minmax(110px, 165px) minmax(0, 1fr);
+        align-items: center;
+        column-gap: 10px;
+        row-gap: 2px;
+      }
+      :host([compact]) .ctrl.has-label label {
+        text-align: end;
+      }
+      :host([compact]) .ctrl.has-label .hint,
+      :host([compact]) .ctrl.has-label .err {
+        grid-column: 2;
+      }
     }
   `;
 
@@ -131,6 +176,7 @@ export class JcInput extends LitElement {
     this.required = false;
     this.disabled = false;
     this.readonly = false;
+    this.compact = false;
     this.revealed = false;
   }
 
@@ -188,7 +234,7 @@ export class JcInput extends LitElement {
     if (this.hint) describedBy.push(this.hintID);
     if (this.error) describedBy.push(this.errID);
 
-    return html`
+    return html`<div class=${this.label ? "ctrl has-label" : "ctrl"}>
       ${this.label ? html`<label for=${this.inputID}>${this.label}</label>` : nothing}
       ${this.hint ? html`<span id=${this.hintID} class="hint">${this.hint}</span>` : nothing}
       <div class="input-row">
@@ -226,7 +272,7 @@ export class JcInput extends LitElement {
           : nothing}
       </div>
       ${this.error ? html`<span id=${this.errID} class="err">${this.error}</span>` : nothing}
-    `;
+    </div>`;
   }
 }
 

@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +30,7 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/datatype/xml"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/flows"
+	"github.com/pjlammertyn/joy-connect/internal/httpx"
 	"github.com/pjlammertyn/joy-connect/internal/livestore"
 	"github.com/pjlammertyn/joy-connect/internal/script"
 	"github.com/pjlammertyn/joy-connect/internal/telemetry"
@@ -241,7 +245,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	if inboundType == "" {
 		inboundType = datatype.TypeHL7v2
 	}
-	doc, parseErr := parsePayload(inboundType, procRaw)
+	doc, parseErr := parsePayloadWithProps(inboundType, procRaw, inputNode.InboundProperties)
 	if parseErr != nil {
 		m.failSource(ctx, df, inputNode, msgID, msgType, parseErr)
 		return
@@ -342,6 +346,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	// Step 5: traverse DAG branches with cloned Documents & branch-isolated metadata/flowMap
 	var children []livestore.NodeOutcome
 	type branchState struct {
+		fromID   string
 		nodeID   string
 		doc      datatype.Document
 		dataType string
@@ -351,6 +356,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	var queue []branchState
 	for _, nextID := range df.adj[inputNode.ID] {
 		queue = append(queue, branchState{
+			fromID:   inputNode.ID,
 			nodeID:   nextID,
 			doc:      doc.Clone(),
 			dataType: outboundType,
@@ -360,6 +366,8 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	}
 
 	syncOutputs := make(map[string]flows.Node)
+	childWaitPrev := make(map[string]bool)
+	var failMessageErr error
 	seq := 0
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -368,15 +376,22 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 		if !ok {
 			continue
 		}
+		edgeCfg := df.edgeMeta[edgeScriptKey(cur.fromID, node.ID)]
 		seq++
 
 		switch node.Kind {
 		case flows.NodeInternal:
-			outcome, nextDoc, nextDT, stopBranch := m.execInternalNode(ctx, df, node, seq, msgID, now, cur.doc, cur.dataType, cur.meta, cur.flowMap, srcAnyMap)
+			outcome, nextDoc, nextDT, stopBranch := m.execInternalNode(ctx, df, cur.fromID, node, seq, msgID, now, cur.doc, cur.dataType, cur.meta, cur.flowMap, srcAnyMap)
 			children = append(children, outcome)
+			if outcome.Status == livestore.StatusError && strings.EqualFold(edgeCfg.ErrorAction, "fail_message") {
+				failMessageErr = errors.New(outcome.ErrorText)
+				queue = nil
+				break
+			}
 			if !stopBranch {
 				for _, childID := range df.adj[node.ID] {
 					queue = append(queue, branchState{
+						fromID:   node.ID,
 						nodeID:   childID,
 						doc:      nextDoc.Clone(),
 						dataType: nextDT,
@@ -387,10 +402,30 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 			}
 
 		case flows.NodeOutput:
-			outcome, syncNeeded := m.execOutputTransform(ctx, df, node, seq, msgID, now, cur.doc, cur.dataType, cur.meta, cur.flowMap, srcAnyMap)
+			outcome, syncNeeded := m.execOutputTransform(ctx, df, cur.fromID, node, seq, msgID, now, cur.doc, cur.dataType, cur.meta, cur.flowMap, srcAnyMap)
+			if outcome.Status == livestore.StatusError && strings.EqualFold(edgeCfg.ErrorAction, "fail_message") {
+				children = append(children, outcome)
+				failMessageErr = errors.New(outcome.ErrorText)
+				queue = nil
+				break
+			}
+			if edgeCfg.WaitForPrevious {
+				childWaitPrev[node.ID] = true
+			}
 			children = append(children, outcome)
 			if syncNeeded {
 				syncOutputs[node.ID] = node
+			}
+		}
+	}
+	if failMessageErr != nil {
+		// Prevent queued output workers from picking up earlier sibling deliveries when error_action=fail_message.
+		syncOutputs = map[string]flows.Node{}
+		for i := range children {
+			if children[i].NodeKind == string(flows.NodeOutput) && children[i].QueueState == livestore.QueueReady {
+				children[i].QueueState = ""
+				children[i].Status = livestore.StatusError
+				children[i].ErrorText = "aborted by sibling edge error_action=fail_message"
 			}
 		}
 	}
@@ -417,6 +452,14 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 		return
 	}
 
+	if failMessageErr != nil {
+		df.notifyWaiter(msgID, completionNotice{accepted: false, err: failMessageErr})
+		m.runPostprocess(ctx, df, msgID, srcAnyMap, flowMap)
+		m.publish("message.processed", map[string]any{"flow_id": df.flow.ID, "message_id": msgID})
+		m.publishFlowStatus(ctx, df, false)
+		return
+	}
+
 	if ackPolicy == "AFTER_SOURCE_PROCESSING" {
 		df.notifyWaiter(msgID, completionNotice{accepted: true})
 	}
@@ -435,8 +478,16 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 
 	// Step 7: Execute synchronous output deliveries if configured (queue_mode == "never" / "queue_on_failure")
 	if len(syncOutputs) > 0 || ackPolicy == "AFTER_ALL_DESTINATIONS" {
+		var prevOutputID string
+		var lastSyncAck []byte
 		for _, ch := range children {
+			if ch.NodeKind != string(flows.NodeOutput) {
+				continue
+			}
 			if n, isSync := syncOutputs[ch.NodeID]; isSync {
+				if childWaitPrev[ch.NodeID] && prevOutputID != "" {
+					m.awaitOutputNode(ctx, df, msgID, prevOutputID)
+				}
 				var payload []byte
 				for _, ci := range ch.Content {
 					if ci.Stage == livestore.StageEncoded {
@@ -444,7 +495,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 						break
 					}
 				}
-				m.executeSendAttempt(ctx, df, n, livestore.QueuedItem{
+				if ack := m.executeSendAttempt(ctx, df, n, livestore.QueuedItem{
 					FlowID:       df.flow.ID,
 					MessageID:    msgID,
 					NodeID:       n.ID,
@@ -452,17 +503,21 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 					SendAttempts: 1,
 					DataType:     n.OutboundType,
 					Payload:      payload,
-				})
+				}); len(ack) > 0 {
+					lastSyncAck = ack
+				}
 			}
+			prevOutputID = ch.NodeID
 		}
 		if ackPolicy == "AFTER_ALL_DESTINATIONS" {
 			// Wait briefly for any async queued destinations if present
-			m.awaitAllOutputs(ctx, df, msgID)
+			m.awaitAllOutputs(ctx, df, msgID, lastSyncAck)
 		}
 	}
 
 	m.runPostprocess(ctx, df, msgID, srcAnyMap, flowMap)
 	m.publish("message.processed", map[string]any{"flow_id": df.flow.ID, "message_id": msgID})
+	m.publishFlowStatus(ctx, df, false)
 }
 
 func (m *Manager) failSource(ctx context.Context, df *deployedFlow, inputNode flows.Node, msgID int64, msgType string, err error) {
@@ -479,10 +534,115 @@ func (m *Manager) failSource(ctx context.Context, df *deployedFlow, inputNode fl
 			ErrorText: err.Error(),
 		},
 	})
+	m.publishFlowStatus(ctx, df, false)
 	df.notifyWaiter(msgID, completionNotice{err: err})
 }
 
-func (m *Manager) execInternalNode(ctx context.Context, df *deployedFlow, node flows.Node, seq int, msgID int64, now time.Time, doc datatype.Document, inDT string, meta map[string]string, flowMap, srcMap map[string]any) (livestore.NodeOutcome, datatype.Document, string, bool) {
+func (m *Manager) resolveEdgeSteps(df *deployedFlow, fromID, toID string) ([]compiledFilterStep, []compiledTransformerStep) {
+	key := edgeScriptKey(fromID, toID)
+	edge := df.edgeMeta[key]
+	ns := df.nodeScripts[toID]
+	es := df.edgeScripts[key]
+
+	var filters []compiledFilterStep
+	hasEdgeFilterDef := len(edge.Filters) > 0 || (edge.Filter != nil && strings.TrimSpace(edge.Filter.Script) != "")
+	if es != nil && len(es.filters) > 0 {
+		filters = es.filters
+	} else if !hasEdgeFilterDef && ns != nil && ns.filter != nil {
+		filters = []compiledFilterStep{{operator: "AND", script: ns.filter}}
+	}
+
+	var transformers []compiledTransformerStep
+	hasEdgeXformDef := len(edge.Transformers) > 0 || (edge.Transformer != nil && strings.TrimSpace(edge.Transformer.Script) != "")
+	if es != nil && len(es.transformers) > 0 {
+		transformers = es.transformers
+	} else if !hasEdgeXformDef && ns != nil && ns.transformer != nil {
+		transformers = []compiledTransformerStep{{script: ns.transformer}}
+	}
+	return filters, transformers
+}
+
+func (m *Manager) runFilterSteps(
+	ctx context.Context,
+	df *deployedFlow,
+	nodeID string,
+	msgID int64,
+	now time.Time,
+	inDT string,
+	doc datatype.Document,
+	steps []compiledFilterStep,
+	outMeta map[string]string,
+	flowMap, srcMap, connMap map[string]any,
+	gm *script.SharedMap,
+	disableGM bool,
+) (bool, error) {
+	accepted := true
+	for idx, step := range steps {
+		if idx > 0 {
+			if step.operator == "OR" {
+				if accepted {
+					continue
+				}
+			} else if !accepted {
+				continue
+			}
+		}
+		res, err := m.script.Run(ctx, step.script, script.Input{
+			MessageID: msgID, FlowID: df.flow.ID, FlowName: df.flow.Name, ConnectorName: nodeID,
+			ReceivedAt: now, InboundType: inDT, Document: doc.Clone(),
+			SourceMap: srcMap, FlowMap: flowMap, ConnectorMap: connMap, GlobalFlowMap: df.globalMap, GlobalMap: gm, DisableGlobalMap: disableGM, MetadataSchema: df.schema,
+		})
+		if err != nil {
+			return false, err
+		}
+		mergeMeta(outMeta, res.Metadata)
+		maps.Copy(flowMap, res.FlowMap)
+		if connMap != nil {
+			maps.Copy(connMap, res.ConnectorMap)
+		}
+		accepted = res.Accepted
+	}
+	return accepted, nil
+}
+
+func (m *Manager) runTransformerSteps(
+	ctx context.Context,
+	df *deployedFlow,
+	nodeID string,
+	msgID int64,
+	now time.Time,
+	inDT, outDT string,
+	doc datatype.Document,
+	steps []compiledTransformerStep,
+	outMeta map[string]string,
+	flowMap, srcMap, connMap map[string]any,
+	gm *script.SharedMap,
+	disableGM bool,
+) (datatype.Document, []byte, error) {
+	var rawOut []byte
+	for _, step := range steps {
+		res, err := m.script.Run(ctx, step.script, script.Input{
+			MessageID: msgID, FlowID: df.flow.ID, FlowName: df.flow.Name, ConnectorName: nodeID,
+			ReceivedAt: now, InboundType: inDT, OutboundType: outDT, Document: doc,
+			SourceMap: srcMap, FlowMap: flowMap, ConnectorMap: connMap, GlobalFlowMap: df.globalMap, GlobalMap: gm, DisableGlobalMap: disableGM, MetadataSchema: df.schema,
+		})
+		if err != nil {
+			return doc, nil, err
+		}
+		if d, ok := res.Document.(datatype.Document); ok && d != nil {
+			doc = d
+		}
+		rawOut = res.RawOutput
+		mergeMeta(outMeta, res.Metadata)
+		maps.Copy(flowMap, res.FlowMap)
+		if connMap != nil {
+			maps.Copy(connMap, res.ConnectorMap)
+		}
+	}
+	return doc, rawOut, nil
+}
+
+func (m *Manager) execInternalNode(ctx context.Context, df *deployedFlow, fromID string, node flows.Node, seq int, msgID int64, now time.Time, doc datatype.Document, inDT string, meta map[string]string, flowMap, srcMap map[string]any) (livestore.NodeOutcome, datatype.Document, string, bool) {
 	if m.telemetry != nil && m.telemetry.Enabled() {
 		var nodeSpan *telemetry.Span
 		ctx, nodeSpan = m.telemetry.StartSpan(ctx, "node.execute", telemetry.SpanKindInternal,
@@ -494,47 +654,34 @@ func (m *Manager) execInternalNode(ctx context.Context, df *deployedFlow, node f
 		defer func() { nodeSpan.End() }()
 	}
 	outMeta := cloneStrMap(meta)
-	ns := df.nodeScripts[node.ID]
+	filterSteps, xformSteps := m.resolveEdgeSteps(df, fromID, node.ID)
 	outDT := datatype.NormalizeType(node.OutboundType)
 	if outDT == "" {
 		outDT = inDT
 	}
 
 	gm, disableGM := m.effectiveGlobalMap()
-	if ns != nil && ns.filter != nil {
-		res, err := m.script.Run(ctx, ns.filter, script.Input{
-			MessageID: msgID, FlowID: df.flow.ID, FlowName: df.flow.Name, ConnectorName: node.ID,
-			ReceivedAt: now, InboundType: inDT, Document: doc.Clone(),
-			SourceMap: srcMap, FlowMap: flowMap, GlobalFlowMap: df.globalMap, GlobalMap: gm, DisableGlobalMap: disableGM, MetadataSchema: df.schema,
-		})
+	if len(filterSteps) > 0 {
+		accepted, err := m.runFilterSteps(ctx, df, node.ID, msgID, now, inDT, doc, filterSteps, outMeta, flowMap, srcMap, nil, gm, disableGM)
 		if err != nil {
 			return livestore.NodeOutcome{NodeID: node.ID, NodeKind: "internal", NodeSeq: seq, Status: livestore.StatusError, ErrorText: err.Error(), Metadata: outMeta}, doc, outDT, true
 		}
-		mergeMeta(outMeta, res.Metadata)
-		maps.Copy(flowMap, res.FlowMap)
-		if !res.Accepted {
+		if !accepted {
 			return livestore.NodeOutcome{NodeID: node.ID, NodeKind: "internal", NodeSeq: seq, Status: livestore.StatusFiltered, Metadata: outMeta}, doc, outDT, true
 		}
 	}
 
 	var content []livestore.ContentItem
-	if ns != nil && ns.transformer != nil {
-		res, err := m.script.Run(ctx, ns.transformer, script.Input{
-			MessageID: msgID, FlowID: df.flow.ID, FlowName: df.flow.Name, ConnectorName: node.ID,
-			ReceivedAt: now, InboundType: inDT, OutboundType: outDT, Document: doc,
-			SourceMap: srcMap, FlowMap: flowMap, GlobalFlowMap: df.globalMap, GlobalMap: gm, DisableGlobalMap: disableGM, MetadataSchema: df.schema,
-		})
+	if len(xformSteps) > 0 {
+		var rawOut []byte
+		var err error
+		doc, rawOut, err = m.runTransformerSteps(ctx, df, node.ID, msgID, now, inDT, outDT, doc, xformSteps, outMeta, flowMap, srcMap, nil, gm, disableGM)
 		if err != nil {
 			return livestore.NodeOutcome{NodeID: node.ID, NodeKind: "internal", NodeSeq: seq, Status: livestore.StatusError, ErrorText: err.Error(), Metadata: outMeta}, doc, outDT, true
 		}
-		if d, ok := res.Document.(datatype.Document); ok && d != nil {
-			doc = d
+		if len(rawOut) > 0 {
+			content = append(content, livestore.ContentItem{Stage: livestore.StageTransformed, DataType: outDT, Payload: rawOut})
 		}
-		if len(res.RawOutput) > 0 {
-			content = append(content, livestore.ContentItem{Stage: livestore.StageTransformed, DataType: outDT, Payload: res.RawOutput})
-		}
-		mergeMeta(outMeta, res.Metadata)
-		maps.Copy(flowMap, res.FlowMap)
 	}
 	return livestore.NodeOutcome{
 		NodeID:   node.ID,
@@ -547,56 +694,43 @@ func (m *Manager) execInternalNode(ctx context.Context, df *deployedFlow, node f
 	}, doc, outDT, false
 }
 
-func (m *Manager) execOutputTransform(ctx context.Context, df *deployedFlow, node flows.Node, seq int, msgID int64, now time.Time, doc datatype.Document, inDT string, meta map[string]string, flowMap, srcMap map[string]any) (livestore.NodeOutcome, bool) {
+func (m *Manager) execOutputTransform(ctx context.Context, df *deployedFlow, fromID string, node flows.Node, seq int, msgID int64, now time.Time, doc datatype.Document, inDT string, meta map[string]string, flowMap, srcMap map[string]any) (livestore.NodeOutcome, bool) {
 	outMeta := cloneStrMap(meta)
 	connMap := make(map[string]any)
-	ns := df.nodeScripts[node.ID]
+	filterSteps, xformSteps := m.resolveEdgeSteps(df, fromID, node.ID)
 	outDT := datatype.NormalizeType(node.OutboundType)
 	if outDT == "" {
 		outDT = inDT
 	}
 
 	gm, disableGM := m.effectiveGlobalMap()
-	if ns != nil && ns.filter != nil {
-		res, err := m.script.Run(ctx, ns.filter, script.Input{
-			MessageID: msgID, FlowID: df.flow.ID, FlowName: df.flow.Name, ConnectorName: node.ID,
-			ReceivedAt: now, InboundType: inDT, Document: doc.Clone(),
-			SourceMap: srcMap, FlowMap: flowMap, ConnectorMap: connMap, GlobalFlowMap: df.globalMap, GlobalMap: gm, DisableGlobalMap: disableGM, MetadataSchema: df.schema,
-		})
+	if len(filterSteps) > 0 {
+		accepted, err := m.runFilterSteps(ctx, df, node.ID, msgID, now, inDT, doc, filterSteps, outMeta, flowMap, srcMap, connMap, gm, disableGM)
 		if err != nil {
 			return livestore.NodeOutcome{NodeID: node.ID, NodeKind: "output", NodeSeq: seq, Status: livestore.StatusError, ErrorText: err.Error(), Metadata: outMeta}, false
 		}
-		mergeMeta(outMeta, res.Metadata)
-		maps.Copy(flowMap, res.FlowMap)
-		maps.Copy(connMap, res.ConnectorMap)
-		if !res.Accepted {
+		if !accepted {
 			return livestore.NodeOutcome{NodeID: node.ID, NodeKind: "output", NodeSeq: seq, Status: livestore.StatusFiltered, Metadata: outMeta}, false
 		}
 	}
 
 	var encoded []byte
-	if ns != nil && ns.transformer != nil {
-		res, err := m.script.Run(ctx, ns.transformer, script.Input{
-			MessageID: msgID, FlowID: df.flow.ID, FlowName: df.flow.Name, ConnectorName: node.ID,
-			ReceivedAt: now, InboundType: inDT, OutboundType: outDT, Document: doc,
-			SourceMap: srcMap, FlowMap: flowMap, ConnectorMap: connMap, GlobalFlowMap: df.globalMap, GlobalMap: gm, DisableGlobalMap: disableGM, MetadataSchema: df.schema,
-		})
+	if len(xformSteps) > 0 {
+		var err error
+		doc, encoded, err = m.runTransformerSteps(ctx, df, node.ID, msgID, now, inDT, outDT, doc, xformSteps, outMeta, flowMap, srcMap, connMap, gm, disableGM)
 		if err != nil {
 			return livestore.NodeOutcome{NodeID: node.ID, NodeKind: "output", NodeSeq: seq, Status: livestore.StatusError, ErrorText: err.Error(), Metadata: outMeta}, false
 		}
-		encoded = res.RawOutput
-		mergeMeta(outMeta, res.Metadata)
-		maps.Copy(flowMap, res.FlowMap)
-		maps.Copy(connMap, res.ConnectorMap)
-	} else {
+	}
+	if len(encoded) == 0 {
 		var err error
-		encoded, err = doc.Serialize()
+		encoded, err = serializeDocumentWithProps(doc, outDT, node.OutboundProperties)
 		if err != nil {
 			return livestore.NodeOutcome{NodeID: node.ID, NodeKind: "output", NodeSeq: seq, Status: livestore.StatusError, ErrorText: err.Error(), Metadata: outMeta}, false
 		}
 	}
 
-	if tmpl := strings.TrimSpace(node.Template); tmpl != "" && tmpl != "${message.encoded}" {
+	if tmpl := strings.TrimSpace(node.Template); !isDefaultPayloadTemplate(tmpl) {
 		encoded = []byte(renderConnectorTemplate(tmpl, string(encoded), msgID, outMeta, flowMap))
 	}
 
@@ -710,7 +844,7 @@ func (m *Manager) workerLoop(runCtx context.Context, df *deployedFlow, node flow
 	}
 }
 
-func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node flows.Node, item livestore.QueuedItem) {
+func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node flows.Node, item livestore.QueuedItem) []byte {
 	var ackBytes []byte
 	var ackCode, ackText string
 	var retryable bool
@@ -738,15 +872,44 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 	df.mu.RLock()
 	snd := df.senders[node.ID]
 	fw := df.fileWriters[node.ID]
+	dbw := df.dbWriters[node.ID]
+	docw := df.docWriters[node.ID]
+	smtps := df.smtpSenders[node.ID]
 	df.mu.RUnlock()
+
+	msgVars := map[string]string{
+		"flow_id":    df.flow.ID,
+		"node_id":    node.ID,
+		"message_id": fmt.Sprintf("%d", item.MessageID),
+	}
 
 	switch {
 	case fw != nil:
-		writtenPath, rErr, wErr := fw.Write(ctx, item.Payload, map[string]string{
-			"flow_id":    df.flow.ID,
-			"node_id":    node.ID,
-			"message_id": fmt.Sprintf("%d", item.MessageID),
-		})
+		writtenPath, rErr, wErr := fw.Write(ctx, item.Payload, msgVars)
+		retryable = rErr
+		sendErr = wErr
+		if wErr == nil {
+			ackCode = "AA"
+			ackText = writtenPath
+		}
+	case dbw != nil:
+		affected, rErr, wErr := dbw.Execute(ctx, item.Payload, msgVars)
+		retryable = rErr
+		sendErr = wErr
+		if wErr == nil {
+			ackCode = "AA"
+			ackText = fmt.Sprintf("rows_affected:%d", affected)
+		}
+	case smtps != nil:
+		rErr, sErr := smtps.Send(ctx, item.Payload, msgVars)
+		retryable = rErr
+		sendErr = sErr
+		if sErr == nil {
+			ackCode = "AA"
+		}
+	case docw != nil:
+		docBytes, writtenPath, rErr, wErr := docw.Write(ctx, item.Payload, msgVars)
+		ackBytes = docBytes
 		retryable = rErr
 		sendErr = wErr
 		if wErr == nil {
@@ -767,17 +930,111 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 		}
 	case node.Type == "http" || node.Type == "http-sender":
 		var props struct {
-			URL         string `json:"url"`
-			Method      string `json:"method"`
-			ContentType string `json:"content_type"`
+			URL               string `json:"url"`
+			Method            string `json:"method"`
+			ContentType       string `json:"content_type"`
+			SendTimeoutMs     int    `json:"send_timeout_ms"`
+			IdempotencyHeader string `json:"idempotency_header"`
+			QueryParams       any    `json:"query_params"`
+			Headers           any    `json:"headers"`
+			SuccessCodes      string `json:"success_codes"`
+			RetryOnCodes      string `json:"retry_on_codes"`
+			UseProxy          bool   `json:"use_proxy"`
+			ProxyURL          string `json:"proxy_url"`
+			AuthType          string `json:"auth_type"`
+			Username          string `json:"username"`
+			PasswordRef       string `json:"password_ref"`
+			TokenRef          string `json:"token_ref"`
+			APIKeyHeader      string `json:"api_key_header"`
 		}
 		_ = json.Unmarshal(node.Properties, &props)
 		if props.URL != "" {
-			hc := df.getOrCreateHTTPClient(node.ID, props.URL, m.httpTransport, m.clk)
-			hs := httpconn.NewSender(hc, m.blobs, httpconn.SenderConfig{Method: props.Method, URL: props.URL, ContentType: props.ContentType})
+			targetURL := appendQueryParams(props.URL, parseKVConfig(props.QueryParams))
+			hdrs := parseKVConfig(props.Headers)
+			hc, err := m.buildOutboundHTTPClient(ctx, df, node.ID, targetURL, props.SendTimeoutMs, props.UseProxy, props.ProxyURL, props.AuthType, props.Username, props.PasswordRef, props.TokenRef, props.APIKeyHeader)
+			if err != nil {
+				sendErr = err
+				break
+			}
+			hs := httpconn.NewSender(hc, m.blobs, httpconn.SenderConfig{
+				Method:            props.Method,
+				URL:               targetURL,
+				Headers:           hdrs,
+				ContentType:       props.ContentType,
+				IdempotencyHeader: props.IdempotencyHeader,
+				SuccessCodes:      parseIntCSV(props.SuccessCodes),
+				RetryOnCodes:      parseIntCSV(props.RetryOnCodes),
+			})
 			res, err := hs.Send(ctx, item.Payload, fmt.Sprintf("%s:%d:%s", df.flow.ID, item.MessageID, node.ID))
 			ackBytes = res.Body
 			retryable = res.Retryable
+			sendErr = err
+			if err == nil {
+				ackCode = "AA"
+			}
+		} else {
+			ackCode = "AA"
+		}
+	case node.Type == "soap-sender":
+		var props struct {
+			URL              string `json:"url"`
+			SOAPVersion      string `json:"soap_version"`
+			SOAPAction       string `json:"soap_action"`
+			EnvelopeMode     string `json:"envelope_mode"`
+			EnvelopeTemplate string `json:"envelope_template"`
+			SendTimeoutMs    int    `json:"send_timeout_ms"`
+			Headers          any    `json:"headers"`
+			AuthType         string `json:"auth_type"`
+			Username         string `json:"username"`
+			PasswordRef      string `json:"password_ref"`
+			WSPasswordType   string `json:"ws_password_type"`
+			WSTimestampTTLS  int    `json:"ws_timestamp_ttl_s"`
+			WSAddressing     bool   `json:"ws_addressing"`
+		}
+		_ = json.Unmarshal(node.Properties, &props)
+		if props.URL != "" {
+			authType := strings.ToLower(strings.TrimSpace(props.AuthType))
+			httpAuthType := ""
+			if authType == "basic" {
+				httpAuthType = "basic"
+			}
+			hc, err := m.buildOutboundHTTPClient(ctx, df, node.ID, props.URL, props.SendTimeoutMs, false, "", httpAuthType, props.Username, props.PasswordRef, "", "")
+			if err != nil {
+				sendErr = err
+				break
+			}
+			opts := httpconn.SOAPOptions{
+				EnvelopeMode: props.EnvelopeMode,
+				Clock:        m.clk,
+			}
+			if authType == "ws_security" && strings.TrimSpace(props.Username) != "" {
+				pw, err := m.resolveSecretValue(ctx, props.PasswordRef)
+				if err != nil {
+					sendErr = err
+					break
+				}
+				opts.WSSecurity = &httpconn.WSSecurityConfig{
+					Username:     strings.TrimSpace(props.Username),
+					Password:     pw,
+					PasswordType: defaultStr(props.WSPasswordType, "digest"),
+					TimestampTTL: time.Duration(props.WSTimestampTTLS) * time.Second,
+				}
+			}
+			if props.WSAddressing {
+				opts.WSAddressing = &httpconn.WSAddressingConfig{
+					Enabled: true,
+					To:      props.URL,
+					Action:  props.SOAPAction,
+				}
+			}
+			bodyBytes := item.Payload
+			if tpl := strings.TrimSpace(props.EnvelopeTemplate); tpl != "" {
+				bodyBytes = []byte(strings.ReplaceAll(tpl, "${message.toString()}", string(item.Payload)))
+			}
+			sc := httpconn.NewSOAPClient(hc, props.URL, strings.TrimSpace(props.SOAPVersion) == "1.2").WithOptions(opts)
+			respXML, err := sc.Call(ctx, props.SOAPAction, bodyBytes)
+			ackBytes = respXML
+			retryable = errs.HasKind(err, errs.KindBusy)
 			sendErr = err
 			if err == nil {
 				ackCode = "AA"
@@ -790,12 +1047,21 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			BaseURL     string `json:"base_url"`
 			Version     string `json:"version"`
 			Format      string `json:"format"`
+			Prefer      string `json:"prefer"`
 			IfNoneExist string `json:"if_none_exist"`
+			AuthType    string `json:"auth_type"`
+			TokenRef    string `json:"token_ref"`
+			Username    string `json:"username"`
+			PasswordRef string `json:"password_ref"`
 		}
 		_ = json.Unmarshal(node.Properties, &props)
 		if props.BaseURL != "" {
-			hc := df.getOrCreateHTTPClient(node.ID, props.BaseURL, m.httpTransport, m.clk)
-			fs := fhirconn.NewSender(hc, fhirconn.SenderConfig{BaseURL: props.BaseURL, Version: fhirdoc.Version(props.Version), Format: props.Format})
+			hc, err := m.buildOutboundHTTPClient(ctx, df, node.ID, props.BaseURL, 0, false, "", props.AuthType, props.Username, props.PasswordRef, props.TokenRef, "")
+			if err != nil {
+				sendErr = err
+				break
+			}
+			fs := fhirconn.NewSender(hc, fhirconn.SenderConfig{BaseURL: props.BaseURL, Version: fhirdoc.Version(props.Version), Prefer: props.Prefer, Format: props.Format})
 			res, err := fs.Send(ctx, item.Payload, props.IfNoneExist)
 			ackBytes = res.Body
 			retryable = res.Retryable
@@ -848,12 +1114,15 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 		if props.Code != "" {
 			sd := scriptconn.NewDestination(df.flow.ID, m.modReg)
 			out, err := sd.Send(ctx, props.Code, item.Payload, nil)
+			if out.Response != "" {
+				ackBytes = []byte(out.Response)
+			}
 			sendErr = err
 			if err == nil && out.Status == "ERROR" {
-				sendErr = errors.New(out.Message)
+				sendErr = errors.New(defaultStr(out.Message, "script destination error"))
 			} else if err == nil && out.Status == "QUEUED" {
 				retryable = true
-				sendErr = errors.New(out.Message)
+				sendErr = errors.New(defaultStr(out.Message, "script destination queued"))
 			} else if err == nil {
 				ackCode = "AA"
 			}
@@ -899,14 +1168,22 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			CallingAE   string `json:"calling_ae"`
 			CalledAE    string `json:"called_ae"`
 			Addr        string `json:"addr"`
+			RemoteHost  string `json:"remote_host"`
+			RemotePort  int    `json:"remote_port"`
+			MaxPDU      uint32 `json:"max_pdu"`
 			SOPClassUID string `json:"sop_class_uid"`
 		}
 		_ = json.Unmarshal(node.Properties, &props)
-		if props.Addr != "" && props.CalledAE != "" {
+		addr := strings.TrimSpace(props.Addr)
+		if addr == "" && strings.TrimSpace(props.RemoteHost) != "" && props.RemotePort > 0 {
+			addr = fmt.Sprintf("%s:%d", strings.TrimSpace(props.RemoteHost), props.RemotePort)
+		}
+		if addr != "" && props.CalledAE != "" {
 			ds := dicomconn.NewSender(dicomconn.SenderConfig{
 				CallingAE: props.CallingAE,
 				CalledAE:  props.CalledAE,
-				Addr:      props.Addr,
+				Addr:      addr,
+				MaxPDU:    props.MaxPDU,
 				Dial:      m.dicomDial,
 			}, m.blobs)
 			sendErr = ds.SendRaw(ctx, props.SOPClassUID, dicomdt.NewUUIDDerivedUID(), item.Payload)
@@ -1091,6 +1368,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			Preset:       df.preset,
 			Content:      content,
 		})
+		m.publishFlowStatus(ctx, df, false)
 		if item.OrderingKey != "" {
 			if wch := df.wakeCh[node.ID]; wch != nil {
 				select {
@@ -1099,7 +1377,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 				}
 			}
 		}
-		return
+		return ackBytes
 	}
 
 	// Retry calculation
@@ -1143,7 +1421,8 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			Preset:        df.preset,
 			Content:       content,
 		})
-		return
+		m.publishFlowStatus(ctx, df, false)
+		return ackBytes
 	}
 
 	_, _ = m.live.RecordOutcome(ctx, livestore.OutcomeInput{
@@ -1158,6 +1437,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 		Preset:       df.preset,
 		Content:      content,
 	})
+	m.publishFlowStatus(ctx, df, false)
 	if item.OrderingKey != "" {
 		if wch := df.wakeCh[node.ID]; wch != nil {
 			select {
@@ -1166,10 +1446,11 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			}
 		}
 	}
+	return ackBytes
 }
 
-func (m *Manager) awaitAllOutputs(ctx context.Context, df *deployedFlow, msgID int64) {
-	deadline := time.Now().Add(10 * time.Second)
+func (m *Manager) awaitAllOutputs(ctx context.Context, df *deployedFlow, msgID int64, syncAck []byte) {
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		det, err := m.live.GetMessageDetail(ctx, df.flow.ID, msgID, false)
 		if err == nil && det.Envelope.Status != livestore.StatusReceived && det.Envelope.Status != livestore.StatusQueued {
@@ -1177,11 +1458,24 @@ func (m *Manager) awaitAllOutputs(ctx context.Context, df *deployedFlow, msgID i
 			if det.Envelope.Status == livestore.StatusError {
 				firstErr = errors.New(det.Envelope.ErrorSummary)
 			}
-			df.notifyWaiter(msgID, completionNotice{accepted: firstErr == nil, err: firstErr})
+			ackBytes := syncAck
+			if len(ackBytes) == 0 {
+				if detFull, fErr := m.live.GetMessageDetail(ctx, df.flow.ID, msgID, true); fErr == nil {
+					for _, nd := range detFull.Nodes {
+						if nd.NodeKind == string(flows.NodeOutput) {
+							if resp, ok := nd.Content[livestore.StageResponse]; ok && resp.Payload != "" {
+								ackBytes = []byte(resp.Payload)
+								break
+							}
+						}
+					}
+				}
+			}
+			df.notifyWaiter(msgID, completionNotice{accepted: firstErr == nil, ackBytes: ackBytes, err: firstErr})
 			return
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			df.notifyWaiter(msgID, completionNotice{accepted: true})
+			df.notifyWaiter(msgID, completionNotice{accepted: true, ackBytes: syncAck})
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -1232,7 +1526,7 @@ type DryRunResponse struct {
 // DryRunScript lints and runs a script in an isolated sandbox VM with zero side effects on live messages.
 func (m *Manager) DryRunScript(ctx context.Context, req DryRunRequest) (DryRunResponse, error) {
 	_ = m.ReloadLookups(ctx)
-	libs, _ := m.live.PublishedLibrarySources(ctx)
+	libs, _ := m.publishedLibraries(ctx)
 
 	findings := script.LintWithLanguage(req.Kind, req.Language, req.Code, req.Schema)
 	comp, err := m.script.Compile(ctx, script.Source{
@@ -1291,29 +1585,217 @@ func (m *Manager) DryRunScript(ctx context.Context, req DryRunRequest) (DryRunRe
 	}, nil
 }
 
+type hl7DataTypeProps struct {
+	ConvertLineBreaks *bool  `json:"convert_line_breaks"`
+	SegmentDelimiter  string `json:"segment_delimiter"`
+	MaxSizeBytes      int    `json:"max_size_bytes"`
+	MaxSegments       int    `json:"max_segments"`
+}
+
+type xmlDataTypeProps struct {
+	StripNamespaces bool `json:"strip_namespaces"`
+	MaxSizeBytes    int  `json:"max_size_bytes"`
+	MaxDepth        int  `json:"max_depth"`
+}
+
+type jsonDataTypeProps struct {
+	MaxSizeBytes int  `json:"max_size_bytes"`
+	MaxDepth     int  `json:"max_depth"`
+	PrettyPrint  bool `json:"pretty_print"`
+}
+
+type fhirDataTypeProps struct {
+	FHIRVersion       string `json:"fhir_version"`
+	WireFormat        string `json:"wire_format"`
+	ValidateStructure bool   `json:"validate_structure"`
+	MaxSizeBytes      int    `json:"max_size_bytes"`
+	MaxDepth          int    `json:"max_depth"`
+}
+
+type dicomDataTypeProps struct {
+	StrictVR            *bool  `json:"strict_vr"`
+	TransferSyntaxUID   string `json:"transfer_syntax_uid"`
+	InlineLimitBytes    int    `json:"inline_limit_bytes"`
+	MaxInlineValueBytes int    `json:"max_inline_value_bytes"`
+	StripPrivateTags    bool   `json:"strip_private_tags"`
+}
+
+type rawDataTypeProps struct {
+	MaxSizeBytes int `json:"max_size_bytes"`
+}
+
+func decodeSegmentDelimiter(s string) string {
+	switch s {
+	case "", `\r`, "\r":
+		return "\r"
+	case `\n`, "\n":
+		return "\n"
+	case `\r\n`, "\r\n":
+		return "\r\n"
+	default:
+		return s
+	}
+}
+
 func parsePayload(dataType string, raw []byte) (datatype.Document, error) {
+	return parsePayloadWithProps(dataType, raw, nil)
+}
+
+func parsePayloadWithProps(dataType string, raw []byte, rawProps json.RawMessage) (datatype.Document, error) {
 	switch datatype.NormalizeType(dataType) {
 	case datatype.TypeHL7v2, "":
-		msg, err := hl7v2.Parse(raw, hl7v2.ParseOptions{})
+		var p hl7DataTypeProps
+		if len(rawProps) > 0 {
+			_ = json.Unmarshal(rawProps, &p)
+		}
+		strict := p.ConvertLineBreaks != nil && !*p.ConvertLineBreaks && bytes.IndexByte(raw, '\n') >= 0
+		msg, err := hl7v2.Parse(raw, hl7v2.ParseOptions{
+			MaxSize:     p.MaxSizeBytes,
+			MaxSegments: p.MaxSegments,
+			Strict:      strict,
+		})
 		if err != nil {
 			return nil, err
 		}
 		return msg.AsDocument(), nil
 	case datatype.TypeJSON:
-		return jdoc.Parse(raw, datatype.ParseOptions{})
-	case datatype.TypeXML:
-		return xml.Parse(raw, datatype.ParseOptions{})
-	case datatype.TypeFHIR:
-		return fhirdoc.Parse(raw, fhirdoc.ParseOptions{})
-	case datatype.TypeDICOM:
-		if len(raw) >= 132 && string(raw[128:132]) == "DICM" {
-			doc, _, err := dicomdt.ParsePart10(context.Background(), bytes.NewReader(raw), nil, dicomdt.Part10Options{})
-			return doc, err
+		var p jsonDataTypeProps
+		if len(rawProps) > 0 {
+			_ = json.Unmarshal(rawProps, &p)
 		}
-		return dicomdt.ParseJSON(raw)
+		return jdoc.Parse(raw, datatype.ParseOptions{
+			MaxSize:  p.MaxSizeBytes,
+			MaxDepth: p.MaxDepth,
+		})
+	case datatype.TypeXML:
+		var p xmlDataTypeProps
+		if len(rawProps) > 0 {
+			_ = json.Unmarshal(rawProps, &p)
+		}
+		return xml.Parse(raw, datatype.ParseOptions{
+			MaxSize:         p.MaxSizeBytes,
+			MaxDepth:        p.MaxDepth,
+			StripNamespaces: p.StripNamespaces,
+		})
+	case datatype.TypeFHIR:
+		var p fhirDataTypeProps
+		if len(rawProps) > 0 {
+			_ = json.Unmarshal(rawProps, &p)
+		}
+		ver := fhirdoc.Version(strings.TrimSpace(p.FHIRVersion))
+		wf := strings.ToLower(strings.TrimSpace(p.WireFormat))
+		isXML := wf == "xml" || (wf == "" && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("<")))
+		var (
+			doc *fhirdoc.Document
+			err error
+		)
+		if isXML {
+			doc, err = fhirdoc.FromXML(raw, ver)
+		} else {
+			doc, err = fhirdoc.Parse(raw, fhirdoc.ParseOptions{
+				Version:  ver,
+				MaxSize:  p.MaxSizeBytes,
+				MaxDepth: p.MaxDepth,
+			})
+		}
+		if err != nil {
+			return nil, err
+		}
+		if p.ValidateStructure {
+			oo := doc.Validate()
+			for _, iss := range oo.Issue {
+				if iss.Severity == "fatal" || iss.Severity == "error" {
+					return nil, fmt.Errorf("fhir validation failed: %s", iss.Diagnostics)
+				}
+			}
+		}
+		return doc, nil
+	case datatype.TypeDICOM:
+		var p dicomDataTypeProps
+		if len(rawProps) > 0 {
+			_ = json.Unmarshal(rawProps, &p)
+		}
+		var (
+			doc *dicomdt.Document
+			err error
+		)
+		if len(raw) >= 132 && string(raw[128:132]) == "DICM" {
+			doc, _, err = dicomdt.ParsePart10(context.Background(), bytes.NewReader(raw), nil, dicomdt.Part10Options{
+				InlineLimit:         p.InlineLimitBytes,
+				MaxInlineValueBytes: p.MaxInlineValueBytes,
+			})
+		} else {
+			doc, err = dicomdt.ParseJSON(raw)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if p.StrictVR != nil {
+			doc.Strict = *p.StrictVR
+		}
+		if strings.TrimSpace(p.TransferSyntaxUID) != "" {
+			doc.TransferSyntaxUID = strings.TrimSpace(p.TransferSyntaxUID)
+		}
+		if p.StripPrivateTags {
+			doc.RemovePrivate(nil)
+		}
+		return doc, nil
 	default:
-		return datatype.NewRaw(raw), nil
+		var p rawDataTypeProps
+		if len(rawProps) > 0 {
+			_ = json.Unmarshal(rawProps, &p)
+		}
+		return datatype.RawType{}.Parse(raw, datatype.ParseOptions{MaxSize: p.MaxSizeBytes})
 	}
+}
+
+func serializeDocumentWithProps(doc datatype.Document, dataType string, rawProps json.RawMessage) ([]byte, error) {
+	if len(rawProps) > 0 {
+		switch datatype.NormalizeType(dataType) {
+		case datatype.TypeHL7v2, "":
+			var p hl7DataTypeProps
+			if json.Unmarshal(rawProps, &p) == nil && p.SegmentDelimiter != "" {
+				if u, ok := doc.(interface{ Unwrap() *hl7v2.Message }); ok && u.Unwrap() != nil {
+					return u.Unwrap().SerializeWithOptions(hl7v2.SerializeOptions{
+						Terminator: decodeSegmentDelimiter(p.SegmentDelimiter),
+					}), nil
+				}
+			}
+		case datatype.TypeXML:
+			var p xmlDataTypeProps
+			if json.Unmarshal(rawProps, &p) == nil && p.StripNamespaces {
+				if d, ok := doc.(*xml.Document); ok {
+					cloned := d.Clone().(*xml.Document)
+					cloned.StripNamespaces()
+					return cloned.Serialize()
+				}
+			}
+		case datatype.TypeJSON:
+			var p jsonDataTypeProps
+			if json.Unmarshal(rawProps, &p) == nil && p.PrettyPrint {
+				if d, ok := doc.(*jdoc.Document); ok {
+					return d.SerializeIndent("  ")
+				}
+			}
+		case datatype.TypeFHIR:
+			var p fhirDataTypeProps
+			if json.Unmarshal(rawProps, &p) == nil && strings.EqualFold(strings.TrimSpace(p.WireFormat), "xml") {
+				if d, ok := doc.(*fhirdoc.Document); ok {
+					return fhirdoc.ToXML(d)
+				}
+			}
+		case datatype.TypeDICOM:
+			var p dicomDataTypeProps
+			if json.Unmarshal(rawProps, &p) == nil && p.StripPrivateTags {
+				if d, ok := doc.(*dicomdt.Document); ok {
+					cloned := d.Clone().(*dicomdt.Document)
+					cloned.RemovePrivate(nil)
+					return cloned.Serialize()
+				}
+			}
+		}
+	}
+	return doc.Serialize()
 }
 
 func extractNodeMetadata(doc datatype.Document, dataType string, custom map[string][]string) map[string]string {
@@ -1363,9 +1845,14 @@ func cloneAnyMap(m map[string]any) map[string]any {
 	return out
 }
 
+func isDefaultPayloadTemplate(tmpl string) bool {
+	trimmed := strings.TrimSpace(tmpl)
+	return trimmed == "" || trimmed == "${message.toString()}"
+}
+
 func renderConnectorTemplate(tmpl, encoded string, msgID int64, meta map[string]string, flowMap map[string]any) string {
 	r := strings.NewReplacer(
-		"${message.encoded}", encoded,
+		"${message.toString()}", encoded,
 		"${message.id}", fmt.Sprintf("%d", msgID),
 	)
 	s := r.Replace(tmpl)
@@ -1377,6 +1864,149 @@ func renderConnectorTemplate(tmpl, encoded string, msgID int64, meta map[string]
 		s = strings.ReplaceAll(s, "${flow_map."+k+"}", fmt.Sprint(v))
 	}
 	return s
+}
+
+func (m *Manager) awaitOutputNode(ctx context.Context, df *deployedFlow, msgID int64, nodeID string) {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		det, err := m.live.GetMessageDetail(ctx, df.flow.ID, msgID, false)
+		if err == nil {
+			found := false
+			for _, nd := range det.Nodes {
+				if nd.NodeID == nodeID {
+					found = true
+					if nd.Status != livestore.StatusQueued && nd.Status != livestore.StatusReceived {
+						return
+					}
+					break
+				}
+			}
+			if !found {
+				return
+			}
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (m *Manager) buildOutboundHTTPClient(ctx context.Context, df *deployedFlow, nodeID, baseURL string, timeoutMs int, useProxy bool, proxyURL, authType, username, passwordRef, tokenRef, apiKeyHeader string) (*httpx.Client, error) {
+	at := strings.ToLower(strings.TrimSpace(authType))
+	if timeoutMs <= 0 && !useProxy && (at == "" || at == "none") {
+		return df.getOrCreateHTTPClient(nodeID, baseURL, m.httpTransport, m.clk), nil
+	}
+	authCfg := httpx.AuthConfig{Clock: m.clk}
+	switch at {
+	case "basic":
+		pw, err := m.resolveSecretValue(ctx, passwordRef)
+		if err != nil {
+			return nil, err
+		}
+		authCfg.Type = httpx.AuthBasic
+		authCfg.Username = username
+		authCfg.Password = pw
+	case "bearer":
+		tok, err := m.resolveSecretValue(ctx, tokenRef)
+		if err != nil {
+			return nil, err
+		}
+		authCfg.Type = httpx.AuthBearer
+		authCfg.Token = tok
+	case "api_key":
+		tok, err := m.resolveSecretValue(ctx, tokenRef)
+		if err != nil {
+			return nil, err
+		}
+		authCfg.Type = httpx.AuthAPIKey
+		authCfg.In = "header"
+		authCfg.Name = defaultStr(apiKeyHeader, "X-API-Key")
+		authCfg.Token = tok
+	}
+	tr := m.httpTransport
+	if tr == nil && useProxy && strings.TrimSpace(proxyURL) != "" {
+		pu, err := url.Parse(strings.TrimSpace(proxyURL))
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy_url: %w", err)
+		}
+		egress := httpx.EgressPolicy{BaseURL: baseURL, AllowAnyPublic: true}
+		tr = &http.Transport{
+			Proxy:       http.ProxyURL(pu),
+			DialContext: egress.DialContext,
+		}
+	}
+	var timeout time.Duration
+	if timeoutMs > 0 {
+		timeout = time.Duration(timeoutMs) * time.Millisecond
+	}
+	return httpx.NewClient(httpx.ClientOptions{
+		Egress:    httpx.EgressPolicy{BaseURL: baseURL, AllowAnyPublic: true},
+		Auth:      authCfg,
+		Timeout:   timeout,
+		Transport: tr,
+		Clock:     m.clk,
+	}), nil
+}
+
+func parseKVConfig(raw any) map[string]string {
+	out := make(map[string]string)
+	switch v := raw.(type) {
+	case map[string]any:
+		for k, val := range v {
+			ks := strings.TrimSpace(k)
+			if ks != "" {
+				out[ks] = fmt.Sprint(val)
+			}
+		}
+	case string:
+		for _, line := range strings.Split(v, "\n") {
+			line = strings.TrimRight(line, "\r")
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			k, val, ok := strings.Cut(line, ":")
+			if !ok {
+				k, val, ok = strings.Cut(line, "=")
+			}
+			if ok && strings.TrimSpace(k) != "" {
+				out[strings.TrimSpace(k)] = strings.TrimSpace(val)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseIntCSV(raw string) []int {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []int
+	for _, tok := range strings.Split(raw, ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(tok)); err == nil && n > 0 {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func appendQueryParams(rawURL string, params map[string]string) string {
+	if len(params) == 0 {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	for k, v := range params {
+		q.Set(k, v)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func asInt(v any) (int, bool) {

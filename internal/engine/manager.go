@@ -7,11 +7,15 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,11 +26,16 @@ import (
 	jclk "github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/cluster"
 	"github.com/pjlammertyn/joy-connect/internal/connections"
+	dbconn "github.com/pjlammertyn/joy-connect/internal/connector/db"
 	dicomconn "github.com/pjlammertyn/joy-connect/internal/connector/dicom"
+	docconn "github.com/pjlammertyn/joy-connect/internal/connector/document"
 	fhirconn "github.com/pjlammertyn/joy-connect/internal/connector/fhir"
 	fileconn "github.com/pjlammertyn/joy-connect/internal/connector/file"
 	flowconn "github.com/pjlammertyn/joy-connect/internal/connector/flow"
+	httpconn "github.com/pjlammertyn/joy-connect/internal/connector/http"
 	"github.com/pjlammertyn/joy-connect/internal/connector/mllp"
+	scriptconn "github.com/pjlammertyn/joy-connect/internal/connector/script"
+	smtpconn "github.com/pjlammertyn/joy-connect/internal/connector/smtp"
 	dicomnet "github.com/pjlammertyn/joy-connect/internal/dicom"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/flows"
@@ -55,14 +64,15 @@ const (
 
 // FlowRuntimeStatus summarizes live deployment state, stats, and node statuses.
 type FlowRuntimeStatus struct {
-	FlowID    string              `json:"flow_id"`
-	Name      string              `json:"name"`
-	Revision  int                 `json:"revision"`
-	State     FlowState           `json:"state"`
-	LastError string              `json:"last_error,omitempty"`
-	StartedAt int64               `json:"started_at_ns,omitempty"`
-	Stats     livestore.FlowStats `json:"stats"`
-	Nodes     map[string]string   `json:"nodes,omitempty"`
+	FlowID     string              `json:"flow_id"`
+	Name       string              `json:"name"`
+	Revision   int                 `json:"revision"`
+	State      FlowState           `json:"state"`
+	LastError  string              `json:"last_error,omitempty"`
+	DeployedAt int64               `json:"deployed_at_ns,omitempty"`
+	StartedAt  int64               `json:"started_at_ns,omitempty"`
+	Stats      livestore.FlowStats `json:"stats"`
+	Nodes      map[string]string   `json:"nodes,omitempty"`
 }
 
 // MemorySendHook intercepts outbound payloads for `memory` / `noop` connectors or test stubs.
@@ -107,9 +117,10 @@ type Manager struct {
 	live          *livestore.Store
 	db            *sqlite.Store
 	cluster       *cluster.Coordinator
-	vfsReg        *vfs.Registry
-	fileSeen      *fileconn.SeenStore
-	script        *script.Engine
+	vfsReg            *vfs.Registry
+	fileSeen          *fileconn.SeenStore
+	scriptCheckpoints *scriptconn.CheckpointStore
+	script            *script.Engine
 	lookups       *script.LookupStore
 	blobs         *blob.Store
 	connections   *connections.Store
@@ -117,15 +128,17 @@ type Manager struct {
 	flowRouter    *flowconn.Router
 	modReg        *modules.Registry
 	httpTransport http.RoundTripper
+	smtpDialer    func(ctx context.Context, addr string) (net.Conn, error)
 	dicomDial     dicomnet.DialFunc
 	clk           jclk.Clock
 	cwClk         clockwork.Clock
 	reg           *metrics.Registry
 	telemetry     *telemetry.Provider
-	ssePublish    func(event string, payload any)
-	listenFn      func(network, addr string) (net.Listener, error)
-	dialFn        func(ctx context.Context, network, addr string) (net.Conn, error)
-	memSend       MemorySendHook
+	ssePublish     func(event string, payload any)
+	listenFn       func(network, addr string) (net.Listener, error)
+	dialFn         func(ctx context.Context, network, addr string) (net.Conn, error)
+	secretResolver func(ctx context.Context, name string) (string, error)
+	memSend        MemorySendHook
 	drainTimeout  time.Duration
 
 	mu               sync.RWMutex
@@ -154,25 +167,35 @@ type deployedFlow struct {
 	onDeploy    *script.Compiled
 	onUndeploy  *script.Compiled
 	nodeScripts map[string]*nodeCompiledScripts
+	edgeScripts map[string]*edgeCompiledScripts
+	edgeMeta    map[string]flows.Edge
 
 	adj      map[string][]string
 	nodeByID map[string]flows.Node
 	inputs   []flows.Node
 	outputs  []flows.Node
 
-	listeners   []*mllp.Listener
+	listeners     []*mllp.Listener
+	listenersByID map[string]*mllp.Listener
+	httpServers   []*http.Server
 	senders     map[string]*mllp.Sender
 	filePollers []*fileconn.Poller
 	fileWriters map[string]*fileconn.Writer
+	dbPollers   []*dbconn.Poller
+	dbWriters   map[string]*dbconn.Writer
+	docWriters  map[string]*docconn.Writer
+	smtpSenders map[string]*smtpconn.Sender
 	httpClients map[string]*httpx.Client
 	vfsClosers  []vfs.FS
 	wakeCh      map[string]chan struct{}
 
-	mu        sync.RWMutex
-	state     FlowState
-	paused    atomic.Bool
-	lastErr   string
-	startedAt int64
+	mu              sync.RWMutex
+	state           FlowState
+	paused          atomic.Bool
+	lastStatusPubNs atomic.Int64
+	lastErr         string
+	deployedAt int64
+	startedAt  int64
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 
@@ -237,8 +260,10 @@ func NewManager(opts Options) (*Manager, error) {
 		vfsReg = vfs.NewRegistry(nil)
 	}
 	var fileSeen *fileconn.SeenStore
+	var scriptCheckpoints *scriptconn.CheckpointStore
 	if opts.DB != nil {
 		fileSeen, _ = fileconn.NewSeenStore(opts.DB)
+		scriptCheckpoints, _ = scriptconn.NewCheckpointStore(opts.DB, clk)
 	}
 
 	debugMax := opts.DebugMaxSessions
@@ -255,9 +280,10 @@ func NewManager(opts Options) (*Manager, error) {
 		live:             opts.Live,
 		db:               opts.DB,
 		cluster:          opts.Cluster,
-		vfsReg:           vfsReg,
-		fileSeen:         fileSeen,
-		script:           scr,
+		vfsReg:            vfsReg,
+		fileSeen:          fileSeen,
+		scriptCheckpoints: scriptCheckpoints,
+		script:            scr,
 		lookups:          lookups,
 		blobs:            opts.Blobs,
 		connections:      opts.Connections,
@@ -265,6 +291,7 @@ func NewManager(opts Options) (*Manager, error) {
 		flowRouter:       opts.FlowRouter,
 		modReg:           modReg,
 		httpTransport:    opts.HTTPTransport,
+		smtpDialer:       opts.SMTPDialer,
 		dicomDial:        opts.DICOMDial,
 		clk:              clk,
 		cwClk:            clockwork.NewRealClock(),
@@ -273,6 +300,7 @@ func NewManager(opts Options) (*Manager, error) {
 		ssePublish:       opts.SSEPublish,
 		listenFn:         listenFn,
 		dialFn:           dialFn,
+		secretResolver:   opts.SecretResolver,
 		memSend:          opts.MemorySend,
 		drainTimeout:     drainTimeout,
 		deployed:         make(map[string]*deployedFlow),
@@ -359,23 +387,57 @@ func (m *Manager) ReloadLookups(ctx context.Context) error {
 	return nil
 }
 
-// DeployFlow compiles scripts/libraries, builds routing tables, and registers the flow cleanly.
-func (m *Manager) DeployFlow(ctx context.Context, flowID string) (FlowRuntimeStatus, error) {
+// publishedLibraries merges embedded std.* packs, legacy livestore published
+// libraries, and published versions from library.Store (newest version wins).
+func (m *Manager) publishedLibraries(ctx context.Context) (map[string]script.LibrarySource, error) {
+	libs := make(map[string]script.LibrarySource)
+	for _, p := range library.StdPacks() {
+		libs[p.Name] = script.LibrarySource{Name: p.Name, Version: p.Version, Code: p.Code}
+	}
+	if m.live != nil {
+		if legacy, err := m.live.PublishedLibrarySources(ctx); err == nil {
+			for name, src := range legacy {
+				libs[name] = src
+			}
+		}
+	}
+	if m.libraries != nil {
+		items, err := m.libraries.List(ctx, "", false)
+		if err != nil {
+			return libs, err
+		}
+		seen := make(map[string]bool)
+		for _, item := range items {
+			if item.ReadOnly || seen[item.Name] {
+				continue
+			}
+			seen[item.Name] = true
+			libs[item.Name] = script.LibrarySource{
+				Name:    item.Name,
+				Version: item.Version,
+				Code:    item.Code,
+			}
+		}
+	}
+	return libs, nil
+}
+
+func (m *Manager) deployCompiled(ctx context.Context, flowID string) (*deployedFlow, flows.Flow, error) {
 	fl, err := m.flows.Get(ctx, flowID)
 	if err != nil {
-		return FlowRuntimeStatus{}, err
+		return nil, flows.Flow{}, err
 	}
 	if err := m.ReloadLookups(ctx); err != nil {
-		return FlowRuntimeStatus{}, err
+		return nil, flows.Flow{}, err
 	}
-	libs, err := m.live.PublishedLibrarySources(ctx)
+	libs, err := m.publishedLibraries(ctx)
 	if err != nil {
-		return FlowRuntimeStatus{}, err
+		return nil, flows.Flow{}, err
 	}
 
 	df, err := m.compileFlow(ctx, &fl, libs)
 	if err != nil {
-		return FlowRuntimeStatus{}, err
+		return nil, flows.Flow{}, err
 	}
 
 	m.mu.Lock()
@@ -401,11 +463,28 @@ func (m *Manager) DeployFlow(ctx context.Context, flowID string) (FlowRuntimeSta
 			DisableGlobalMap: disableGM,
 		}); err != nil {
 			df.setState(StateStopped, err.Error())
-			return df.status(ctx), errs.Wrap(errs.KindValidation, "deploy_script_failed", "on_deploy script failed", err)
+			return df, fl, errs.Wrap(errs.KindValidation, "deploy_script_failed", "on_deploy script failed", err)
 		}
 	}
 
 	m.publish("flow.deployed", map[string]any{"flow_id": fl.ID, "revision": fl.Revision})
+	return df, fl, nil
+}
+
+// DeployFlow compiles scripts/libraries, builds routing tables, and registers the flow cleanly.
+// Flows with initial_state "started" (the default) are started automatically after deployment.
+func (m *Manager) DeployFlow(ctx context.Context, flowID string) (FlowRuntimeStatus, error) {
+	df, fl, err := m.deployCompiled(ctx, flowID)
+	if err != nil {
+		if df != nil {
+			return df.status(ctx), err
+		}
+		return FlowRuntimeStatus{}, err
+	}
+	if fl.Definition.EffectiveInitialState() == flows.InitialStateStarted {
+		return m.StartFlow(ctx, flowID)
+	}
+	m.publishFlowStatus(ctx, df, true)
 	return df.status(ctx), nil
 }
 
@@ -434,12 +513,14 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 	m.mu.RUnlock()
 
 	if df == nil {
-		if _, err := m.DeployFlow(ctx, flowID); err != nil {
+		var err error
+		df, _, err = m.deployCompiled(ctx, flowID)
+		if err != nil {
+			if df != nil {
+				return df.status(ctx), err
+			}
 			return FlowRuntimeStatus{}, err
 		}
-		m.mu.RLock()
-		df = m.deployed[flowID]
-		m.mu.RUnlock()
 	}
 
 	df.mu.Lock()
@@ -473,8 +554,23 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 		}
 	}
 
-	// Build and bind input listeners
+	// Build and bind input listeners before starting pollers so local loopback
+	// sources never emit into an unbound listener during startup.
 	for _, inNode := range df.inputs {
+		if isPollerInputType(inNode.Type) {
+			continue
+		}
+		if err := m.startInputNode(runCtx, df, inNode); err != nil {
+			cancel()
+			_ = m.stopDeployed(ctx, df)
+			df.setState(StateStopped, err.Error())
+			return df.status(ctx), err
+		}
+	}
+	for _, inNode := range df.inputs {
+		if !isPollerInputType(inNode.Type) {
+			continue
+		}
 		if err := m.startInputNode(runCtx, df, inNode); err != nil {
 			cancel()
 			_ = m.stopDeployed(ctx, df)
@@ -507,6 +603,7 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 
 	df.wakeAll()
 	m.publish("flow.started", map[string]any{"flow_id": flowID})
+	m.publishFlowStatus(ctx, df, true)
 	return df.status(ctx), nil
 }
 
@@ -520,6 +617,7 @@ func (m *Manager) StopFlow(ctx context.Context, flowID string) (FlowRuntimeStatu
 	}
 	err := m.stopDeployed(ctx, df)
 	m.publish("flow.stopped", map[string]any{"flow_id": flowID})
+	m.publishFlowStatus(ctx, df, true)
 	return df.status(ctx), err
 }
 
@@ -538,7 +636,16 @@ func (m *Manager) PauseFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 	}
 	df.mu.Unlock()
 	m.publish("flow.paused", map[string]any{"flow_id": flowID})
+	m.publishFlowStatus(ctx, df, true)
 	return df.status(ctx), nil
+}
+
+// IsDeployed reports whether flowID currently has a compiled runtime registered in the Manager.
+func (m *Manager) IsDeployed(flowID string) bool {
+	m.mu.RLock()
+	_, ok := m.deployed[flowID]
+	m.mu.RUnlock()
+	return ok
 }
 
 // Status returns runtime state and live statistics for flowID.
@@ -598,8 +705,11 @@ func (m *Manager) stopDeployed(ctx context.Context, df *deployedFlow) error {
 	df.state = StateStopping
 	cancel := df.cancel
 	listeners := append([]*mllp.Listener(nil), df.listeners...)
+	httpServers := append([]*http.Server(nil), df.httpServers...)
 	senders := df.senders
 	pollers := append([]*fileconn.Poller(nil), df.filePollers...)
+	dbPollers := append([]*dbconn.Poller(nil), df.dbPollers...)
+	dbWriters := df.dbWriters
 	vfsClosers := append([]vfs.FS(nil), df.vfsClosers...)
 	httpClients := df.httpClients
 	df.mu.Unlock()
@@ -614,8 +724,14 @@ func (m *Manager) stopDeployed(ctx context.Context, df *deployedFlow) error {
 	for _, ln := range listeners {
 		_ = ln.Stop(stopCtx)
 	}
+	for _, srv := range httpServers {
+		_ = srv.Shutdown(stopCtx)
+	}
 	for _, p := range pollers {
 		p.Stop()
+	}
+	for _, dp := range dbPollers {
+		dp.Stop()
 	}
 	if cancel != nil {
 		cancel()
@@ -624,6 +740,12 @@ func (m *Manager) stopDeployed(ctx context.Context, df *deployedFlow) error {
 		_ = snd.Close()
 	}
 	df.wg.Wait()
+	for _, dp := range dbPollers {
+		_ = dp.Close()
+	}
+	for _, dw := range dbWriters {
+		_ = dw.Close()
+	}
 	for _, fsH := range vfsClosers {
 		_ = fsH.Close()
 	}
@@ -635,9 +757,15 @@ func (m *Manager) stopDeployed(ctx context.Context, df *deployedFlow) error {
 
 	df.mu.Lock()
 	df.listeners = nil
+	df.listenersByID = make(map[string]*mllp.Listener)
+	df.httpServers = nil
 	df.senders = make(map[string]*mllp.Sender)
 	df.filePollers = nil
 	df.fileWriters = make(map[string]*fileconn.Writer)
+	df.dbPollers = nil
+	df.dbWriters = make(map[string]*dbconn.Writer)
+	df.docWriters = make(map[string]*docconn.Writer)
+	df.smtpSenders = make(map[string]*smtpconn.Sender)
 	df.httpClients = make(map[string]*httpx.Client)
 	df.vfsClosers = nil
 	df.state = StateStopped
@@ -695,13 +823,14 @@ func (df *deployedFlow) setState(st FlowState, errMsg string) {
 func (df *deployedFlow) status(ctx context.Context) FlowRuntimeStatus {
 	df.mu.RLock()
 	st := FlowRuntimeStatus{
-		FlowID:    df.flow.ID,
-		Name:      df.flow.Name,
-		Revision:  df.flow.Revision,
-		State:     df.state,
-		LastError: df.lastErr,
-		StartedAt: df.startedAt,
-		Nodes:     make(map[string]string),
+		FlowID:     df.flow.ID,
+		Name:       df.flow.Name,
+		Revision:   df.flow.Revision,
+		State:      df.state,
+		LastError:  df.lastErr,
+		DeployedAt: df.deployedAt,
+		StartedAt:  df.startedAt,
+		Nodes:      make(map[string]string),
 	}
 	for id, snd := range df.senders {
 		h := snd.Health()
@@ -713,8 +842,17 @@ func (df *deployedFlow) status(ctx context.Context) FlowRuntimeStatus {
 			st.Nodes[id] = "IDLE"
 		}
 	}
-	for _, ln := range df.listeners {
-		_ = ln.Health()
+	for id, ln := range df.listenersByID {
+		h := ln.Health()
+		if !h.Listening && h.LastError != "" {
+			st.Nodes[id] = "DEGRADED"
+		} else if h.Listening && h.OpenConns > 0 {
+			st.Nodes[id] = "CONNECTED"
+		} else if h.Listening {
+			st.Nodes[id] = "LISTENING"
+		} else {
+			st.Nodes[id] = "IDLE"
+		}
 	}
 	df.mu.RUnlock()
 	st.Stats, _ = df.mgr.live.GetFlowStats(ctx, df.flow.ID)
@@ -734,6 +872,27 @@ func (m *Manager) publish(event string, payload any) {
 	if m.ssePublish != nil {
 		m.ssePublish(event, payload)
 	}
+}
+
+const flowStatusThrottleNs = int64(250 * time.Millisecond)
+
+func (m *Manager) publishFlowStatus(ctx context.Context, df *deployedFlow, force bool) {
+	if m.ssePublish == nil || df == nil {
+		return
+	}
+	now := m.clk.Now().UnixNano()
+	if force {
+		df.lastStatusPubNs.Store(now)
+	} else {
+		last := df.lastStatusPubNs.Load()
+		if now-last < flowStatusThrottleNs {
+			return
+		}
+		if !df.lastStatusPubNs.CompareAndSwap(last, now) {
+			return
+		}
+	}
+	m.publish("flow.status", df.status(ctx))
 }
 
 func (m *Manager) getFlowGlobalMap(flowID string) *script.SharedMap {
@@ -800,14 +959,21 @@ func (m *Manager) compileFlow(ctx context.Context, fl *flows.Flow, libs map[stri
 		onDeploy:    onDep,
 		onUndeploy:  onUndep,
 		nodeScripts: make(map[string]*nodeCompiledScripts),
+		edgeScripts: make(map[string]*edgeCompiledScripts),
+		edgeMeta:    make(map[string]flows.Edge),
 		adj:         make(map[string][]string),
 		nodeByID:    make(map[string]flows.Node),
-		senders:     make(map[string]*mllp.Sender),
-		fileWriters: make(map[string]*fileconn.Writer),
-		httpClients: make(map[string]*httpx.Client),
-		wakeCh:      make(map[string]chan struct{}),
-		state:       StateStopped,
-		waiters:     make(map[int64]chan completionNotice),
+		senders:       make(map[string]*mllp.Sender),
+		listenersByID: make(map[string]*mllp.Listener),
+		fileWriters:   make(map[string]*fileconn.Writer),
+		dbWriters:     make(map[string]*dbconn.Writer),
+		docWriters:    make(map[string]*docconn.Writer),
+		smtpSenders:   make(map[string]*smtpconn.Sender),
+		httpClients:   make(map[string]*httpx.Client),
+		wakeCh:        make(map[string]chan struct{}),
+		state:         StateStopped,
+		deployedAt:    m.clk.Now().UnixNano(),
+		waiters:       make(map[int64]chan completionNotice),
 	}
 
 	for _, n := range def.Nodes {
@@ -844,12 +1010,98 @@ func (m *Manager) compileFlow(ctx context.Context, fl *flows.Flow, libs map[stri
 		}
 		if _, ok1 := df.nodeByID[e.From]; ok1 {
 			if _, ok2 := df.nodeByID[e.To]; ok2 {
+				key := edgeScriptKey(e.From, e.To)
 				df.adj[e.From] = append(df.adj[e.From], e.To)
+				df.edgeMeta[key] = e
+				es := &edgeCompiledScripts{}
+				if activeFilters := e.ActiveFilters(); len(activeFilters) > 0 {
+					for idx, st := range activeFilters {
+						sp := st.ToScriptSpec()
+						stepName := e.From + "->" + e.To + fmt.Sprintf(".filter[%d]", idx)
+						if st.Name != "" {
+							stepName = e.From + "->" + e.To + ".filter:" + st.Name
+						}
+						comp, err := compileOne(stepName, script.KindFilter, &sp)
+						if err != nil {
+							df.closeScripts()
+							return nil, errs.Wrap(errs.KindValidation, "compile_edge_filter", fmt.Sprintf("edge %q->%q filter step %d compile error", e.From, e.To, idx+1), err)
+						}
+						if comp != nil {
+							op := strings.ToUpper(strings.TrimSpace(st.Operator))
+							if op == "" {
+								op = "AND"
+							}
+							es.filters = append(es.filters, compiledFilterStep{
+								name:     st.Name,
+								operator: op,
+								script:   comp,
+							})
+						}
+					}
+				}
+				if activeXforms := e.ActiveTransformers(); len(activeXforms) > 0 {
+					for idx, st := range activeXforms {
+						sp := st.ToScriptSpec()
+						stepName := e.From + "->" + e.To + fmt.Sprintf(".transformer[%d]", idx)
+						if st.Name != "" {
+							stepName = e.From + "->" + e.To + ".transformer:" + st.Name
+						}
+						comp, err := compileOne(stepName, script.KindTransformer, &sp)
+						if err != nil {
+							df.closeScripts()
+							return nil, errs.Wrap(errs.KindValidation, "compile_edge_transformer", fmt.Sprintf("edge %q->%q transformer step %d compile error", e.From, e.To, idx+1), err)
+						}
+						if comp != nil {
+							es.transformers = append(es.transformers, compiledTransformerStep{
+								name:   st.Name,
+								script: comp,
+							})
+						}
+					}
+				}
+				if len(es.filters) > 0 || len(es.transformers) > 0 {
+					df.edgeScripts[key] = es
+				}
 			}
+		}
+	}
+	for from, targets := range df.adj {
+		if len(targets) > 1 {
+			slices.SortStableFunc(targets, func(a, b string) int {
+				pa := df.edgeMeta[edgeScriptKey(from, a)].Priority
+				pb := df.edgeMeta[edgeScriptKey(from, b)].Priority
+				if pa < pb {
+					return -1
+				}
+				if pa > pb {
+					return 1
+				}
+				return 0
+			})
 		}
 	}
 
 	return df, nil
+}
+
+func edgeScriptKey(from, to string) string {
+	return from + "\x00" + to
+}
+
+type compiledFilterStep struct {
+	name     string
+	operator string // "AND" (default) | "OR"
+	script   *script.Compiled
+}
+
+type compiledTransformerStep struct {
+	name   string
+	script *script.Compiled
+}
+
+type edgeCompiledScripts struct {
+	filters      []compiledFilterStep
+	transformers []compiledTransformerStep
 }
 
 func (df *deployedFlow) closeScripts() {
@@ -865,25 +1117,288 @@ func (df *deployedFlow) closeScripts() {
 			}
 		}
 	}
+	for _, es := range df.edgeScripts {
+		for _, fs := range es.filters {
+			if fs.script != nil {
+				fs.script.Close()
+			}
+		}
+		for _, ts := range es.transformers {
+			if ts.script != nil {
+				ts.script.Close()
+			}
+		}
+	}
+}
+
+type mllpServerTLSProps struct {
+	Enabled      *bool  `json:"enabled,omitempty"`
+	CertRef      string `json:"cert_ref,omitempty"`
+	KeyRef       string `json:"key_ref,omitempty"`
+	CertFile     string `json:"cert_file,omitempty"`
+	KeyFile      string `json:"key_file,omitempty"`
+	MinVersion   string `json:"min_version,omitempty"`
+	MaxVersion   string `json:"max_version,omitempty"`
+	ClientAuth   string `json:"client_auth,omitempty"`
+	ClientCARef  string `json:"client_ca_ref,omitempty"`
+	ClientCAFile string `json:"client_ca_file,omitempty"`
+	AllowPeers   any    `json:"allow_peers,omitempty"`
+}
+
+type mllpClientTLSProps struct {
+	Enabled            *bool  `json:"enabled,omitempty"`
+	CARef              string `json:"ca_ref,omitempty"`
+	CAFile             string `json:"ca_file,omitempty"`
+	ServerName         string `json:"server_name,omitempty"`
+	MTLSEnabled        *bool  `json:"mtls_enabled,omitempty"`
+	ClientCertRef      string `json:"client_cert_ref,omitempty"`
+	ClientKeyRef       string `json:"client_key_ref,omitempty"`
+	ClientCertFile     string `json:"client_cert_file,omitempty"`
+	ClientKeyFile      string `json:"client_key_file,omitempty"`
+	MinVersion         string `json:"min_version,omitempty"`
+	MaxVersion         string `json:"max_version,omitempty"`
+	PinSHA256          any    `json:"pin_sha256,omitempty"`
+	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty"`
+	IUnderstand        bool   `json:"i_understand,omitempty"`
 }
 
 type mllpInputProps struct {
-	ListenAddress  string   `json:"listen_address"`
-	Port           int      `json:"port"`
-	MaxConnections int      `json:"max_connections"`
-	MaxMessageSize int      `json:"max_message_size"`
-	ACKPolicy      string   `json:"ack_policy"`
-	ACKMode        string   `json:"ack_mode"`
-	ACKErrorDetail bool     `json:"ack_error_detail"`
-	AllowedCIDRs   []string `json:"allowed_cidrs"`
+	ListenAddress    string              `json:"listen_address"`
+	Port             int                 `json:"port"`
+	MaxConnections   int                 `json:"max_connections"`
+	MaxConnsPerIP    int                 `json:"max_conns_per_ip"`
+	MaxMessageSize   int                 `json:"max_message_size"`
+	IdleTimeoutMs    int                 `json:"idle_timeout_ms"`
+	ReceiveTimeoutMs int                 `json:"receive_timeout_ms"`
+	WriteTimeoutMs   int                 `json:"write_timeout_ms"`
+	ExpectACK        *bool               `json:"expect_ack"`
+	ACKPolicy        string              `json:"ack_policy"`
+	ACKMode          string              `json:"ack_mode"`
+	NAKOnError       string              `json:"nak_on_error"`
+	ACKErrorDetail   bool                `json:"ack_error_detail"`
+	AllowedCIDRs     []string            `json:"allowed_cidrs"`
+	TLS              *mllpServerTLSProps `json:"tls,omitempty"`
 }
 
 type mllpOutputProps struct {
-	Host            string `json:"host"`
-	Port            int    `json:"port"`
-	ConnectTimeout  int    `json:"connect_timeout_ms"`
-	ResponseTimeout int    `json:"response_timeout_ms"`
-	ExpectACK       *bool  `json:"expect_ack"`
+	Host            string              `json:"host"`
+	Port            int                 `json:"port"`
+	MaxMessageSize  int                 `json:"max_message_size"`
+	KeepConnection  *bool               `json:"keep_connection"`
+	IdleCloseMs     int                 `json:"idle_close_ms"`
+	ConnectTimeout  int                 `json:"connect_timeout_ms"`
+	WriteTimeoutMs  int                 `json:"write_timeout_ms"`
+	ResponseTimeout int                 `json:"response_timeout_ms"`
+	ExpectACK       *bool               `json:"expect_ack"`
+	ACKCorrelation  string              `json:"ack_correlation"`
+	OnAE            string              `json:"on_ae"`
+	OnAR            string              `json:"on_ar"`
+	OnGarbageACK    string              `json:"on_garbage_ack"`
+	TLS             *mllpClientTLSProps `json:"tls,omitempty"`
+}
+
+func (m *Manager) resolveTLSRef(ctx context.Context, raw string) ([]byte, string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, "", nil
+	}
+	var secretName string
+	switch {
+	case len(s) > 9 && strings.HasPrefix(s, "${secret:") && strings.HasSuffix(s, "}"):
+		secretName = strings.TrimSpace(s[9 : len(s)-1])
+	case len(s) > 7 && strings.HasPrefix(s, "secret:"):
+		secretName = strings.TrimSpace(s[7:])
+	}
+	if secretName != "" {
+		if m.secretResolver == nil {
+			return nil, "", fmt.Errorf("secret resolver not configured for %q", s)
+		}
+		val, err := m.secretResolver(ctx, secretName)
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve secret %q: %w", secretName, err)
+		}
+		return []byte(val), "", nil
+	}
+	if strings.Contains(s, "-----BEGIN ") {
+		return []byte(s), "", nil
+	}
+	return nil, s, nil
+}
+
+func parseAllowPeers(raw any) ([]mllp.PeerMatcher, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return nil, nil
+		}
+		var out []mllp.PeerMatcher
+		for _, tok := range strings.Split(s, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			key, val, ok := strings.Cut(tok, "=")
+			if !ok {
+				return nil, fmt.Errorf("invalid allow_peers token %q (expected cn=..., san=..., or sha256=...)", tok)
+			}
+			val = strings.TrimSpace(val)
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "cn":
+				out = append(out, mllp.PeerMatcher{CN: val})
+			case "san":
+				out = append(out, mllp.PeerMatcher{SAN: val})
+			case "sha256":
+				out = append(out, mllp.PeerMatcher{SHA256: val})
+			default:
+				return nil, fmt.Errorf("invalid allow_peers matcher key %q (expected cn, san, or sha256)", key)
+			}
+		}
+		return out, nil
+	case []any:
+		var out []mllp.PeerMatcher
+		for i, item := range v {
+			obj, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("invalid allow_peers[%d]: expected object", i)
+			}
+			var pm mllp.PeerMatcher
+			if cn, ok := obj["cn"].(string); ok {
+				pm.CN = strings.TrimSpace(cn)
+			}
+			if san, ok := obj["san"].(string); ok {
+				pm.SAN = strings.TrimSpace(san)
+			}
+			if sha, ok := obj["sha256"].(string); ok {
+				pm.SHA256 = strings.TrimSpace(sha)
+			}
+			if pm.CN == "" && pm.SAN == "" && pm.SHA256 == "" {
+				return nil, fmt.Errorf("invalid allow_peers[%d]: at least one of cn, san, or sha256 is required", i)
+			}
+			out = append(out, pm)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("invalid allow_peers type %T", raw)
+	}
+}
+
+func parsePinSHA256(raw any) []string {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return nil
+		}
+		var out []string
+		for _, tok := range strings.Split(s, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok != "" {
+				out = append(out, tok)
+			}
+		}
+		return out
+	case []any:
+		var out []string
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (m *Manager) buildMLLPServerTLS(ctx context.Context, p *mllpServerTLSProps) (mllp.ServerTLSConfig, error) {
+	if p == nil {
+		return mllp.ServerTLSConfig{}, nil
+	}
+	if p.Enabled != nil && !*p.Enabled {
+		return mllp.ServerTLSConfig{}, nil
+	}
+	if p.Enabled == nil && p.CertRef == "" && p.CertFile == "" && p.KeyRef == "" && p.KeyFile == "" {
+		return mllp.ServerTLSConfig{}, nil
+	}
+	certPEM, certFile, err := m.resolveTLSRef(ctx, defaultStr(p.CertRef, p.CertFile))
+	if err != nil {
+		return mllp.ServerTLSConfig{}, fmt.Errorf("tls.cert_ref: %w", err)
+	}
+	keyPEM, keyFile, err := m.resolveTLSRef(ctx, defaultStr(p.KeyRef, p.KeyFile))
+	if err != nil {
+		return mllp.ServerTLSConfig{}, fmt.Errorf("tls.key_ref: %w", err)
+	}
+	caPEM, caFile, err := m.resolveTLSRef(ctx, defaultStr(p.ClientCARef, p.ClientCAFile))
+	if err != nil {
+		return mllp.ServerTLSConfig{}, fmt.Errorf("tls.client_ca_ref: %w", err)
+	}
+	allowPeers, err := parseAllowPeers(p.AllowPeers)
+	if err != nil {
+		return mllp.ServerTLSConfig{}, fmt.Errorf("tls.allow_peers: %w", err)
+	}
+	return mllp.ServerTLSConfig{
+		Enabled:      true,
+		CertPEM:      certPEM,
+		CertFile:     certFile,
+		KeyPEM:       keyPEM,
+		KeyFile:      keyFile,
+		MinVersion:   p.MinVersion,
+		MaxVersion:   p.MaxVersion,
+		ClientAuth:   mllp.ClientAuthMode(strings.ToLower(strings.TrimSpace(p.ClientAuth))),
+		ClientCAPEM:  caPEM,
+		ClientCAFile: caFile,
+		AllowPeers:   allowPeers,
+	}, nil
+}
+
+func (m *Manager) buildMLLPClientTLS(ctx context.Context, p *mllpClientTLSProps) (mllp.ClientTLSConfig, error) {
+	if p == nil {
+		return mllp.ClientTLSConfig{}, nil
+	}
+	if p.Enabled != nil && !*p.Enabled {
+		return mllp.ClientTLSConfig{}, nil
+	}
+	if p.Enabled == nil && p.CARef == "" && p.CAFile == "" && p.ClientCertRef == "" && p.ClientCertFile == "" {
+		return mllp.ClientTLSConfig{}, nil
+	}
+	caPEM, caFile, err := m.resolveTLSRef(ctx, defaultStr(p.CARef, p.CAFile))
+	if err != nil {
+		return mllp.ClientTLSConfig{}, fmt.Errorf("tls.ca_ref: %w", err)
+	}
+	var cCertPEM, cKeyPEM []byte
+	var cCertFile, cKeyFile string
+	if p.MTLSEnabled == nil || *p.MTLSEnabled {
+		cCertPEM, cCertFile, err = m.resolveTLSRef(ctx, defaultStr(p.ClientCertRef, p.ClientCertFile))
+		if err != nil {
+			return mllp.ClientTLSConfig{}, fmt.Errorf("tls.client_cert_ref: %w", err)
+		}
+		cKeyPEM, cKeyFile, err = m.resolveTLSRef(ctx, defaultStr(p.ClientKeyRef, p.ClientKeyFile))
+		if err != nil {
+			return mllp.ClientTLSConfig{}, fmt.Errorf("tls.client_key_ref: %w", err)
+		}
+	}
+	return mllp.ClientTLSConfig{
+		Enabled:            true,
+		CAPEM:              caPEM,
+		CAFile:             caFile,
+		ServerName:         strings.TrimSpace(p.ServerName),
+		ClientCertPEM:      cCertPEM,
+		ClientCertFile:     cCertFile,
+		ClientKeyPEM:       cKeyPEM,
+		ClientKeyFile:      cKeyFile,
+		MinVersion:         p.MinVersion,
+		MaxVersion:         p.MaxVersion,
+		PinSHA256:          parsePinSHA256(p.PinSHA256),
+		InsecureSkipVerify: p.InsecureSkipVerify,
+		IUnderstand:        p.IUnderstand,
+	}, nil
 }
 
 func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flows.Node) error {
@@ -979,6 +1494,114 @@ func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flo
 			poller.Start(runCtx)
 		}
 		return nil
+	case "db-reader":
+		cfg, err := dbconn.ParseReaderConfig(n.Properties)
+		if err != nil {
+			return fmt.Errorf("db-reader %q properties: %w", n.ID, err)
+		}
+		if strings.TrimSpace(cfg.SQL) == "" {
+			return nil // Virtual/unconfigured until SQL is provided
+		}
+		poller, err := dbconn.NewPoller(cfg, dbconn.OpenOptions{
+			Connections:    m.connections,
+			FlowID:         df.flow.ID,
+			SecretResolver: m.secretResolver,
+			Clock:          m.clk,
+		}, func(ctx context.Context, payload []byte, meta map[string]string) error {
+			_, _, enqErr := m.enqueueInbound(ctx, df, n, payload, meta, "ON_RECEIPT_STORED")
+			return enqErr
+		})
+		if err != nil {
+			return fmt.Errorf("db-reader %q: %w", n.ID, err)
+		}
+		df.mu.Lock()
+		df.dbPollers = append(df.dbPollers, poller)
+		df.mu.Unlock()
+		poller.Start(runCtx)
+		return nil
+	case "http-listener":
+		return m.startHTTPListenerNode(runCtx, df, n)
+	case "soap-listener":
+		return m.startSOAPListenerNode(runCtx, df, n)
+	case "script", "script-source":
+		var props struct {
+			IntervalMs        int    `json:"interval_ms"`
+			Code              string `json:"code"`
+			WaitForCompletion *bool  `json:"wait_for_completion"`
+		}
+		if len(n.Properties) > 0 {
+			if err := json.Unmarshal(n.Properties, &props); err != nil {
+				return fmt.Errorf("script-source %q properties: %w", n.ID, err)
+			}
+		}
+		if strings.TrimSpace(props.Code) == "" {
+			return nil // Virtual/unconfigured until script code is provided
+		}
+		interval := time.Duration(props.IntervalMs) * time.Millisecond
+		if interval <= 0 {
+			interval = 60 * time.Second
+		}
+		waitForCompletion := true
+		if props.WaitForCompletion != nil {
+			waitForCompletion = *props.WaitForCompletion
+		}
+		src := scriptconn.NewSource(df.flow.ID, n.ID, m.scriptCheckpoints, m.modReg)
+		df.wg.Add(1)
+		go func() {
+			defer df.wg.Done()
+			for {
+				if runCtx.Err() != nil {
+					return
+				}
+				if df.paused.Load() {
+					t := time.NewTimer(100 * time.Millisecond)
+					select {
+					case <-runCtx.Done():
+						t.Stop()
+						return
+					case <-t.C:
+					}
+					continue
+				}
+				pollRes, _ := src.PollOnceWithMeta(runCtx, props.Code, func(ctx context.Context, em scriptconn.EmittedMessage) error {
+					if waitForCompletion {
+						_, waitCh, enqErr := m.enqueueInbound(ctx, df, n, em.Payload, em.Meta, "AFTER_ALL_DESTINATIONS")
+						if enqErr != nil {
+							return enqErr
+						}
+						if waitCh != nil {
+							t := time.NewTimer(30 * time.Second)
+							select {
+							case <-waitCh:
+								t.Stop()
+							case <-t.C:
+							case <-ctx.Done():
+								t.Stop()
+								return ctx.Err()
+							}
+						}
+						return nil
+					}
+					_, _, enqErr := m.enqueueInbound(ctx, df, n, em.Payload, em.Meta, "ON_RECEIPT_STORED")
+					return enqErr
+				})
+				if runCtx.Err() != nil {
+					return
+				}
+				sleepDur := interval
+				if pollRes.NextInterval > 0 {
+					sleepDur = pollRes.NextInterval
+				}
+				timer := time.NewTimer(sleepDur)
+				select {
+				case <-runCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}()
+		return nil
 	case "mllp":
 	default:
 		return nil // memory/noop input receives via SubmitMessage directly
@@ -992,6 +1615,10 @@ func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flo
 	if props.ListenAddress == "" && props.Port == 0 {
 		return nil // Virtual input driven via SubmitMessage unless address/port given
 	}
+	tlsCfg, err := m.buildMLLPServerTLS(runCtx, props.TLS)
+	if err != nil {
+		return fmt.Errorf("input %q %w", n.ID, err)
+	}
 	addr := net.JoinHostPort(defaultStr(props.ListenAddress, "127.0.0.1"), fmt.Sprintf("%d", props.Port))
 	netLn, err := m.listenFn("tcp", addr)
 	if err != nil {
@@ -1002,17 +1629,29 @@ func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flo
 		FlowID:         df.flow.ID,
 		ConnectorName:  n.ID,
 		MaxConnections: props.MaxConnections,
+		MaxConnsPerIP:  props.MaxConnsPerIP,
 		MaxMessageSize: props.MaxMessageSize,
+		IdleTimeout:    time.Duration(props.IdleTimeoutMs) * time.Millisecond,
+		ReceiveTimeout: time.Duration(props.ReceiveTimeoutMs) * time.Millisecond,
+		WriteTimeout:   time.Duration(props.WriteTimeoutMs) * time.Millisecond,
+		ExpectACK:      props.ExpectACK,
 		ACKMode:        mllp.ACKModePolicy(props.ACKMode),
 		ACKErrorDetail: props.ACKErrorDetail,
 		AllowedCIDRs:   props.AllowedCIDRs,
+		TLS:            tlsCfg,
 		Registry:       m.reg,
 	})
 	if err != nil {
 		_ = netLn.Close()
 		return err
 	}
+	df.mu.Lock()
 	df.listeners = append(df.listeners, mllpLn)
+	if df.listenersByID == nil {
+		df.listenersByID = make(map[string]*mllp.Listener)
+	}
+	df.listenersByID[n.ID] = mllpLn
+	df.mu.Unlock()
 
 	ackPolicy := strings.ToUpper(defaultStr(props.ACKPolicy, "ON_RECEIPT_STORED"))
 	disp := &flowDispatcher{mgr: m, df: df, inputNode: n, ackPolicy: ackPolicy}
@@ -1045,6 +1684,67 @@ func (m *Manager) startOutputNode(runCtx context.Context, df *deployedFlow, n fl
 		df.fileWriters[n.ID] = w
 		df.vfsClosers = append(df.vfsClosers, fsys)
 		df.mu.Unlock()
+	case "db-writer":
+		cfg, err := dbconn.ParseWriterConfig(n.Properties)
+		if err != nil {
+			return fmt.Errorf("db-writer %q properties: %w", n.ID, err)
+		}
+		if strings.TrimSpace(cfg.SQL) != "" {
+			dw, err := dbconn.NewWriter(cfg, dbconn.OpenOptions{
+				Connections:    m.connections,
+				FlowID:         df.flow.ID,
+				SecretResolver: m.secretResolver,
+				Clock:          m.clk,
+			})
+			if err != nil {
+				return fmt.Errorf("db-writer %q: %w", n.ID, err)
+			}
+			df.mu.Lock()
+			df.dbWriters[n.ID] = dw
+			df.mu.Unlock()
+		}
+	case "smtp-sender":
+		cfg, err := smtpconn.ParseConfig(n.Properties)
+		if err != nil {
+			return fmt.Errorf("smtp-sender %q properties: %w", n.ID, err)
+		}
+		if strings.TrimSpace(cfg.Host) != "" || strings.TrimSpace(cfg.ConnectionProfile) != "" {
+			ss, err := smtpconn.NewSender(cfg, smtpconn.SenderOptions{
+				Connections:    m.connections,
+				FlowID:         df.flow.ID,
+				SecretResolver: m.secretResolver,
+				Dialer:         m.smtpDialer,
+				Clock:          m.clk,
+			})
+			if err != nil {
+				return fmt.Errorf("smtp-sender %q: %w", n.ID, err)
+			}
+			df.mu.Lock()
+			df.smtpSenders[n.ID] = ss
+			df.mu.Unlock()
+		}
+	case "document-writer":
+		cfg, err := docconn.ParseConfig(n.Properties)
+		if err != nil {
+			return fmt.Errorf("document-writer %q properties: %w", n.ID, err)
+		}
+		var fsys vfs.FS
+		if cfg.Output == "file" || cfg.Output == "both" {
+			fsys, err = m.vfsReg.Open(runCtx, cfg.VFS)
+			if err != nil {
+				return fmt.Errorf("document-writer %q open vfs: %w", n.ID, err)
+			}
+			df.mu.Lock()
+			df.vfsClosers = append(df.vfsClosers, fsys)
+			df.mu.Unlock()
+		}
+		dw, err := docconn.NewWriter(fsys, m.clk, cfg)
+		if err != nil {
+			return fmt.Errorf("document-writer %q: %w", n.ID, err)
+		}
+		df.mu.Lock()
+		df.docWriters[n.ID] = dw
+		df.mu.Unlock()
 	case "mllp":
 		var props mllpOutputProps
 		if len(n.Properties) > 0 {
@@ -1053,13 +1753,26 @@ func (m *Manager) startOutputNode(runCtx context.Context, df *deployedFlow, n fl
 			}
 		}
 		if props.Host != "" && props.Port > 0 {
+			tlsCfg, err := m.buildMLLPClientTLS(runCtx, props.TLS)
+			if err != nil {
+				return fmt.Errorf("output %q %w", n.ID, err)
+			}
 			snd, err := mllp.NewSender(mllp.SenderConfig{
 				FlowID:          df.flow.ID,
 				ConnectorName:   n.ID,
 				Address:         net.JoinHostPort(props.Host, fmt.Sprintf("%d", props.Port)),
+				MaxMessageSize:  props.MaxMessageSize,
+				KeepConnection:  props.KeepConnection,
+				IdleClose:       time.Duration(props.IdleCloseMs) * time.Millisecond,
 				ConnectTimeout:  time.Duration(props.ConnectTimeout) * time.Millisecond,
+				WriteTimeout:    time.Duration(props.WriteTimeoutMs) * time.Millisecond,
 				ResponseTimeout: time.Duration(props.ResponseTimeout) * time.Millisecond,
 				ExpectACK:       props.ExpectACK,
+				ACKCorrelation:  props.ACKCorrelation,
+				OnAE:            mllp.AckOutcomePolicy(props.OnAE),
+				OnAR:            mllp.AckOutcomePolicy(props.OnAR),
+				OnGarbageACK:    mllp.AckOutcomePolicy(props.OnGarbageACK),
+				TLS:             tlsCfg,
 				DialContext:     m.dialFn,
 				Clock:           m.cwClk,
 				Registry:        m.reg,
@@ -1110,13 +1823,22 @@ func (d *flowDispatcher) Dispatch(ctx context.Context, msg mllp.InboundMessage) 
 	select {
 	case notice := <-waitCh:
 		if notice.err != nil {
-			return mllp.DispatchResult{}, notice.err
+			return mllp.DispatchResult{Accepted: false, ACK: notice.ackBytes}, notice.err
 		}
 		return mllp.DispatchResult{Accepted: notice.accepted, ACK: notice.ackBytes}, nil
 	case <-time.After(timeout):
 		return mllp.DispatchResult{}, errors.New("processing timeout")
 	case <-ctx.Done():
 		return mllp.DispatchResult{}, ctx.Err()
+	}
+}
+
+func isPollerInputType(t string) bool {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "file", "db-reader", "script", "script-source":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1135,4 +1857,259 @@ func effectiveScriptLang(flowLang, specLang string) string {
 		return script.NormalizeLanguage(s)
 	}
 	return script.LangLua
+}
+
+func (m *Manager) loadStdServerTLS(ctx context.Context, p *mllpServerTLSProps) (*tls.Config, error) {
+	if p == nil || (p.Enabled != nil && !*p.Enabled) {
+		return nil, nil
+	}
+	if p.Enabled == nil && p.CertRef == "" && p.CertFile == "" && p.KeyRef == "" && p.KeyFile == "" {
+		return nil, nil
+	}
+	certPEM, certFile, err := m.resolveTLSRef(ctx, defaultStr(p.CertRef, p.CertFile))
+	if err != nil {
+		return nil, fmt.Errorf("tls.cert_ref: %w", err)
+	}
+	keyPEM, keyFile, err := m.resolveTLSRef(ctx, defaultStr(p.KeyRef, p.KeyFile))
+	if err != nil {
+		return nil, fmt.Errorf("tls.key_ref: %w", err)
+	}
+	if len(certPEM) == 0 && certFile != "" {
+		certPEM, err = os.ReadFile(certFile)
+		if err != nil {
+			return nil, fmt.Errorf("read tls.cert_file: %w", err)
+		}
+	}
+	if len(keyPEM) == 0 && keyFile != "" {
+		keyPEM, err = os.ReadFile(keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("read tls.key_file: %w", err)
+		}
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("load server TLS keypair: %w", err)
+	}
+	minVer := uint16(tls.VersionTLS12)
+	if strings.TrimSpace(p.MinVersion) == "1.3" {
+		minVer = tls.VersionTLS13
+	}
+	cfg := &tls.Config{
+		Certificates: []tls.Certificate{pair},
+		MinVersion:   minVer,
+	}
+	switch strings.ToLower(strings.TrimSpace(p.ClientAuth)) {
+	case "request":
+		cfg.ClientAuth = tls.VerifyClientCertIfGiven
+	case "require":
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	if cfg.ClientAuth != tls.NoClientCert {
+		caPEM, caFile, err := m.resolveTLSRef(ctx, defaultStr(p.ClientCARef, p.ClientCAFile))
+		if err != nil {
+			return nil, fmt.Errorf("tls.client_ca_ref: %w", err)
+		}
+		if len(caPEM) == 0 && caFile != "" {
+			caPEM, err = os.ReadFile(caFile)
+			if err != nil {
+				return nil, fmt.Errorf("read tls.client_ca_file: %w", err)
+			}
+		}
+		if len(caPEM) > 0 {
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return nil, errors.New("parse tls.client_ca_ref PEM failed")
+			}
+			cfg.ClientCAs = pool
+		}
+	}
+	return cfg, nil
+}
+
+func (m *Manager) resolveSecretValue(ctx context.Context, raw string) (string, error) {
+	pemBytes, _, err := m.resolveTLSRef(ctx, raw)
+	if err != nil {
+		return "", err
+	}
+	if len(pemBytes) > 0 {
+		return string(pemBytes), nil
+	}
+	return "", nil
+}
+
+func (m *Manager) startHTTPListenerNode(runCtx context.Context, df *deployedFlow, n flows.Node) error {
+	var props struct {
+		ListenAddress        string              `json:"listen_address"`
+		Port                 int                 `json:"port"`
+		BasePath             string              `json:"base_path"`
+		AllowedMethods       string              `json:"allowed_methods"`
+		MaxBodyBytes         int64               `json:"max_body_bytes"`
+		ReceiveTimeoutMs     int                 `json:"receive_timeout_ms"`
+		AuthType             string              `json:"auth_type"`
+		TokenRef             string              `json:"token_ref"`
+		Username             string              `json:"username"`
+		PasswordRef          string              `json:"password_ref"`
+		HMACHeader           string              `json:"hmac_header"`
+		HMACSecretRef        string              `json:"hmac_secret_ref"`
+		RequireHMACTimestamp bool                `json:"require_hmac_timestamp"`
+		ResponseContentType  string              `json:"response_content_type"`
+		ResponseStatusCode   int                 `json:"response_status_code"`
+		TLS                  *mllpServerTLSProps `json:"tls,omitempty"`
+	}
+	if len(n.Properties) > 0 {
+		if err := json.Unmarshal(n.Properties, &props); err != nil {
+			return fmt.Errorf("http-listener %q properties: %w", n.ID, err)
+		}
+	}
+	if props.Port <= 0 {
+		return nil // Virtual input driven via SubmitMessage
+	}
+	token, err := m.resolveSecretValue(runCtx, props.TokenRef)
+	if err != nil {
+		return fmt.Errorf("http-listener %q token_ref: %w", n.ID, err)
+	}
+	password, err := m.resolveSecretValue(runCtx, props.PasswordRef)
+	if err != nil {
+		return fmt.Errorf("http-listener %q password_ref: %w", n.ID, err)
+	}
+	hmacSecret, err := m.resolveSecretValue(runCtx, props.HMACSecretRef)
+	if err != nil {
+		return fmt.Errorf("http-listener %q hmac_secret_ref: %w", n.ID, err)
+	}
+	var methods []string
+	for _, tok := range strings.Split(props.AllowedMethods, ",") {
+		if meth := strings.ToUpper(strings.TrimSpace(tok)); meth != "" {
+			methods = append(methods, meth)
+		}
+	}
+	ln := httpconn.NewListener(httpconn.ListenerConfig{
+		AllowedMethods:       methods,
+		AuthType:             httpx.AuthType(strings.ToLower(strings.TrimSpace(props.AuthType))),
+		Token:                token,
+		Username:             props.Username,
+		Password:             password,
+		HMACHeader:           props.HMACHeader,
+		HMACSecret:           hmacSecret,
+		RequireHMACTimestamp: props.RequireHMACTimestamp,
+		MaxBodyBytes:         props.MaxBodyBytes,
+		Clock:                m.clk,
+	}, func(ctx context.Context, body []byte, meta map[string]string) (int, []byte, string, error) {
+		if df.paused.Load() {
+			return http.StatusServiceUnavailable, []byte("flow paused"), "text/plain", nil
+		}
+		_, _, err := m.enqueueInbound(ctx, df, n, body, meta, "ON_RECEIPT_STORED")
+		if err != nil {
+			return http.StatusBadGateway, nil, "", err
+		}
+		code := props.ResponseStatusCode
+		if code <= 0 {
+			code = http.StatusAccepted
+		}
+		ct := defaultStr(props.ResponseContentType, "application/json")
+		return code, []byte(`{"status":"accepted"}`), ct, nil
+	})
+	mux := http.NewServeMux()
+	basePath := defaultStr(props.BasePath, "/ingest")
+	if !strings.HasPrefix(basePath, "/") {
+		basePath = "/" + basePath
+	}
+	mux.Handle(basePath, ln)
+	if !strings.HasSuffix(basePath, "/") {
+		mux.Handle(basePath+"/", ln)
+	}
+	return m.serveHTTPNode(runCtx, df, n.ID, defaultStr(props.ListenAddress, "127.0.0.1"), props.Port, props.ReceiveTimeoutMs, props.TLS, mux)
+}
+
+func (m *Manager) startSOAPListenerNode(runCtx context.Context, df *deployedFlow, n flows.Node) error {
+	var props struct {
+		ListenAddress     string              `json:"listen_address"`
+		Port              int                 `json:"port"`
+		BasePath          string              `json:"base_path"`
+		MaxBodyBytes      int64               `json:"max_body_bytes"`
+		WSDLDocument      string              `json:"wsdl_document"`
+		WSSecurityEnabled bool                `json:"ws_security_enabled"`
+		WSUsername        string              `json:"ws_username"`
+		WSPasswordRef     string              `json:"ws_password_ref"`
+		WSRequireDigest   bool                `json:"ws_require_digest"`
+		TLS               *mllpServerTLSProps `json:"tls,omitempty"`
+	}
+	if len(n.Properties) > 0 {
+		if err := json.Unmarshal(n.Properties, &props); err != nil {
+			return fmt.Errorf("soap-listener %q properties: %w", n.ID, err)
+		}
+	}
+	if props.Port <= 0 {
+		return nil // Virtual input driven via SubmitMessage
+	}
+	var users map[string]string
+	if props.WSSecurityEnabled && strings.TrimSpace(props.WSUsername) != "" {
+		pw, err := m.resolveSecretValue(runCtx, props.WSPasswordRef)
+		if err != nil {
+			return fmt.Errorf("soap-listener %q ws_password_ref: %w", n.ID, err)
+		}
+		users = map[string]string{strings.TrimSpace(props.WSUsername): pw}
+	}
+	ln := httpconn.NewSOAPListener(httpconn.SOAPListenerConfig{
+		MaxBodyBytes:  props.MaxBodyBytes,
+		WSDLDocument:  []byte(props.WSDLDocument),
+		Users:         users,
+		RequireDigest: props.WSRequireDigest,
+		Clock:         m.clk,
+	}, func(ctx context.Context, req httpconn.SOAPRequest) ([]byte, error) {
+		if df.paused.Load() {
+			return nil, errors.New("flow paused")
+		}
+		meta := map[string]string{
+			"soap_version":   req.SOAPVersion,
+			"soap_action":    req.Action,
+			"soap_operation": req.Operation,
+		}
+		_, _, err := m.enqueueInbound(ctx, df, n, req.BodyXML, meta, "ON_RECEIPT_STORED")
+		if err != nil {
+			return nil, err
+		}
+		return []byte(`<Ack xmlns="urn:joy-connect">OK</Ack>`), nil
+	})
+	mux := http.NewServeMux()
+	basePath := defaultStr(props.BasePath, "/soap")
+	if !strings.HasPrefix(basePath, "/") {
+		basePath = "/" + basePath
+	}
+	mux.Handle(basePath, ln)
+	return m.serveHTTPNode(runCtx, df, n.ID, defaultStr(props.ListenAddress, "127.0.0.1"), props.Port, 30000, props.TLS, mux)
+}
+
+func (m *Manager) serveHTTPNode(runCtx context.Context, df *deployedFlow, nodeID, listenAddr string, port, readTimeoutMs int, tlsProps *mllpServerTLSProps, handler http.Handler) error {
+	tlsCfg, err := m.loadStdServerTLS(runCtx, tlsProps)
+	if err != nil {
+		return fmt.Errorf("input %q %w", nodeID, err)
+	}
+	addr := net.JoinHostPort(listenAddr, fmt.Sprintf("%d", port))
+	netLn, err := m.listenFn("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen %q on %s: %w", nodeID, addr, err)
+	}
+	if tlsCfg != nil {
+		netLn = tls.NewListener(netLn, tlsCfg)
+	}
+	readTimeout := 30 * time.Second
+	if readTimeoutMs > 0 {
+		readTimeout = time.Duration(readTimeoutMs) * time.Millisecond
+	}
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	df.mu.Lock()
+	df.httpServers = append(df.httpServers, srv)
+	df.mu.Unlock()
+	df.wg.Add(1)
+	go func() {
+		defer df.wg.Done()
+		_ = srv.Serve(netLn)
+	}()
+	return nil
 }

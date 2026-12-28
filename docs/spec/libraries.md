@@ -315,7 +315,7 @@ CREATE TABLE library_test_runs (id INTEGER PRIMARY KEY, name TEXT, version TEXT,
 
 Archives are the canonical `.joy-connectlib` (deterministic zip: sorted entries, fixed timestamps, `\n` endings), ≤ 2 MiB.
 
-### 11.2 API (`/api/v1/libraries`, OpenAPI from the route registry)
+### 11.2 API (`/api/v1/libraries`, `/api/v1/library-versions`, `/api/v1/debug/library-sessions`, OpenAPI from the route registry)
 
 ```
 GET/POST /libraries                         GET /libraries/{name}                 DELETE (admin)
@@ -326,7 +326,18 @@ GET      /libraries/{name}/versions[/{v}]   GET .../versions/{v}/archive        
 GET      /libraries/{name}/used-by          POST /libraries/import | GET /libraries/{name}/export?version=
 GET      /snippets?scope=&q=                (flattened search over snippets of libraries visible to the user)
 GET      /library-index                     (names, versions, tags, docs excerpts for the GUI picker)
+
+# Active versioned library authoring & simulation endpoints:
+GET/POST /library-versions                                     (list std.* + custom; save draft; 409 on published version)
+POST     /library-versions/{name}/{version}/publish            (transition draft to immutable published)
+POST     /library-versions/{name}/{version}/test               (run offline Lua unit tests with optional mocks)
+GET      /library-versions/{name}/where-used                   (find referencing flows and peer libraries)
+DELETE   /library-versions/{name}/{version}                    (delete single version; forbids std.*)
+DELETE   /library-versions/{name}                              (delete all versions of a custom library; forbids std.*)
+POST     /debug/library-sessions                               (live simulation & interactive Lua debugger; Designer BFF only)
 ```
+
+Deployed flows, `DryRunScript`, and interactive debug sessions resolve `require(...)` via `engine.Manager.publishedLibraries`, merging embedded `std.*` packs, legacy `livestore` published libraries, and published `library_versions` (newest published version wins).
 
 ### 11.3 Security
 
@@ -341,7 +352,7 @@ GET      /library-index                     (names, versions, tags, docs excerpt
 
 ## 12. GUI summary
 
-**Libraries** view: list with tags/search; library page (README, API reference, versions, used-by, tests status badge); editor with file tree (modules/snippets/templates/tests/docs), run-tests panel with coverage, lint panel, "Publish…" dialog (suggested next version from API diff, release notes, review request); import/export; flow editor "Libraries" tab (pins, update-available, resolved transitive set with hashes); snippet palette (`Ctrl+Space` / prefix expansion); "Extract to library" action in script editors.
+**Libraries & Packs** view: two-column layout with a searchable **Custom Libraries** sidebar (`+ New` popup dialog, version/status badges, delete-library confirmation, collapsible read-only `std.*` built-in packs) and four full-height tabs: **Module Code** (Lua highlighting, line numbers, reference panel, clickable breakpoint gutter), **Unit Tests** (auto-saves dirty drafts before running), **Simulate & Debug** (exported function picker, Lua call harness + live-synced module editors with breakpoint gutters, VS Code-style debug controls, locals, call stack, watch evaluation, logs, and return value), and **Versions** (selected library version list + full-height colored side-by-side diff viewer with `Module Code | Unit Tests` and `All lines | Changes only` toggles, Load into Draft and Delete confirmations). Published versions are immutable and expose **Edit as New Version** (pre-filled with the next patch semver).
 
 ---
 

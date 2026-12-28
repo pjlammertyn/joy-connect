@@ -5,6 +5,7 @@ package api
 import (
 	"net/http"
 	"reflect"
+	"strings"
 
 	"github.com/pjlammertyn/joy-connect/internal/authz"
 	"github.com/pjlammertyn/joy-connect/internal/engine"
@@ -36,13 +37,19 @@ func registerDebugRoutes(reg *Registry, deps RuntimeRouteDeps) error {
 
 	if deps.SSE != nil {
 		deps.Engine.SetDebugEventHandler(func(sessionID, flowID, ownerID, eventType string, view engine.DebugSessionView) {
+			rk := authz.ResourceFlow
+			evFlowID := flowID
+			if strings.HasPrefix(flowID, "library:") {
+				rk = authz.ResourceGlobal
+				evFlowID = ""
+			}
 			deps.SSE.Publish(SSEEvent{
 				Topic:            "debug:" + sessionID,
 				EventType:        eventType,
-				FlowID:           flowID,
+				FlowID:           evFlowID,
 				OwnerPrincipalID: ownerID,
 				RequiredPerm:     authz.PermScriptTest,
-				ResourceKind:     authz.ResourceFlow,
+				ResourceKind:     rk,
 				Data:             view,
 			})
 		})
@@ -74,6 +81,36 @@ func registerDebugRoutes(reg *Registry, deps RuntimeRouteDeps) error {
 				req.OwnerID = ac.Principal.ID
 
 				view, err := deps.Engine.StartDebugSession(r.Context(), req)
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				WriteJSON(w, http.StatusCreated, view)
+			}),
+		},
+		{
+			Method:       http.MethodPost,
+			Pattern:      "/api/v1/debug/library-sessions",
+			ID:           "startLibraryDebugSession",
+			Summary:      "Start an isolated simulation with interactive Lua debugging for a library module",
+			Tags:         []string{"libraries", "debug"},
+			Permission:   authz.PermScriptTest,
+			ResourceKind: authz.ResourceGlobal,
+			Audit:        AuditSync,
+			AuditAction:  "debug.library_session.start",
+			RateClass:    RateDefault,
+			Request:      reflect.TypeOf(engine.StartLibraryDebugSessionRequest{}),
+			Responses:    map[int]reflect.Type{http.StatusCreated: reflect.TypeOf(engine.DebugSessionView{})},
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req engine.StartLibraryDebugSessionRequest
+				if err := DecodeJSON(r, &req, maxBody); err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				ac, _ := AuthFromContext(r.Context())
+				req.OwnerID = ac.Principal.ID
+
+				view, err := deps.Engine.StartLibraryDebugSession(r.Context(), req)
 				if err != nil {
 					WriteProblem(w, r, err)
 					return

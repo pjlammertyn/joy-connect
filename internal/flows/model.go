@@ -3,9 +3,11 @@
 package flows
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/errs"
@@ -94,6 +96,8 @@ type Node struct {
 	Enabled             *bool               `json:"enabled,omitempty"`
 	InboundType         string              `json:"inbound_type,omitempty"`
 	OutboundType        string              `json:"outbound_type,omitempty"`
+	InboundProperties   json.RawMessage     `json:"inbound_properties,omitempty"`
+	OutboundProperties  json.RawMessage     `json:"outbound_properties,omitempty"`
 	Properties          json.RawMessage     `json:"properties,omitempty"`
 	Filter              *ScriptSpec         `json:"filter,omitempty"`
 	Transformer         *ScriptSpec         `json:"transformer,omitempty"`
@@ -103,11 +107,87 @@ type Node struct {
 	MetadataExtract     map[string][]string `json:"metadata_extract,omitempty"`
 }
 
+// EdgeScriptStep is one ordered filter or transformer step attached to a directed edge.
+type EdgeScriptStep struct {
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Enabled    *bool  `json:"enabled,omitempty"`  // nil or true => enabled
+	Operator   string `json:"operator,omitempty"` // filters only: "" / "AND" (default) | "OR"
+	Language   string `json:"language,omitempty"` // "lua" (default) | "js"
+	Script     string `json:"script,omitempty"`
+	SourceHash string `json:"source_hash,omitempty"`
+}
+
+// IsEnabled reports whether the step is active (nil defaults to true).
+func (s EdgeScriptStep) IsEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
+}
+
+// ToScriptSpec converts the step's script fields into a ScriptSpec.
+func (s EdgeScriptStep) ToScriptSpec() ScriptSpec {
+	return ScriptSpec{
+		Language:   s.Language,
+		Script:     s.Script,
+		SourceHash: s.SourceHash,
+	}
+}
+
 // Edge defines a directed connector link inside a Flow DAG.
 type Edge struct {
-	From    string `json:"from"`
-	To      string `json:"to"`
-	Enabled *bool  `json:"enabled,omitempty"`
+	From            string           `json:"from"`
+	To              string           `json:"to"`
+	Name            string           `json:"name,omitempty"`
+	Description     string           `json:"description,omitempty"`
+	Priority        int              `json:"priority,omitempty"`
+	WaitForPrevious bool             `json:"wait_for_previous,omitempty"`
+	ErrorAction     string           `json:"error_action,omitempty"`
+	Enabled         *bool            `json:"enabled,omitempty"`
+	Filter          *ScriptSpec      `json:"filter,omitempty"`
+	Transformer     *ScriptSpec      `json:"transformer,omitempty"`
+	Filters         []EdgeScriptStep `json:"filters,omitempty"`
+	Transformers    []EdgeScriptStep `json:"transformers,omitempty"`
+}
+
+// ActiveFilters returns enabled, non-empty filter steps in execution order.
+// When Filters is non-empty it takes precedence over legacy Filter (even if all steps are disabled).
+func (e Edge) ActiveFilters() []EdgeScriptStep {
+	if len(e.Filters) > 0 {
+		return filterActiveSteps(e.Filters)
+	}
+	if e.Filter != nil && strings.TrimSpace(e.Filter.Script) != "" {
+		return []EdgeScriptStep{{
+			Language:   e.Filter.Language,
+			Script:     e.Filter.Script,
+			SourceHash: e.Filter.SourceHash,
+		}}
+	}
+	return nil
+}
+
+// ActiveTransformers returns enabled, non-empty transformer steps in execution order.
+// When Transformers is non-empty it takes precedence over legacy Transformer (even if all steps are disabled).
+func (e Edge) ActiveTransformers() []EdgeScriptStep {
+	if len(e.Transformers) > 0 {
+		return filterActiveSteps(e.Transformers)
+	}
+	if e.Transformer != nil && strings.TrimSpace(e.Transformer.Script) != "" {
+		return []EdgeScriptStep{{
+			Language:   e.Transformer.Language,
+			Script:     e.Transformer.Script,
+			SourceHash: e.Transformer.SourceHash,
+		}}
+	}
+	return nil
+}
+
+func filterActiveSteps(steps []EdgeScriptStep) []EdgeScriptStep {
+	var out []EdgeScriptStep
+	for _, s := range steps {
+		if s.IsEnabled() && strings.TrimSpace(s.Script) != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // FlowScripts defines flow-level lifecycle and message pre/post hooks.
@@ -118,13 +198,30 @@ type FlowScripts struct {
 	OnUndeploy  *ScriptSpec `json:"on_undeploy,omitempty"`
 }
 
+// InitialState controls the runtime state a flow enters when deployed ("started" or "stopped").
+type InitialState string
+
+const (
+	InitialStateStarted InitialState = "started"
+	InitialStateStopped InitialState = "stopped"
+)
+
 // Definition is the versioned behavioural Flow DAG specification (excluding layout UI).
 type Definition struct {
 	ScriptLanguage string        `json:"script_language,omitempty"` // ""|"lua"|"js"
+	InitialState   InitialState  `json:"initial_state,omitempty"`   // ""|"started"|"stopped"
 	Storage        StorageConfig `json:"storage"`
 	Nodes          []Node        `json:"nodes"`
 	Edges          []Edge        `json:"edges"`
 	Scripts        FlowScripts   `json:"scripts,omitempty"`
+}
+
+// EffectiveInitialState returns the normalized initial state on deploy, defaulting to started.
+func (d Definition) EffectiveInitialState() InitialState {
+	if d.InitialState == InitialStateStopped {
+		return InitialStateStopped
+	}
+	return InitialStateStarted
 }
 
 // Flow represents a persisted Flow container in SQLite.
@@ -193,7 +290,7 @@ type ConnectorValidator interface {
 	Validate(kind NodeKind, connType string, props json.RawMessage) []errs.FieldError
 }
 
-// CanonicalHash computes a deterministic SHA-256 hex digest of def (independent of UI layout).
+// CanonicalHash computes a deterministic SHA-256 hex digest of def (independent of UI layout and JSON object key order).
 func CanonicalHash(def Definition) (string, error) {
 	if def.Storage.Preset == "" {
 		def.Storage.Preset = PresetProduction
@@ -202,6 +299,16 @@ func CanonicalHash(def Definition) (string, error) {
 	if err != nil {
 		return "", errs.Wrap(errs.KindInternal, "hash_flow_failed", "marshal flow definition for hashing", err)
 	}
-	sum := sha256.Sum256(raw)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var canonical any
+	if err := dec.Decode(&canonical); err != nil {
+		return "", errs.Wrap(errs.KindInternal, "hash_flow_failed", "decode flow definition for canonical hashing", err)
+	}
+	norm, err := json.Marshal(canonical)
+	if err != nil {
+		return "", errs.Wrap(errs.KindInternal, "hash_flow_failed", "re-marshal canonical flow definition for hashing", err)
+	}
+	sum := sha256.Sum256(norm)
 	return hex.EncodeToString(sum[:]), nil
 }

@@ -14,13 +14,12 @@ import {
 
 const VIEWER_NAV: NavItem[] = [
   { id: "dashboard", path: "/", icon: "dashboard", labelKey: "nav.dashboard" },
-  { id: "flows", path: "/flows", icon: "flow", labelKey: "nav.flows" },
   { id: "workspaces", path: "/workspaces", icon: "map", labelKey: "nav.workspaces" },
+  { id: "flows", path: "/flows", icon: "flow", labelKey: "nav.flows" },
   { id: "messages", path: "/messages", icon: "message", labelKey: "nav.messages", permission: "message:read_meta" },
   { id: "operations", path: "/operations", icon: "warn", labelKey: "nav.operations" },
   { id: "audit", path: "/audit", icon: "audit", labelKey: "nav.audit", permission: "audit:read" },
-  { id: "account", path: "/account", icon: "shield", labelKey: "nav.account" },
-  { id: "gallery", path: "/dev/gallery", icon: "settings", labelKey: "nav.gallery" },
+  { id: "security", path: "/security", icon: "shield", labelKey: "nav.security" },
 ];
 
 const PUBLIC_ROUTES = new Set(["login"]);
@@ -32,6 +31,7 @@ export class JcViewerApp extends SignalWatcher(LitElement) {
   static styles = css`
     :host {
       display: block;
+      block-size: 100%;
     }
   `;
 
@@ -97,7 +97,7 @@ export class JcViewerApp extends SignalWatcher(LitElement) {
         path: "/flows/:id/messages",
         title: "Flow Live Messages",
         guard: authGuard,
-        load: () => import("./views/messages-view.js"),
+        load: () => import("./views/viewer-flows-view.js"),
       },
       {
         id: "audit",
@@ -107,9 +107,16 @@ export class JcViewerApp extends SignalWatcher(LitElement) {
         load: () => import("./views/audit-view.js"),
       },
       {
+        id: "security",
+        path: "/security",
+        title: "Security",
+        guard: authGuard,
+        load: () => import("../../packages/core/src/views/auth/jc-security-view.js"),
+      },
+      {
         id: "account",
         path: "/account",
-        title: "Account & Security",
+        title: "Account",
         guard: authGuard,
         load: () => import("../../packages/core/src/views/auth/jc-account-view.js"),
       },
@@ -185,10 +192,12 @@ export class JcViewerApp extends SignalWatcher(LitElement) {
         return html`<jc-login-view></jc-login-view>`;
       case "account":
         return html`<jc-account-view></jc-account-view>`;
+      case "security":
+        return html`<jc-security-view></jc-security-view>`;
       case "flows":
         return html`<jc-viewer-flows-view></jc-viewer-flows-view>`;
       case "flowDetail":
-        return html`<jc-viewer-flows-view .flowId=${match?.params.id ?? ""}></jc-viewer-flows-view>`;
+        return html`<jc-viewer-flows-view .flowId=${match?.params.id ?? ""} .initialTab=${"canvas"}></jc-viewer-flows-view>`;
       case "workspaces":
         return html`<jc-viewer-workspaces-view></jc-viewer-workspaces-view>`;
       case "operations":
@@ -196,7 +205,7 @@ export class JcViewerApp extends SignalWatcher(LitElement) {
       case "messages":
         return html`<jc-messages-view></jc-messages-view>`;
       case "flowMessages":
-        return html`<jc-messages-view .flowId=${match?.params.id ?? ""}></jc-messages-view>`;
+        return html`<jc-viewer-flows-view .flowId=${match?.params.id ?? ""} .initialTab=${"messages"}></jc-viewer-flows-view>`;
       case "audit":
         return html`<jc-audit-view></jc-audit-view>`;
       case "gallery":

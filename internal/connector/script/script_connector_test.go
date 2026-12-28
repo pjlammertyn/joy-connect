@@ -110,3 +110,76 @@ end
 		t.Fatal("expected dest syntax error")
 	}
 }
+
+func TestScriptSourceIntervalControlAndDestResponse(t *testing.T) {
+	ctx := context.Background()
+	db := openScriptDB(t)
+	cp, err := NewCheckpointStore(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := modules.NewRegistry(modules.Dependencies{DB: db, Clock: clock.Real()})
+	src := NewSource("f-src", "src-interval", cp, reg)
+
+	res, err := src.PollOnceWithMeta(ctx, `
+function poll(ctx)
+  ctx.set_interval_ms(250)
+  ctx.emit("ping")
+end`, nil)
+	if err != nil {
+		t.Fatalf("PollOnceWithMeta set_interval_ms: %v", err)
+	}
+	if res.Emitted != 1 || res.NextInterval != 250*1e6 {
+		t.Fatalf("got %+v, want emitted=1 next=250ms", res)
+	}
+
+	res2, err := src.PollOnceWithMeta(ctx, `
+function poll(ctx)
+  return { interval_ms = 500 }
+end`, nil)
+	if err != nil {
+		t.Fatalf("PollOnceWithMeta return table: %v", err)
+	}
+	if res2.NextInterval != 500*1e6 {
+		t.Fatalf("got %v, want 500ms", res2.NextInterval)
+	}
+
+	resLow, err := src.PollOnceWithMeta(ctx, `
+function poll(ctx)
+  ctx.set_interval_ms(1)
+end`, nil)
+	if err != nil {
+		t.Fatalf("PollOnceWithMeta clamp low: %v", err)
+	}
+	if resLow.NextInterval != 10*1e6 {
+		t.Fatalf("got %v, want clamped 10ms", resLow.NextInterval)
+	}
+
+	resHigh, err := src.PollOnceWithMeta(ctx, `
+function poll(ctx)
+  ctx.set_interval_ms(99999999)
+end`, nil)
+	if err != nil {
+		t.Fatalf("PollOnceWithMeta clamp high: %v", err)
+	}
+	if resHigh.NextInterval != 3600000*1e6 {
+		t.Fatalf("got %v, want clamped 1h", resHigh.NextInterval)
+	}
+
+	dest := NewDestination("f-src", reg)
+	ackOut, err := dest.Send(ctx, `
+function send(msg, ctx)
+  return { status = "SENT", message = "ok", response = "MSH|...|ACK\rMSA|AA|1" }
+end`, []byte("hello"), nil)
+	if err != nil || ackOut.Status != "SENT" || ackOut.Response != "MSH|...|ACK\rMSA|AA|1" {
+		t.Fatalf("dest SENT response = (%+v, %v)", ackOut, err)
+	}
+
+	nackOut, err := dest.Send(ctx, `
+function send(msg, ctx)
+  return { status = "ERROR", message = "rejected", ack = "MSH|...|ACK\rMSA|AE|1|boom" }
+end`, []byte("hello"), nil)
+	if err != nil || nackOut.Status != "ERROR" || nackOut.Response != "MSH|...|ACK\rMSA|AE|1|boom" {
+		t.Fatalf("dest ERROR response = (%+v, %v)", nackOut, err)
+	}
+}

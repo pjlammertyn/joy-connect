@@ -1,0 +1,241 @@
+apiVersion: joy-connect/v1
+kind: Flow
+metadata:
+  name: "Demo: HL7 MLLP Queued (Dummy ACK)"
+  description: "Queued HL7 v2 MLLP simulation: Lua generates random HL7 messages -> MLLP Receiver (ON_RECEIPT_STORED returns an immediate dummy AA ACK) -> Filter & Transform -> MLLP Sender (durable queue + retry on AE/AR) -> Downstream MLLP Listener -> Lua ACK/NACK Responder (NACK every 5th delivery)."
+  enabled: false
+  group: demo
+  tags:
+    - demo
+    - hl7
+    - mllp
+    - queued
+spec:
+  script_language: lua
+  storage:
+    preset: development
+  nodes:
+    - id: lua_hl7_generator
+      name: "Lua HL7 Generator"
+      kind: input
+      type: script-source
+      inbound_type: hl7v2
+      outbound_type: hl7v2
+      properties:
+        interval_ms: 500
+        wait_for_completion: true
+        code: |
+          -- Customize generation speed here (messages per second).
+          -- The MLLP receiver replies with a fast dummy AA ACK on durable receipt
+          -- (ON_RECEIPT_STORED), so generation is never blocked by downstream retries.
+          local MESSAGES_PER_SECOND = 2
+          -- Emit a PV1-3=TEST message every N messages to demonstrate edge filtering (0 = disable).
+          local FILTER_TEST_EVERY_N = 7
+
+          local FIRST_NAMES = { "Alice", "Bob", "Clara", "David", "Elena", "Frank", "Grace", "Henry" }
+          local LAST_NAMES = { "Smith", "Johnson", "Brown", "Taylor", "Anderson", "Thomas", "Moore", "Martin" }
+          local GENDERS = { "F", "M", "O" }
+          local WARDS = { "ER", "ICU", "CARD", "MED1", "SURG" }
+          local EVENTS = { "ADT^A01", "ADT^A04", "ADT^A08", "ORU^R01" }
+
+          function poll(ctx)
+            local interval_ms = math.max(50, math.floor(1000 / math.max(0.1, MESSAGES_PER_SECOND)))
+            ctx.set_interval_ms(interval_ms)
+
+            local seq = (ctx.cursor.seq or 0) + 1
+            local ts = time.now():format("%Y%m%d%H%M%S")
+            local ctrl_id = "Q-" .. tostring(seq) .. "-" .. string.sub(uuid.v4(), 1, 8)
+            local mrn = string.format("MRN%06d", 100000 + math.random(0, 899999))
+            local fname = FIRST_NAMES[math.random(1, #FIRST_NAMES)]
+            local lname = LAST_NAMES[math.random(1, #LAST_NAMES)]
+            local gender = GENDERS[math.random(1, #GENDERS)]
+            local dob = string.format("%04d%02d%02d", math.random(1945, 2005), math.random(1, 12), math.random(1, 28))
+            local ward = WARDS[math.random(1, #WARDS)]
+            local ev = EVENTS[math.random(1, #EVENTS)]
+            if FILTER_TEST_EVERY_N > 0 and (seq % FILTER_TEST_EVERY_N == 0) then
+              ward = "TEST"
+            end
+
+            local segs = {
+              "MSH|^~\\&|SIM_EHR|DEMO_HOSP|JOY_CONNECT|ENGINE|" .. ts .. "||" .. ev .. "|" .. ctrl_id .. "|P|2.5.1",
+              "EVN|" .. string.sub(ev, 5) .. "|" .. ts,
+              "PID|1||" .. mrn .. "^^^DEMO^MR||" .. lname .. "^" .. fname .. "||" .. dob .. "|" .. gender,
+              "PV1|1|I|" .. ward .. "^" .. tostring(math.random(100, 499)) .. "^1",
+            }
+            if ev == "ORU^R01" then
+              local hr = math.random(58, 112)
+              segs[#segs + 1] = "OBX|1|NM|8867-4^Heart rate^LN||" .. tostring(hr) .. "|/min|60-100|N|||F"
+            end
+
+            local payload = table.concat(segs, "\r")
+            ctx.commit({ seq = seq })
+            ctx.emit(payload, { generator = "demo-queued", seq = tostring(seq), control_id = ctrl_id })
+          end
+    - id: sim_ehr_sender
+      name: "Sim EHR -> MLLP Receiver"
+      kind: output
+      type: mllp
+      outbound_type: hl7v2
+      properties:
+        host: "127.0.0.1"
+        port: 25760
+        keep_connection: true
+        expect_ack: true
+        ack_correlation: strict
+        on_ae: error
+        on_ar: error
+        on_garbage_ack: error
+        tls:
+          enabled: false
+      queue:
+        mode: never
+        threads: 1
+    - id: mllp_receiver
+      name: "MLLP Receiver (Dummy ACK)"
+      kind: input
+      type: mllp
+      inbound_type: hl7v2
+      outbound_type: hl7v2
+      properties:
+        listen_address: "127.0.0.1"
+        port: 25760
+        ack_policy: ON_RECEIPT_STORED
+        ack_mode: original
+        expect_ack: true
+        max_connections: 16
+        tls:
+          enabled: false
+    - id: mllp_sender
+      name: "MLLP Sender (Queued + Retry)"
+      kind: output
+      type: mllp
+      outbound_type: hl7v2
+      properties:
+        host: "127.0.0.1"
+        port: 25761
+        keep_connection: true
+        expect_ack: true
+        ack_correlation: strict
+        on_ae: retry
+        on_ar: retry
+        on_garbage_ack: retry
+        tls:
+          enabled: false
+      queue:
+        mode: queue_always
+        threads: 1
+        retry:
+          max_attempts: 5
+          initial_delay_ms: 1500
+          max_delay_ms: 10000
+    - id: downstream_mllp
+      name: "Downstream MLLP Listener"
+      kind: input
+      type: mllp
+      inbound_type: hl7v2
+      outbound_type: hl7v2
+      properties:
+        listen_address: "127.0.0.1"
+        port: 25761
+        ack_policy: AFTER_ALL_DESTINATIONS
+        ack_mode: original
+        expect_ack: true
+        max_connections: 4
+        tls:
+          enabled: false
+    - id: lua_ack_responder
+      name: "Lua ACK/NACK Responder"
+      kind: output
+      type: script-dest
+      outbound_type: hl7v2
+      properties:
+        code: |
+          -- Return an AE NACK every N deliveries (set 0 to always return AA ACK).
+          -- The queued MLLP sender automatically retries after a NACK and succeeds on the next attempt.
+          local NACK_EVERY_N = 5
+
+          function send(msg, ctx)
+            local doc, perr = hl7.parse(msg:to_string())
+            if not doc then
+              return { status = "ERROR", message = "invalid HL7: " .. tostring(perr) }
+            end
+            local seq = kv.incr("queued_ack_seq") or 1
+            if NACK_EVERY_N > 0 and (seq % NACK_EVERY_N == 0) then
+              local nack = hl7.ack(doc, "AE", "Simulated downstream NACK on delivery #" .. tostring(seq))
+              return {
+                status = "ERROR",
+                message = "Simulated downstream NACK #" .. tostring(seq),
+                response = nack:to_string(),
+              }
+            end
+            local ack = hl7.ack(doc, "AA", "Accepted by downstream simulator #" .. tostring(seq))
+            return {
+              status = "SENT",
+              message = "AA #" .. tostring(seq),
+              response = ack:to_string(),
+            }
+          end
+      queue:
+        mode: never
+        threads: 1
+  edges:
+    - from: lua_hl7_generator
+      to: sim_ehr_sender
+      name: "Generate HL7 -> MLLP"
+      description: "Send generated HL7 v2 message over loopback MLLP and receive immediate dummy AA ACK."
+    - from: mllp_receiver
+      to: mllp_sender
+      name: "Filter & Transform"
+      description: "Drop messages missing PID-3 or marked PV1-3=TEST, normalize header/surname, append ZJC audit segment (preserving MSH-10)."
+      filter:
+        language: lua
+        script: |
+          function filter(msg, ctx)
+            local mrn = msg:get("PID.3.1")
+            if not mrn or mrn == "" then
+              return false
+            end
+            if msg:get("PV1.3.1") == "TEST" then
+              return false
+            end
+            return true
+          end
+      transformer:
+        language: lua
+        script: |
+          function transform(msg, ctx)
+            -- Preserve MSH-10 so strict ACK correlation succeeds on downstream delivery.
+            msg:set("MSH.3", "JOY_CONNECT")
+            msg:set("MSH.4", "DEMO_QUEUED")
+            msg:set("MSH.5", "DOWNSTREAM_SIM")
+            local last = msg:get("PID.5.1")
+            if last and last ~= "" then
+              msg:set("PID.5.1", string.upper(last))
+            end
+            msg:add_segment("ZJC|1|QUEUED_PIPELINE|" .. time.now():format("%Y%m%d%H%M%S"))
+            return msg
+          end
+    - from: downstream_mllp
+      to: lua_ack_responder
+      name: "Generate ACK / NACK"
+      description: "Produce HL7 AA ACKs and periodic AE NACKs; queued sender retries NACKs asynchronously."
+  ui:
+    nodes:
+      lua_hl7_generator:
+        x: 60
+        y: 40
+      sim_ehr_sender:
+        x: 460
+        y: 40
+      mllp_receiver:
+        x: 60
+        y: 210
+      mllp_sender:
+        x: 460
+        y: 210
+      downstream_mllp:
+        x: 60
+        y: 380
+      lua_ack_responder:
+        x: 460
+        y: 380

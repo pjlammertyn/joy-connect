@@ -64,7 +64,7 @@ The writer groups units from the same flush window into one SQLite transaction (
 
 | From | Operation | To | Notes |
 |---|---|---|---|
-| `UNDEPLOYED` | deploy | `DEPLOYING` → `STOPPED` | Validate, compile scripts, create runtime, run `on_deploy`, recover (§12) but do **not** start the source |
+| `UNDEPLOYED` | deploy | `DEPLOYING` → `STOPPED` or `STARTED` | Validate, compile scripts, create runtime, run `on_deploy`, recover (§12); auto-starts when `initial_state` is `started` (default), stays `STOPPED` when `stopped` |
 | `STOPPED` | start | `STARTED` | start destinations' workers first, then the source |
 | `STARTED` | pause | `PAUSED` | source stops accepting (listener closed / polling stopped); processing and queues **continue** until drained |
 | `PAUSED` | resume | `STARTED` | |
@@ -77,13 +77,13 @@ Operations are serialized per flow (a mutex + operation queue); a new operation 
 
 ### 3.2 Deploy steps (in order; failure aborts and rolls back to the previous state)
 
-1. Load flow definition (revision *R*); snapshot `configMap`, lookup tables, code libraries (**consistent snapshot used by this deployment**; later GUI edits apply to the next deploy, except lookup hot-swap per `script.md` §10.9).
-2. Validate connectors (`Validate`) and metadata schema (`flow_schema_fields` ↔ declared columns, `msglog.md` §3.3).
+1. Load flow definition (revision *R*); snapshot `configMap`, lookup tables, code libraries via `publishedLibraries` (merging embedded `std.*` packs, legacy `livestore` published libraries, and published `library_versions` where newest version wins — **consistent snapshot used by this deployment**, also reused by `DryRunScript`, `StartDebugSession`, and `StartLibraryDebugSession`; later GUI edits apply to the next deploy, except lookup hot-swap per `script.md` §10.9).
+2. Validate connectors (`Validate`), multi-step ordered edge `filters` / `transformers` / `response_transformers` (each arrow executes its own ordered pipeline and logs per-branch outcomes), outbound templates (`${message.toString()}` with no legacy `${message.encoded}` alias), and metadata schema (`flow_schema_fields` ↔ declared columns, `msglog.md` §3.3).
 3. Compile all scripts (`script.Compile`); any syntax error → deploy fails with the list of errors.
 4. Create script pools, connectors, queues; allocate the message-ID counter (§4).
 5. Run `on_deploy`; error → deploy fails (pools closed).
 6. Recovery (§12) is performed here so queues are ready before the source starts.
-7. State → `STOPPED` (or `STARTED` when invoked as part of "deploy and start").
+7. State → `STARTED` when `initial_state` is `started` (default) or `STOPPED` when `initial_state` is `stopped` (undeployed flows remain hidden from Viewer via `GET /flows?deployed=true`).
 
 ### 3.3 Graceful stop / drain
 
@@ -256,24 +256,30 @@ Deploy-time validation guarantees the Flow graph is acyclic and the subgraph rea
 ```
 load RAW (from memory if present, else live_content)
 1. preprocess(raw, ctx)                -> PROCESSED_RAW (kept in memory; stored in T2 if flow stores it)
-2. parse as input.inbound_type         -> doc_0                (failure => input node ERROR; stop)
+2. parse as input.inbound_type (with input.inbound_properties) -> doc_0 (failure => input node ERROR; stop)
 3. input.filter(doc_0, ctx)            -> false => input FILTERED (stop; no downstream nodes visited)
 4. input.transformer(doc_0, ctx)       -> out_0 (+ metadata, maps) => input TRANSFORMED
-5. Traverse enabled outgoing edges from this input node in topological order (cloning Document on fan-out):
+5. Traverse enabled outgoing edges from this input node in topological order, stably sorted by ascending `edge.priority` (cloning Document on fan-out):
+     Resolve scripts from the incoming edge (`edge.filters` / `edge.transformers` when present, else legacy `edge.filter` / `edge.transformer`), falling back to legacy node-level scripts (`node.filter`, `node.transformer`) only when the edge defines none. Multiple filter steps evaluate left-to-right with `AND` (default) / `OR` short-circuiting, skipping disabled steps; multiple transformer steps run sequentially, threading the mutated document, maps, and metadata between steps.
      If node is kind=internal:
-       5a. node.filter(doc, ctx_n)     -> false => node row FILTERED (skip descendants; sibling branches continue)
-       5b. node.Process(doc, ctx_n) + optional transformer/template -> doc_n (+ metadata, maps) => node TRANSFORMED
-           error => node row ERROR (skip descendants; sibling branches continue)
+       5a. edge/node filter(doc, ctx_n) -> false => node row FILTERED (skip descendants; sibling branches continue)
+       5b. node.Process(doc, ctx_n) + optional edge/node transformer/template -> doc_n (+ metadata, maps) => node TRANSFORMED
+           error => node row ERROR (if `edge.error_action == "fail_message"`, abort remaining sibling branches and fail message; otherwise sibling branches continue)
      If node is kind=output:
-       5c. node.filter(doc, ctx_n)     -> false => node row FILTERED
-       5d. node.transformer(...)       -> serialize via node.outbound_type => ENCODED
+       5c. edge/node filter(doc, ctx_n) -> false => node row FILTERED
+       5d. edge/node transformer(...)   -> serialize via node.outbound_type (with node.outbound_properties) => ENCODED
        5e. render template ($node.template) -> payload bytes (stored as ENCODED stage content)
-           errors in 5c-5e => node row ERROR (sibling outputs continue)
+           errors in 5c-5e => node row ERROR (if `edge.error_action == "fail_message"`, abort remaining sibling branches and fail message; otherwise sibling outputs continue)
 6. T2: ONE writer unit persisting all visited node rows (input + internals + outputs) atomically (see 6.3)
-7. synchronous attempts (§9) for reachable output nodes whose queue_mode requires them, in topological/declared order
+7. synchronous attempts (§9) for reachable output nodes whose queue_mode requires them, in priority/topological order (if `edge.wait_for_previous` is true, wait up to 10s for the preceding sibling output node to finish before dispatching)
 8. postprocess(ctx)                    -> failures logged + appended to error_trace of input node; status unaffected
 9. release IngestGate token; notify Completion (ACK waiters, file completions, flush eligibility)
 ```
+
+Runtime connector dispatch (in `internal/engine/manager.go` & `pipeline.go`):
+- **Inputs started when configured:** `mllp` (TCP/TLS/mTLS with timeouts, connection limits, and ACK policy), `file` (local/SFTP/SMB poller), `db-reader` (SQL poller when `sql` is set), `http-listener` and `soap-listener` (bind HTTP/HTTPS listeners only when `port > 0`; `port == 0` stays virtual/`SubmitMessage`-driven).
+- **Outputs dispatched:** `mllp`, `file`, `db-writer`, `smtp-sender`, `document-writer`, `http-sender` (with headers, query params, timeout, idempotency header, proxy, secret-ref auth, and status code overrides), `soap-sender` (SOAP 1.1/1.2 with WS-Security/WS-Addressing/envelope templates), `fhir-sender` (with `prefer`), `dicom-sender` (with `max_pdu` and `remote_host`/`remote_port` fallback), `dicom-worklist`, `dicom-commit`, `dicom-mpps`, `dicomweb-sender`, `flow-writer`, and `script-dest`.
+- **Response transformers:** remain attached to `output` nodes and execute on the destination response payload before recording final `SENT` / `QUEUED` / `ERROR` status.
 
 Script timeouts/limits apply (`script.md` §8). `script.Busy` (no free VM) is retried with a short backoff up to `processing_retry` (default 3 × 100 ms) then ERROR.
 

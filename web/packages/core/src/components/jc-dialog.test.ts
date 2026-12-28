@@ -120,4 +120,29 @@ describe("jc-dialog", () => {
       Object.defineProperty(dlg, "requestClose", { value: origRequestClose, configurable: true });
     }
   });
+
+  it("supports size=full viewport mode and emits jc-close", async () => {
+    const el = document.createElement("jc-dialog") as JcDialog;
+    el.setAttribute("size", "full");
+    el.heading = "Connector Settings";
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    const dlg = el.shadowRoot!.querySelector("dialog") as HTMLDialogElement;
+    const showModalSpy = vi.spyOn(dlg, "showModal");
+    let closedDetail: { returnValue: string } | null = null;
+    el.addEventListener("jc-close", (e) => {
+      closedDetail = (e as CustomEvent<{ returnValue: string }>).detail;
+    });
+
+    el.open = true;
+    await el.updateComplete;
+    expect(el.getAttribute("size")).toBe("full");
+    expect(showModalSpy).toHaveBeenCalledTimes(1);
+    expect(dlg.hasAttribute("open")).toBe(true);
+
+    el.open = false;
+    await el.updateComplete;
+    expect(closedDetail).toEqual({ returnValue: "" });
+  });
 });

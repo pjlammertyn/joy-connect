@@ -572,6 +572,27 @@ func TestAdminUsersRolesBindingsTokensAndApprovalsStub(t *testing.T) {
 	if r := h.doJSON(t, http.MethodDelete, "/api/v1/tokens/"+admTokCreate.Token.ID, nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /tokens/{id} = %d", r.Code)
 	}
+	if r := h.doJSON(t, http.MethodGet, "/api/v1/auth/me", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusOK {
+		t.Fatalf("GET /auth/me = %d", r.Code)
+	} else {
+		var me MeResponse
+		_ = json.Unmarshal(r.Body.Bytes(), &me)
+		if !me.LocalAuthEnabled {
+			t.Fatalf("expected local_auth_enabled=true on /auth/me, got %+v", me)
+		}
+	}
+	if r := h.doJSON(t, http.MethodGet, "/api/v1/me/session-history?limit=10", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusOK {
+		t.Fatalf("GET /me/session-history = %d (%s)", r.Code, r.Body.String())
+	}
+	if r := h.doJSON(t, http.MethodGet, "/api/v1/sessions", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusOK {
+		t.Fatalf("GET /sessions = %d (%s)", r.Code, r.Body.String())
+	}
+	if r := h.doJSON(t, http.MethodGet, "/api/v1/sessions/history?limit=10", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusOK {
+		t.Fatalf("GET /sessions/history = %d (%s)", r.Code, r.Body.String())
+	}
+	if r := h.doJSON(t, http.MethodDelete, "/api/v1/sessions/missing-handle", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusNotFound {
+		t.Fatalf("DELETE /sessions/missing-handle = %d, want 404", r.Code)
+	}
 	// Mint a second token to verify revoke-all counts and revokes active tokens
 	if r := h.doJSON(t, http.MethodPost, "/api/v1/tokens", CreateTokenRequest{
 		UserID: bob.ID,
@@ -880,6 +901,11 @@ func TestFlowsRESTRevisionsUIRollbackYAMLAndOpenAPI(t *testing.T) {
 	if recUpsert.Code != http.StatusOK {
 		t.Fatalf("POST /import/flow?mode=upsert = %d (%s)", recUpsert.Code, recUpsert.Body.String())
 	}
+	var f1Upsert flows.Flow
+	_ = json.Unmarshal(recUpsert.Body.Bytes(), &f1Upsert)
+	if f1Upsert.Revision != 3 {
+		t.Fatalf("identical upsert revision = %d, want 3 (no empty revision)", f1Upsert.Revision)
+	}
 	clonedYAML := strings.Replace(string(exportedYAML), "name: alpha-flow", "name: gamma-flow", 1)
 	reqClone := httptest.NewRequest(http.MethodPost, "/api/v1/import/flow", strings.NewReader(clonedYAML))
 	reqClone.Header.Set("Content-Type", "application/yaml")
@@ -911,7 +937,7 @@ func TestFlowsRESTRevisionsUIRollbackYAMLAndOpenAPI(t *testing.T) {
 	if r := h.doJSON(t, http.MethodPut, "/api/v1/flows/"+f1.ID+"/ui", UpdateFlowUIRequest{UI: json.RawMessage(`{}`)}, nil, "", admTok.Plaintext, map[string]string{"If-Match": `"99"`}); r.Code != http.StatusPreconditionFailed {
 		t.Fatalf("stale UI ETag = %d, want 412", r.Code)
 	}
-	if r := h.doJSON(t, http.MethodPost, "/api/v1/flows/"+f1.ID+"/rollback", RollbackFlowRequest{TargetRevision: 0}, nil, "", admTok.Plaintext, map[string]string{"If-Match": `"4"`}); r.Code != http.StatusUnprocessableEntity {
+	if r := h.doJSON(t, http.MethodPost, "/api/v1/flows/"+f1.ID+"/rollback", RollbackFlowRequest{TargetRevision: 0}, nil, "", admTok.Plaintext, map[string]string{"If-Match": `"3"`}); r.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("rollback target 0 = %d, want 422 (%s)", r.Code, r.Body.String())
 	}
 	if r := h.doJSON(t, http.MethodDelete, "/api/v1/flows/missing", nil, nil, "", admTok.Plaintext, map[string]string{"If-Match": `"1"`}); r.Code != http.StatusNotFound {
@@ -976,7 +1002,7 @@ func TestFlowsRESTRevisionsUIRollbackYAMLAndOpenAPI(t *testing.T) {
 	if r := h.doJSON(t, http.MethodPut, "/api/v1/flows/missing", CreateFlowRequest{Name: "x", Definition: def1}, nil, "", admTok.Plaintext, map[string]string{"If-Match": `"1"`}); r.Code != http.StatusNotFound {
 		t.Fatalf("PUT missing flow = %d, want 404", r.Code)
 	}
-	if r := h.doJSON(t, http.MethodPut, "/api/v1/flows/"+f1.ID, CreateFlowRequest{Name: "", Definition: def1}, nil, "", admTok.Plaintext, map[string]string{"If-Match": `"4"`}); r.Code != http.StatusUnprocessableEntity {
+	if r := h.doJSON(t, http.MethodPut, "/api/v1/flows/"+f1.ID, CreateFlowRequest{Name: "", Definition: def1}, nil, "", admTok.Plaintext, map[string]string{"If-Match": `"3"`}); r.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("PUT invalid flow = %d, want 422", r.Code)
 	}
 	if r := h.doJSON(t, http.MethodPut, "/api/v1/flows/missing/ui", UpdateFlowUIRequest{UI: json.RawMessage(`{}`)}, nil, "", admTok.Plaintext, map[string]string{"If-Match": `"1"`}); r.Code != http.StatusNotFound {

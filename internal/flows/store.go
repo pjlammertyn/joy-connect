@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -251,6 +252,31 @@ func (s *Store) Update(ctx context.Context, id string, expectedRev int, in Updat
 			uiBytes := cur.UI
 			if len(in.UI) > 0 {
 				uiBytes = normalizeUIJSON(in.UI)
+			}
+			metadataChanged := name != cur.Name ||
+				in.Description != cur.Description ||
+				in.Enabled != cur.Enabled ||
+				in.Group != cur.Group ||
+				!slices.Equal(tags, cur.Tags)
+			defChanged := defHash != cur.DefinitionHash
+			uiChanged := !bytes.Equal(uiBytes, cur.UI)
+
+			if !defChanged && !metadataChanged {
+				if !uiChanged {
+					updated = cur
+					return nil
+				}
+				nextUIRev := cur.UIRevision + 1
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE flows SET ui_json = ?, ui_revision = ?, updated_at_ns = ? WHERE id = ?
+				`, string(uiBytes), nextUIRev, nowNs, id); err != nil {
+					return err
+				}
+				updated = cur
+				updated.UIRevision = nextUIRev
+				updated.UI = uiBytes
+				updated.UpdatedAt = now
+				return nil
 			}
 			nextRev := cur.Revision + 1
 

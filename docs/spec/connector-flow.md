@@ -42,7 +42,7 @@ The reader opens no sockets. State `STARTED` accepts; `PAUSED`/`STOPPED`/`UNDEPL
 | Property | Default | Notes |
 |---|---|---|
 | `target` | — | flow **name** (resolved to an id at deploy; the id is stored in `flow_links`, so renames are safe) |
-| `content` | `encoded` | `encoded` (`${message.encoded}`: the destination's transformed output), `raw`, `source_transformed`, or `template` (`template` property) |
+| `content` | `encoded` | `encoded` (`${message.toString()}`: the destination's transformed output), `raw`, `source_transformed`, or `template` (`template` property) |
 | `ack_mode` | `stored` | `stored`: success when the target has committed the message (T1); `processed`: wait for the target's processing outcome per its reader `ack_policy` (request/reply) |
 | `processed_timeout` | 30 s | `ack_mode: processed`; timeout → retryable error (the target keeps processing; the retry is deduplicated, §4.2) |
 | `on_target_unavailable` | `retry` | `retry` (queue until the target runs; default), `error` (non-retryable) |

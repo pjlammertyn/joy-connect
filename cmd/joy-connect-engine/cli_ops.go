@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	demoflows "github.com/pjlammertyn/joy-connect/examples/flows"
 	"github.com/pjlammertyn/joy-connect/internal/audit"
 	"github.com/pjlammertyn/joy-connect/internal/authz"
 	"github.com/pjlammertyn/joy-connect/internal/config"
@@ -67,7 +68,7 @@ func prepareConfinedDataDir(dataDir string) error {
 
 func runFlow(args []string, stdout, stderr io.Writer, opts runOptions) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: joy-connect-engine flow <import|import-mirth|export|list> [flags]")
+		fmt.Fprintln(stderr, "usage: joy-connect-engine flow <import|import-mirth|install-demos|export|list> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -75,6 +76,8 @@ func runFlow(args []string, stdout, stderr io.Writer, opts runOptions) int {
 		return runFlowImport(args[1:], stdout, stderr, opts)
 	case "import-mirth":
 		return runFlowImportMirth(args[1:], stdout, stderr)
+	case "install-demos":
+		return runFlowInstallDemos(args[1:], stdout, stderr, opts)
 	case "export":
 		return runFlowExport(args[1:], stdout, stderr, opts)
 	case "list":
@@ -346,6 +349,83 @@ func runFlowList(args []string, stdout, stderr io.Writer, opts runOptions) int {
 		return 0
 	}
 	for _, f := range list {
+		fmt.Fprintf(stdout, "%s\t%s\tenabled=%v\trev=%d\n", f.ID, f.Name, f.Enabled, f.Revision)
+	}
+	return 0
+}
+
+func runFlowInstallDemos(args []string, stdout, stderr io.Writer, opts runOptions) int {
+	fs := flag.NewFlagSet("flow install-demos", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to joy-connect.toml")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, err := loadValidatedConfig(*configPath, opts.lookupEnv, stderr)
+	if err != nil {
+		return 1
+	}
+	cpDB, audStore, _, idg, err := openControlStores(cfg, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 1
+	}
+	defer func() {
+		_ = audStore.Close()
+		_ = cpDB.Close()
+	}()
+	flowStore, err := flows.NewStore(cpDB, opts.clock, idg, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "init flow store: %v\n", err)
+		return 1
+	}
+	specs := demoflows.All()
+	installed := make([]flows.Flow, 0, len(specs))
+	for _, spec := range specs {
+		in, err := flows.ImportYAML(spec.YAML)
+		if err != nil {
+			fmt.Fprintf(stderr, "parse demo flow %s: %v\n", spec.Slug, err)
+			return 1
+		}
+		in.ActorID = "cli"
+		existing, err := flowStore.GetByName(opts.ctx, in.Name)
+		if err == nil {
+			updated, uErr := flowStore.Update(opts.ctx, existing.ID, existing.Revision, flows.UpdateInput{
+				Name:        in.Name,
+				Description: in.Description,
+				Enabled:     in.Enabled,
+				Group:       in.Group,
+				Tags:        in.Tags,
+				Definition:  in.Definition,
+				UI:          in.UI,
+				Comment:     "Installed/reset built-in demo flow via CLI",
+				ActorID:     "cli",
+			})
+			if uErr != nil {
+				fmt.Fprintf(stderr, "update demo flow %s: %v\n", spec.Slug, uErr)
+				return 1
+			}
+			installed = append(installed, updated)
+			continue
+		}
+		if !errs.HasKind(err, errs.KindNotFound) {
+			fmt.Fprintf(stderr, "lookup demo flow %s: %v\n", spec.Slug, err)
+			return 1
+		}
+		in.Comment = "Installed built-in demo flow via CLI"
+		created, cErr := flowStore.Create(opts.ctx, in)
+		if cErr != nil {
+			fmt.Fprintf(stderr, "create demo flow %s: %v\n", spec.Slug, cErr)
+			return 1
+		}
+		installed = append(installed, created)
+	}
+	if *asJSON {
+		_ = json.NewEncoder(stdout).Encode(installed)
+		return 0
+	}
+	for _, f := range installed {
 		fmt.Fprintf(stdout, "%s\t%s\tenabled=%v\trev=%d\n", f.ID, f.Name, f.Enabled, f.Revision)
 	}
 	return 0

@@ -3,12 +3,19 @@
 import { ContextConsumer } from "@lit/context";
 import { SignalWatcher } from "@lit-labs/signals";
 import { LitElement, css, html, nothing } from "lit";
-import type { APIToken, SessionView, TOTPEnrollResponse } from "../../api/generated.js";
+import type { APIToken, TOTPEnrollResponse } from "../../api/generated.js";
 import { appServicesContext, type AppServices } from "../../context/app-context.js";
+
+interface PendingConfirm {
+  heading: string;
+  message: string;
+  confirmLabel: string;
+  variant: "danger" | "primary";
+  action: () => Promise<void>;
+}
 
 export class JcAccountView extends SignalWatcher(LitElement) {
   static properties = {
-    sessions: { attribute: false },
     tokens: { attribute: false },
     pendingTOTP: { attribute: false },
     totpConfirmCode: { type: String, state: true },
@@ -20,10 +27,10 @@ export class JcAccountView extends SignalWatcher(LitElement) {
     newTokenScopes: { type: String, state: true },
     newTokenDays: { type: String, state: true },
     revealedToken: { type: String, state: true },
+    confirmState: { attribute: false },
     loading: { type: Boolean, state: true },
   };
 
-  declare sessions: SessionView[];
   declare tokens: APIToken[];
   declare pendingTOTP: TOTPEnrollResponse | null;
   declare totpConfirmCode: string;
@@ -35,6 +42,7 @@ export class JcAccountView extends SignalWatcher(LitElement) {
   declare newTokenScopes: string;
   declare newTokenDays: string;
   declare revealedToken: string;
+  declare confirmState: PendingConfirm | null;
   declare loading: boolean;
 
   private readonly svc = new ContextConsumer(this, {
@@ -45,7 +53,8 @@ export class JcAccountView extends SignalWatcher(LitElement) {
   static styles = css`
     :host {
       display: grid;
-      gap: var(--jc-space-5, 20px);
+      gap: var(--jc-space-4, 16px);
+      align-content: start;
     }
     section {
       display: grid;
@@ -70,6 +79,26 @@ export class JcAccountView extends SignalWatcher(LitElement) {
       align-items: center;
       gap: 8px;
     }
+    .profile-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+    }
+    .profile-field {
+      display: grid;
+      gap: 3px;
+    }
+    .field-label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--jc-text-muted);
+    }
+    .field-value {
+      font-size: 14px;
+      font-weight: 600;
+    }
     .mono-box {
       padding: 10px 12px;
       border-radius: var(--jc-radius-md, 6px);
@@ -86,11 +115,15 @@ export class JcAccountView extends SignalWatcher(LitElement) {
       color: var(--jc-warn);
       font-weight: 600;
     }
+    .muted {
+      margin: 0;
+      font-size: 13px;
+      color: var(--jc-text-muted);
+    }
   `;
 
   constructor() {
     super();
-    this.sessions = [];
     this.tokens = [];
     this.pendingTOTP = null;
     this.totpConfirmCode = "";
@@ -102,6 +135,7 @@ export class JcAccountView extends SignalWatcher(LitElement) {
     this.newTokenScopes = "";
     this.newTokenDays = "30";
     this.revealedToken = "";
+    this.confirmState = null;
     this.loading = false;
   }
 
@@ -119,8 +153,6 @@ export class JcAccountView extends SignalWatcher(LitElement) {
     if (!s || !s.session.isAuthenticated.get()) return;
     this.loading = true;
     try {
-      const sessResp = await s.api.listMySessions();
-      this.sessions = sessResp.items ?? [];
       if (s.session.can("token:own")) {
         const tokResp = await s.api.listMyTokens();
         this.tokens = tokResp.items ?? [];
@@ -160,17 +192,25 @@ export class JcAccountView extends SignalWatcher(LitElement) {
     }
   }
 
-  private async disableTOTP() {
+  private requestDisableTOTP() {
     const s = this.services;
     if (!s) return;
-    try {
-      await s.api.disableTOTP();
-      this.recoveryCodes = [];
-      await s.session.refreshMe();
-      s.toasts.push("TOTP disabled.", "info");
-    } catch (err) {
-      s.toasts.push(err instanceof Error ? err.message : "Disable TOTP failed", "err");
-    }
+    this.confirmState = {
+      heading: "Disable TOTP MFA",
+      message: "Disabling TOTP removes your second-factor authentication requirement for future logins. Continue?",
+      confirmLabel: "Disable TOTP",
+      variant: "danger",
+      action: async () => {
+        try {
+          await s.api.disableTOTP();
+          this.recoveryCodes = [];
+          await s.session.refreshMe();
+          s.toasts.push("TOTP disabled.", "info");
+        } catch (err) {
+          s.toasts.push(err instanceof Error ? err.message : "Disable TOTP failed", "err");
+        }
+      },
+    };
   }
 
   private async changePassword(e: SubmitEvent) {
@@ -187,18 +227,6 @@ export class JcAccountView extends SignalWatcher(LitElement) {
       s.toasts.push("Password updated.", "ok");
     } catch (err) {
       s.toasts.push(err instanceof Error ? err.message : "Password change failed", "err");
-    }
-  }
-
-  private async revokeSession(id: string) {
-    const s = this.services;
-    if (!s) return;
-    try {
-      await s.api.revokeMySession(id);
-      await this.loadAccountData();
-      s.toasts.push("Session revoked.", "info");
-    } catch (err) {
-      s.toasts.push(err instanceof Error ? err.message : "Revoke failed", "err");
     }
   }
 
@@ -228,16 +256,24 @@ export class JcAccountView extends SignalWatcher(LitElement) {
     }
   }
 
-  private async revokeToken(id: string) {
+  private requestRevokeToken(id: string, name: string) {
     const s = this.services;
     if (!s) return;
-    try {
-      await s.api.revokeMyToken(id);
-      await this.loadAccountData();
-      s.toasts.push("Token revoked.", "info");
-    } catch (err) {
-      s.toasts.push(err instanceof Error ? err.message : "Revoke failed", "err");
-    }
+    this.confirmState = {
+      heading: `Revoke API Token "${name}"`,
+      message: "Any integration using this token will immediately lose access. This cannot be undone.",
+      confirmLabel: "Revoke Token",
+      variant: "danger",
+      action: async () => {
+        try {
+          await s.api.revokeMyToken(id);
+          await this.loadAccountData();
+          s.toasts.push("Token revoked.", "info");
+        } catch (err) {
+          s.toasts.push(err instanceof Error ? err.message : "Revoke failed", "err");
+        }
+      },
+    };
   }
 
   private copyText(text: string, label: string) {
@@ -247,16 +283,61 @@ export class JcAccountView extends SignalWatcher(LitElement) {
 
   render() {
     const s = this.services;
+    const me = s?.session.me.get();
     const user = s?.session.user.get();
     const restricted = Boolean(s?.session.restricted.get());
+    const authSource = user?.auth_source || me?.auth_method || "local";
+    const isLocalUser = authSource === "local";
+    const roles = (me?.bindings ?? []).map((b) =>
+      b.scope_kind && b.scope_kind !== "global" ? `${b.role_name} (${b.scope_kind}:${b.scope_value ?? ""})` : b.role_name,
+    );
 
     return html`
-      <h1>${s?.i18n.t("nav.account") ?? "Account & Security"}</h1>
+      <h1>${s?.i18n.t("nav.account") ?? "Account"}</h1>
       ${restricted
         ? html`<div class="alert" role="alert">
             ${s?.i18n.t("auth.restricted.banner") ?? "MFA enrollment required."}
           </div>`
         : nothing}
+
+      <section>
+        <div class="row">
+          <h2>Profile</h2>
+          <jc-button size="sm" variant="ghost" @click=${() => void s?.router.navigate("/security")}>
+            View Security &amp; Sessions
+          </jc-button>
+        </div>
+        <div class="profile-grid">
+          <div class="profile-field">
+            <span class="field-label">Username</span>
+            <span class="field-value">${me?.username || user?.username || "-"}</span>
+          </div>
+          <div class="profile-field">
+            <span class="field-label">Principal Type</span>
+            <span class="field-value">${me?.principal_type || user?.principal_type || "user"}</span>
+          </div>
+          <div class="profile-field">
+            <span class="field-label">Auth Source</span>
+            <span><jc-badge tone="info">${authSource}</jc-badge></span>
+          </div>
+          <div class="profile-field">
+            <span class="field-label">Status</span>
+            <span>
+              <jc-badge tone=${user?.status === "disabled" ? "err" : "ok"}>
+                ${user?.status || "active"}
+              </jc-badge>
+            </span>
+          </div>
+          <div class="profile-field">
+            <span class="field-label">Assigned Roles</span>
+            <div class="row">
+              ${roles.length === 0
+                ? html`<span class="muted">None</span>`
+                : roles.map((r) => html`<jc-badge tone="info">${r}</jc-badge>`)}
+            </div>
+          </div>
+        </div>
+      </section>
 
       <section>
         <h2>${s?.i18n.t("auth.mfa.title") ?? "Multi-Factor Authentication (TOTP)"}</h2>
@@ -270,7 +351,7 @@ export class JcAccountView extends SignalWatcher(LitElement) {
               </jc-button>`
             : nothing}
           ${user?.mfa_enabled
-            ? html`<jc-button variant="danger" @click=${this.disableTOTP}>
+            ? html`<jc-button variant="danger" @click=${() => this.requestDisableTOTP()}>
                 ${s?.i18n.t("auth.mfa.disable") ?? "Disable TOTP"}
               </jc-button>`
             : nothing}
@@ -332,65 +413,37 @@ export class JcAccountView extends SignalWatcher(LitElement) {
 
       <section>
         <h2>${s?.i18n.t("auth.password.change") ?? "Change password"}</h2>
-        <form @submit=${this.changePassword}>
-          <jc-input
-            name="current_password"
-            type="password"
-            label=${s?.i18n.t("auth.password.current") ?? "Current password"}
-            autocomplete="current-password"
-            .value=${this.currentPassword}
-            required
-            @jc-input=${(e: CustomEvent<{ value: string }>) => (this.currentPassword = e.detail.value)}
-          ></jc-input>
-          <jc-input
-            name="new_password"
-            type="password"
-            label=${s?.i18n.t("auth.password.new") ?? "New password"}
-            hint="Use at least 12 characters with mixed case, numbers, and symbols."
-            autocomplete="new-password"
-            .minlength=${12}
-            .value=${this.newPassword}
-            required
-            @jc-input=${(e: CustomEvent<{ value: string }>) => (this.newPassword = e.detail.value)}
-          ></jc-input>
-          <jc-button type="submit" variant="secondary">
-            ${s?.i18n.t("auth.password.change") ?? "Change password"}
-          </jc-button>
-        </form>
-      </section>
-
-      <section>
-        <h2>${s?.i18n.t("auth.sessions") ?? "Active Sessions"}</h2>
-        ${this.loading
-          ? html`<jc-skeleton .lines=${3}></jc-skeleton>`
-          : html`<jc-table
-              caption="My Active Sessions"
-              .columns=${[
-                { key: "app", header: "App" },
-                { key: "ip", header: "IP" },
-                { key: "mfa_satisfied", header: "MFA" },
-                {
-                  key: "actions",
-                  header: "Actions",
-                  render: (row: Record<string, unknown>) =>
-                    html`<jc-button
-                      size="sm"
-                      variant="ghost"
-                      @click=${() => void this.revokeSession(String(row.id))}
-                    >
-                      ${row.current ? "Sign out" : "Revoke"}
-                    </jc-button>`,
-                },
-              ]}
-              .rows=${this.sessions.map((sess) => ({
-                id: sess.id,
-                app: sess.app + (sess.current ? " (current)" : ""),
-                ip: sess.ip || "-",
-                mfa_satisfied: sess.mfa_satisfied ? "yes" : "no",
-                current: sess.current,
-              }))}
-              emptyText="No active sessions."
-            ></jc-table>`}
+        ${isLocalUser
+          ? html`
+              <form @submit=${this.changePassword}>
+                <jc-input
+                  name="current_password"
+                  type="password"
+                  label=${s?.i18n.t("auth.password.current") ?? "Current password"}
+                  autocomplete="current-password"
+                  .value=${this.currentPassword}
+                  required
+                  @jc-input=${(e: CustomEvent<{ value: string }>) => (this.currentPassword = e.detail.value)}
+                ></jc-input>
+                <jc-input
+                  name="new_password"
+                  type="password"
+                  label=${s?.i18n.t("auth.password.new") ?? "New password"}
+                  hint="Use at least 12 characters with mixed case, numbers, and symbols."
+                  autocomplete="new-password"
+                  .minlength=${12}
+                  .value=${this.newPassword}
+                  required
+                  @jc-input=${(e: CustomEvent<{ value: string }>) => (this.newPassword = e.detail.value)}
+                ></jc-input>
+                <jc-button type="submit" variant="secondary">
+                  ${s?.i18n.t("auth.password.change") ?? "Change password"}
+                </jc-button>
+              </form>
+            `
+          : html`<p class="muted">
+              Your password is managed by your external identity provider (${authSource.toUpperCase()}).
+            </p>`}
       </section>
 
       <jc-can permission="token:own">
@@ -416,31 +469,33 @@ export class JcAccountView extends SignalWatcher(LitElement) {
                 </jc-button>
               </div>`
             : nothing}
-          <jc-table
-            caption="Personal API Tokens"
-            .columns=${[
-              { key: "name", header: "Name" },
-              { key: "expires_at", header: "Expires" },
-              {
-                key: "actions",
-                header: "Actions",
-                render: (row: Record<string, unknown>) =>
-                  html`<jc-button
-                    size="sm"
-                    variant="danger"
-                    @click=${() => void this.revokeToken(String(row.id))}
-                  >
-                    Revoke
-                  </jc-button>`,
-              },
-            ]}
-            .rows=${this.tokens.map((t) => ({
-              id: t.id,
-              name: t.name,
-              expires_at: t.expires_at || "never",
-            }))}
-            emptyText="No personal API tokens created."
-          ></jc-table>
+          ${this.loading
+            ? html`<jc-skeleton .lines=${3}></jc-skeleton>`
+            : html`<jc-table
+                caption="Personal API Tokens"
+                .columns=${[
+                  { key: "name", header: "Name" },
+                  { key: "expires_at", header: "Expires" },
+                  {
+                    key: "actions",
+                    header: "Actions",
+                    render: (row: Record<string, unknown>) =>
+                      html`<jc-button
+                        size="sm"
+                        variant="danger"
+                        @click=${() => this.requestRevokeToken(String(row.id), String(row.name))}
+                      >
+                        Revoke
+                      </jc-button>`,
+                  },
+                ]}
+                .rows=${this.tokens.map((t) => ({
+                  id: t.id,
+                  name: t.name,
+                  expires_at: t.expires_at || "never",
+                }))}
+                emptyText="No personal API tokens created."
+              ></jc-table>`}
 
           <jc-dialog
             heading="Create Personal API Token"
@@ -470,15 +525,39 @@ export class JcAccountView extends SignalWatcher(LitElement) {
               ></jc-input>
             </form>
             <jc-button slot="footer" @click=${() => (this.tokenDialogOpen = false)}>Cancel</jc-button>
-            <jc-button slot="footer" variant="primary" @click=${() => {
-              const f = this.shadowRoot?.querySelector<HTMLFormElement>("#create-tok-form");
-              f?.requestSubmit();
-            }}>
+            <jc-button
+              slot="footer"
+              variant="primary"
+              @click=${() => {
+                const f = this.shadowRoot?.querySelector<HTMLFormElement>("#create-tok-form");
+                f?.requestSubmit();
+              }}
+            >
               Create Token
             </jc-button>
           </jc-dialog>
         </section>
       </jc-can>
+
+      <jc-dialog
+        heading=${this.confirmState?.heading ?? "Confirm"}
+        ?open=${Boolean(this.confirmState)}
+        @jc-close=${() => (this.confirmState = null)}
+      >
+        <p class="muted">${this.confirmState?.message ?? ""}</p>
+        <jc-button slot="footer" @click=${() => (this.confirmState = null)}>Cancel</jc-button>
+        <jc-button
+          slot="footer"
+          variant=${this.confirmState?.variant ?? "primary"}
+          @click=${() => {
+            const fn = this.confirmState?.action;
+            this.confirmState = null;
+            if (fn) void fn();
+          }}
+        >
+          ${this.confirmState?.confirmLabel ?? "Confirm"}
+        </jc-button>
+      </jc-dialog>
     `;
   }
 }

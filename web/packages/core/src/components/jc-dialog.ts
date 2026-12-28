@@ -21,6 +21,12 @@ export class JcDialog extends LitElement {
   private readonly dirtyNoteID = `${this.titleID}-dirty`;
 
   static styles = css`
+    :host {
+      position: fixed;
+    }
+    :host(:not([open])) {
+      display: none;
+    }
     dialog {
       border: 1px solid var(--jc-border);
       border-radius: var(--jc-radius-lg, 10px);
@@ -30,6 +36,32 @@ export class JcDialog extends LitElement {
       max-inline-size: min(560px, 94vw);
       inline-size: 100%;
       box-shadow: var(--jc-shadow-md);
+    }
+    :host([size="lg"]) dialog {
+      max-inline-size: min(780px, 94vw);
+    }
+    :host([size="xl"]) dialog {
+      max-inline-size: min(1040px, 96vw);
+    }
+    :host([size="full"]) dialog {
+      box-sizing: border-box;
+      inline-size: 90vw;
+      inline-size: 90dvw;
+      max-inline-size: 90vw;
+      max-inline-size: 90dvw;
+      block-size: 90vh;
+      block-size: 90dvh;
+      max-block-size: 90vh;
+      max-block-size: 90dvh;
+    }
+    :host([size="full"]) dialog[open] {
+      grid-template-rows: auto minmax(0, 1fr) auto auto;
+    }
+    :host([size="full"]) .body {
+      max-block-size: none;
+      min-block-size: 0;
+      display: flex;
+      flex-direction: column;
     }
     dialog[open] {
       display: grid;
@@ -46,7 +78,7 @@ export class JcDialog extends LitElement {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: var(--jc-space-4, 16px) var(--jc-space-5, 20px);
+      padding: 10px 16px;
       border-block-end: 1px solid var(--jc-border);
     }
     h1 {
@@ -54,17 +86,20 @@ export class JcDialog extends LitElement {
       font-size: var(--jc-text-lg, 16px);
     }
     .body {
-      padding: var(--jc-space-4, 16px) var(--jc-space-5, 20px);
+      padding: 12px 16px;
+      max-block-size: min(86dvh, 880px);
+      overflow: auto;
+      scrollbar-gutter: stable;
     }
     .foot {
       display: flex;
       justify-content: flex-end;
       gap: 8px;
-      padding: var(--jc-space-3, 12px) var(--jc-space-5, 20px);
+      padding: 10px 16px;
       border-block-start: 1px solid var(--jc-border);
     }
     .dirty-banner {
-      padding: var(--jc-space-2, 8px) var(--jc-space-5, 20px);
+      padding: 4px 16px;
       color: var(--jc-warn);
       font-size: var(--jc-text-xs, 12px);
       visibility: hidden;

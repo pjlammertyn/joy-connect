@@ -55,13 +55,14 @@ type Document interface {
 
 // ParseOptions controls parser resource limits and format handling.
 type ParseOptions struct {
-	MaxSize       int
-	MaxDepth      int
-	Strict        bool
-	AllowCRLF     bool
-	AllowLF       bool
-	AllowLeading  bool
-	AllowTrailing bool
+	MaxSize         int
+	MaxDepth        int
+	Strict          bool
+	StripNamespaces bool
+	AllowCRLF       bool
+	AllowLF         bool
+	AllowLeading    bool
+	AllowTrailing   bool
 }
 
 // DataType constructs or parses Documents of a specific format.

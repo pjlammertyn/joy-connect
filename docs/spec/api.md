@@ -205,9 +205,10 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 | `POST /auth/bootstrap` | none (one-time token) | first admin |
 | `POST /auth/login`, `POST /auth/logout` | none / session | §3.2; response includes `csrf_token`, `must_change_password`, `mfa_required` |
 | `GET /auth/oidc/login`, `GET /auth/oidc/callback` | none | §3.6 |
-| `GET /auth/me` | authenticated | principal, effective permissions summary, bindings, csrf token |
+| `GET /auth/me` | authenticated | principal, effective permissions summary, bindings, csrf token, `local_auth_enabled`, `oidc_enabled`, `ldap_enabled` |
 | `POST /me/password` | authenticated | requires current password |
 | `GET/POST/DELETE /me/tokens[/{id}]`, `GET/DELETE /me/sessions[/{id}]` | `token:own` / authenticated | |
+| `GET /me/session-history` | authenticated | current user's authentication and session lifecycle history (newest first, `limit` up to 500) |
 | `POST /me/mfa/totp`, `POST /me/mfa/totp/confirm`, `DELETE /me/mfa/totp`, `POST /me/mfa/recovery-codes` | authenticated | |
 
 ### 5.2 Users, roles, tokens, approvals
@@ -215,6 +216,7 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 | Method + path | P |
 |---|---|
 | `GET/POST /users`, `GET/PUT/DELETE /users/{id}`, `POST /users/{id}/disable|enable|unlock|reset-password|revoke-sessions` | `user:read` / `user:write` / `session:revoke_any` |
+| `GET /sessions`, `GET /sessions/history`, `DELETE /sessions/{id}` | `user:read` / `session:revoke_any` (Designer BFF only for `DELETE`) |
 | `GET/POST /roles`, `GET/PUT/DELETE /roles/{name}` | `user:read` / `role:write` |
 | `GET/PUT /users/{id}/bindings` | `user:read` / `role:write` (+ `four_eyes`) |
 | `GET /tokens`, `DELETE /tokens/{id}` | `token:any` |
@@ -224,8 +226,9 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 
 | Method + path | P | Notes |
 |---|---|---|
-| `GET /flows` | `flow:read` | filter `state`, `tag`, `q`; scoped |
-| `POST /flows`, `PUT/PATCH /flows/{id}`, `DELETE /flows/{id}` | `flow:write` / `flow:delete` | validates DAG (acyclic, no same-input diamond); ETag/If-Match; delete requires undeployed and no link dependents (or `force`) |
+| `GET /flows` | `flow:read` | filter `state`, `tag`, `q`, `deployed=true` (Viewer hides undeployed flows); scoped |
+| `POST /flows`, `PUT/PATCH /flows/{id}`, `DELETE /flows/{id}` | `flow:write` / `flow:delete` | validates DAG (acyclic, no same-input diamond); ETag/If-Match; no-op saves do not create duplicate revisions; supports `initial_state` (`started` \| `stopped`, default `started`) and multi-step edge `filters`/`transformers`/`response_transformers`; delete requires undeployed and no link dependents (or `force`) |
+| `POST /flows/demos` | `flow:write` | installs built-in HL7 MLLP demo flows (Sync No-Queue and Queued Dummy-ACK) |
 | `GET /flows/{id}/revisions[/{rev}]`, `POST /flows/{id}/rollback` | `flow:read` / `flow:deploy` | rollback creates a new revision |
 | `POST /flows/{id}/deploy|undeploy|redeploy` | `flow:deploy` | async; `grant_pending` blocks |
 | `POST /flows/{id}/start|stop|pause|resume` | `flow:operate` | `stop?mode=drain|force` |
@@ -235,7 +238,7 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 | `GET /flows/{id}/links`, `GET /flow-graph` | `flow:read` | cross-flow links filtered by scope |
 | `GET/PUT /flows/{id}/nodes/{node_id}/checkpoint`, `POST /flows/{id}/nodes/{node_id}/poll` | `flow:read` / `flow:operate` | for `input` pollers; `dry_run` |
 | `POST /flows/{id}/queues/{node_id}/pause|resume|retry` | `flow:operate` | for `output` connector queues |
-| `POST /import/flow`, `GET /export/flow/{id}` | `flow:write` / `flow:read` | YAML (`kind: Flow`); secrets as `${secret:name}` placeholders |
+| `POST /import/flow`, `GET /export/flow/{id}` | `flow:write` / `flow:read` | YAML (`kind: Flow`); secrets as `${secret:name}` placeholders; blocked in Viewer BFF along with `/flows/{id}/export*` |
 
 ### 5.4 Messages (see `msglog.md` §8 for search semantics)
 
@@ -256,9 +259,10 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 | Method + path | P |
 |---|---|
 | `POST /scripts/test`, `POST /scripts/lint` | `script:test` (live mode: `script:live`) |
-| `POST /flows/{id}/debug/sessions`, `GET/DELETE /debug/sessions/{sid}` | `script:test` (Designer BFF only; blocked in Viewer) |
+| `POST /flows/{id}/debug/sessions`, `POST /debug/library-sessions`, `GET/DELETE /debug/sessions/{sid}` | `script:test` (Designer BFF only; blocked in Viewer) |
 | `POST /debug/sessions/{sid}/command`, `PUT /debug/sessions/{sid}/breakpoints`, `POST /debug/sessions/{sid}/eval` | `script:test` (Designer BFF only) |
 | `/libraries…`, `GET /snippets`, `GET /library-index` | `library:*` (`libraries.md` §11.2) |
+| `GET/POST /library-versions`, `POST /library-versions/{name}/{version}/publish\|test`, `GET /library-versions/{name}/where-used`, `DELETE /library-versions/{name}/{version}`, `DELETE /library-versions/{name}` | `library:*` / `script:test` (`libraries.md` §11.2) |
 | `GET /connections[/{name}]`, `GET /connections/{name}/used-by` | `connection:read` |
 | `POST/PUT/DELETE /connections[/{name}]` | `connection:write` (+ `four_eyes`) |
 | `POST /connections/{name}/test` | `connection:test` |

@@ -39,6 +39,12 @@ const ICON_PATHS = {
   eye: svg`<path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6z" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="12" r="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/>`,
   "eye-off": svg`<path d="M3 3l18 18M10.5 6.2A10 10 0 0122 12s-4 6-10 6a10 10 0 01-5.5-1.7M5 8.5C3.2 10.2 2 12 2 12s4 6 10 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>`,
   circle: svg`<circle cx="12" cy="12" r="6" fill="none" stroke="currentColor" stroke-width="2"/>`,
+  debug: svg`<path d="M8 10h8v4a4 4 0 0 1-8 0v-4zM9.5 10V8.5a2.5 2.5 0 0 1 5 0V10M9 5l1.5 2M15 5l-1.5 2M5 12h3M16 12h3M5.5 8.5L8 10.5M18.5 8.5L16 10.5M5.5 16.5L8 14.5M18.5 16.5L16 14.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`,
+  "debug-continue": svg`<rect x="4" y="5" width="2.5" height="14" rx="0.8" fill="currentColor"/><polygon points="9.5,5 20,12 9.5,19" fill="currentColor"/>`,
+  "debug-step-over": svg`<path d="M5 13a7 7 0 0 1 13.5-2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M15 11h4V7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="18" r="2.2" fill="currentColor"/>`,
+  "debug-step-into": svg`<path d="M12 4v10m-4.5-4L12 14.5 16.5 10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="19" r="2.2" fill="currentColor"/>`,
+  "debug-step-out": svg`<path d="M12 14.5V4.5m-4.5 4.5L12 4.5 16.5 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="19" r="2.2" fill="currentColor"/>`,
+  "debug-stop": svg`<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/>`,
 } as const satisfies Record<string, TemplateResult>;
 
 export type IconName = keyof typeof ICON_PATHS;

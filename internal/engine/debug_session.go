@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/datatype"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/flows"
+	"github.com/pjlammertyn/joy-connect/internal/library"
 	"github.com/pjlammertyn/joy-connect/internal/script"
 )
 
@@ -280,6 +282,7 @@ func (m *Manager) StartDebugSession(ctx context.Context, req StartDebugSessionRe
 		}
 		return DebugSessionView{}, errs.New(errs.KindValidation, "no_input_node", "flow has no enabled input nodes")
 	}
+	edgeByKey := make(map[string]flows.Edge, len(def.Edges))
 	for _, e := range def.Edges {
 		if e.Enabled != nil && !*e.Enabled {
 			continue
@@ -287,12 +290,13 @@ func (m *Manager) StartDebugSession(ctx context.Context, req StartDebugSessionRe
 		if _, ok1 := nodeByID[e.From]; ok1 {
 			if _, ok2 := nodeByID[e.To]; ok2 {
 				adj[e.From] = append(adj[e.From], e.To)
+				edgeByKey[edgeScriptKey(e.From, e.To)] = e
 			}
 		}
 	}
 
 	_ = m.ReloadLookups(ctx)
-	libs, _ := m.live.PublishedLibrarySources(ctx)
+	libs, _ := m.publishedLibraries(ctx)
 
 	m.debugMu.Lock()
 	if m.countActiveDebugSessionsLocked() >= m.debugMaxSessions {
@@ -337,7 +341,7 @@ func (m *Manager) StartDebugSession(ctx context.Context, req StartDebugSessionRe
 	m.debugSessions[sid] = sess
 	m.debugMu.Unlock()
 
-	go m.runDebugDAG(simCtx, sess, fl.ID, flowName, def, nodeByID, adj, inputNode, libs, req)
+	go m.runDebugDAG(simCtx, sess, fl.ID, flowName, def, nodeByID, edgeByKey, adj, inputNode, libs, req)
 
 	return sess.waitStateChange(200 * time.Millisecond), nil
 }
@@ -437,6 +441,7 @@ func (m *Manager) runDebugDAG(
 	flowID, flowName string,
 	def flows.Definition,
 	nodeByID map[string]flows.Node,
+	edgeByKey map[string]flows.Edge,
 	adj map[string][]string,
 	inputNode flows.Node,
 	libs map[string]script.LibrarySource,
@@ -530,7 +535,7 @@ func (m *Manager) runDebugDAG(
 	if inboundType == "" {
 		inboundType = datatype.TypeHL7v2
 	}
-	doc, pErr := parsePayload(inboundType, procRaw)
+	doc, pErr := parsePayloadWithProps(inboundType, procRaw, inputNode.InboundProperties)
 	if pErr != nil {
 		sess.addTrace(DebugNodeTrace{NodeID: inputNode.ID, NodeName: inputNode.Name, NodeKind: "input", Role: "parse", Status: "ERROR", Error: pErr.Error()})
 		failOrStop(pErr)
@@ -596,6 +601,7 @@ func (m *Manager) runDebugDAG(
 
 	// 6. Downstream BFS DAG traversal (branch isolated)
 	type branch struct {
+		fromID   string
 		nodeID   string
 		doc      datatype.Document
 		dataType string
@@ -605,6 +611,7 @@ func (m *Manager) runDebugDAG(
 	var queue []branch
 	for _, nextID := range adj[inputNode.ID] {
 		queue = append(queue, branch{
+			fromID:   inputNode.ID,
 			nodeID:   nextID,
 			doc:      doc.Clone(),
 			dataType: outboundType,
@@ -626,6 +633,7 @@ func (m *Manager) runDebugDAG(
 		if !ok {
 			continue
 		}
+		edge := edgeByKey[edgeScriptKey(cur.fromID, node.ID)]
 
 		inDT := cur.dataType
 		outDT := datatype.NormalizeType(node.OutboundType)
@@ -634,38 +642,116 @@ func (m *Manager) runDebugDAG(
 		}
 		connMap := make(map[string]any)
 
-		// Node filter
-		if node.Filter != nil && strings.TrimSpace(node.Filter.Script) != "" {
-			out, err := m.script.RunDebug(ctx, script.DebugRunRequest{
-				Target: script.BreakpointTarget{Scope: "node", NodeID: node.ID, Role: "filter", Enabled: true},
-				Source: script.Source{Name: node.ID + ".filter", Kind: script.KindFilter, Language: effectiveScriptLang(def.ScriptLanguage, node.Filter.Language), Code: node.Filter.Script, Libraries: libs},
-				Input: script.Input{
-					MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: node.ID, ReceivedAt: now,
-					InboundType: inDT, Document: cur.doc.Clone(), SourceMap: srcAnyMap, FlowMap: cur.flowMap, ConnectorMap: connMap,
-					GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true, MetadataSchema: schema,
-				},
-				Controller: sess.ctrl,
+		// Edge filters (fallback to legacy node filter only when edge defines neither Filters nor Filter)
+		type debugStep struct {
+			target script.BreakpointTarget
+			name   string
+			op     string
+			spec   flows.ScriptSpec
+		}
+		var filterSteps []debugStep
+		hasEdgeFilterList := len(edge.Filters) > 0
+		hasEdgeFilterDef := hasEdgeFilterList || (edge.Filter != nil && strings.TrimSpace(edge.Filter.Script) != "")
+		if active := edge.ActiveFilters(); len(active) > 0 {
+			for idx, st := range active {
+				role := "filter"
+				name := cur.fromID + "->" + node.ID + ".filter"
+				if hasEdgeFilterList {
+					role = fmt.Sprintf("filter:%d", idx)
+					name = fmt.Sprintf("%s->%s.filter[%d]", cur.fromID, node.ID, idx)
+				}
+				op := strings.ToUpper(strings.TrimSpace(st.Operator))
+				if op == "" {
+					op = "AND"
+				}
+				filterSteps = append(filterSteps, debugStep{
+					target: script.BreakpointTarget{Scope: "edge", EdgeFrom: cur.fromID, EdgeTo: node.ID, Role: role, Enabled: true},
+					name:   name,
+					op:     op,
+					spec:   st.ToScriptSpec(),
+				})
+			}
+		} else if !hasEdgeFilterDef && node.Filter != nil && strings.TrimSpace(node.Filter.Script) != "" {
+			filterSteps = append(filterSteps, debugStep{
+				target: script.BreakpointTarget{Scope: "node", NodeID: node.ID, Role: "filter", Enabled: true},
+				name:   node.ID + ".filter",
+				op:     "AND",
+				spec:   *node.Filter,
 			})
-			if err != nil {
-				sess.addTrace(DebugNodeTrace{NodeID: node.ID, NodeName: node.Name, NodeKind: string(node.Kind), Role: "filter", Status: "ERROR", Error: err.Error()})
-				failOrStop(err)
+		}
+		if len(filterSteps) > 0 {
+			accepted := true
+			failed := false
+			for idx, st := range filterSteps {
+				if idx > 0 {
+					if st.op == "OR" {
+						if accepted {
+							continue
+						}
+					} else if !accepted {
+						continue
+					}
+				}
+				out, err := m.script.RunDebug(ctx, script.DebugRunRequest{
+					Target: st.target,
+					Source: script.Source{Name: st.name, Kind: script.KindFilter, Language: effectiveScriptLang(def.ScriptLanguage, st.spec.Language), Code: st.spec.Script, Libraries: libs},
+					Input: script.Input{
+						MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: node.ID, ReceivedAt: now,
+						InboundType: inDT, Document: cur.doc.Clone(), SourceMap: srcAnyMap, FlowMap: cur.flowMap, ConnectorMap: connMap,
+						GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true, MetadataSchema: schema,
+					},
+					Controller: sess.ctrl,
+				})
+				if err != nil {
+					sess.addTrace(DebugNodeTrace{NodeID: node.ID, NodeName: node.Name, NodeKind: string(node.Kind), Role: st.target.Role, Status: "ERROR", Error: err.Error()})
+					failOrStop(err)
+					failed = true
+					break
+				}
+				mergeMeta(cur.meta, out.Metadata)
+				maps.Copy(cur.flowMap, out.FlowMap)
+				maps.Copy(connMap, out.ConnectorMap)
+				accepted = out.Accepted
+			}
+			if failed {
 				return
 			}
-			mergeMeta(cur.meta, out.Metadata)
-			maps.Copy(cur.flowMap, out.FlowMap)
-			maps.Copy(connMap, out.ConnectorMap)
-			if !out.Accepted {
+			if !accepted {
 				sess.addTrace(DebugNodeTrace{NodeID: node.ID, NodeName: node.Name, NodeKind: string(node.Kind), Role: "filter", Status: "FILTERED", Metadata: cloneStrMap(cur.meta)})
 				continue
 			}
 		}
 
-		// Node transformer
+		// Edge transformers (fallback to legacy node transformer only when edge defines neither Transformers nor Transformer)
 		var encoded []byte
-		if node.Transformer != nil && strings.TrimSpace(node.Transformer.Script) != "" {
+		var xformSteps []debugStep
+		hasEdgeXformList := len(edge.Transformers) > 0
+		hasEdgeXformDef := hasEdgeXformList || (edge.Transformer != nil && strings.TrimSpace(edge.Transformer.Script) != "")
+		if active := edge.ActiveTransformers(); len(active) > 0 {
+			for idx, st := range active {
+				role := "transformer"
+				name := cur.fromID + "->" + node.ID + ".transformer"
+				if hasEdgeXformList {
+					role = fmt.Sprintf("transformer:%d", idx)
+					name = fmt.Sprintf("%s->%s.transformer[%d]", cur.fromID, node.ID, idx)
+				}
+				xformSteps = append(xformSteps, debugStep{
+					target: script.BreakpointTarget{Scope: "edge", EdgeFrom: cur.fromID, EdgeTo: node.ID, Role: role, Enabled: true},
+					name:   name,
+					spec:   st.ToScriptSpec(),
+				})
+			}
+		} else if !hasEdgeXformDef && node.Transformer != nil && strings.TrimSpace(node.Transformer.Script) != "" {
+			xformSteps = append(xformSteps, debugStep{
+				target: script.BreakpointTarget{Scope: "node", NodeID: node.ID, Role: "transformer", Enabled: true},
+				name:   node.ID + ".transformer",
+				spec:   *node.Transformer,
+			})
+		}
+		for _, st := range xformSteps {
 			out, err := m.script.RunDebug(ctx, script.DebugRunRequest{
-				Target: script.BreakpointTarget{Scope: "node", NodeID: node.ID, Role: "transformer", Enabled: true},
-				Source: script.Source{Name: node.ID + ".transformer", Kind: script.KindTransformer, Language: effectiveScriptLang(def.ScriptLanguage, node.Transformer.Language), Code: node.Transformer.Script, Libraries: libs},
+				Target: st.target,
+				Source: script.Source{Name: st.name, Kind: script.KindTransformer, Language: effectiveScriptLang(def.ScriptLanguage, st.spec.Language), Code: st.spec.Script, Libraries: libs},
 				Input: script.Input{
 					MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: node.ID, ReceivedAt: now,
 					InboundType: inDT, OutboundType: outDT, Document: cur.doc, SourceMap: srcAnyMap, FlowMap: cur.flowMap, ConnectorMap: connMap,
@@ -674,7 +760,7 @@ func (m *Manager) runDebugDAG(
 				Controller: sess.ctrl,
 			})
 			if err != nil {
-				sess.addTrace(DebugNodeTrace{NodeID: node.ID, NodeName: node.Name, NodeKind: string(node.Kind), Role: "transformer", Status: "ERROR", Error: err.Error()})
+				sess.addTrace(DebugNodeTrace{NodeID: node.ID, NodeName: node.Name, NodeKind: string(node.Kind), Role: st.target.Role, Status: "ERROR", Error: err.Error()})
 				failOrStop(err)
 				return
 			}
@@ -685,12 +771,13 @@ func (m *Manager) runDebugDAG(
 			mergeMeta(cur.meta, out.Metadata)
 			maps.Copy(cur.flowMap, out.FlowMap)
 			maps.Copy(connMap, out.ConnectorMap)
-			sess.addTrace(DebugNodeTrace{NodeID: node.ID, NodeName: node.Name, NodeKind: string(node.Kind), Role: "transformer", Status: "TRANSFORMED", OutputPreview: truncatePreview(string(encoded)), Metadata: cloneStrMap(cur.meta)})
+			sess.addTrace(DebugNodeTrace{NodeID: node.ID, NodeName: node.Name, NodeKind: string(node.Kind), Role: st.target.Role, Status: "TRANSFORMED", OutputPreview: truncatePreview(string(encoded)), Metadata: cloneStrMap(cur.meta)})
 		}
 
 		if node.Kind == flows.NodeInternal {
 			for _, childID := range adj[node.ID] {
 				queue = append(queue, branch{
+					fromID:   node.ID,
 					nodeID:   childID,
 					doc:      cur.doc.Clone(),
 					dataType: outDT,
@@ -704,14 +791,14 @@ func (m *Manager) runDebugDAG(
 		// Output dry-run serialization (zero real network/file/livestore IO)
 		if encoded == nil {
 			var err error
-			encoded, err = cur.doc.Serialize()
+			encoded, err = serializeDocumentWithProps(cur.doc, outDT, node.OutboundProperties)
 			if err != nil {
 				sess.addTrace(DebugNodeTrace{NodeID: node.ID, NodeName: node.Name, NodeKind: "output", Role: "encode", Status: "ERROR", Error: err.Error()})
 				failOrStop(err)
 				return
 			}
 		}
-		if tmpl := strings.TrimSpace(node.Template); tmpl != "" && tmpl != "${message.encoded}" {
+		if tmpl := strings.TrimSpace(node.Template); !isDefaultPayloadTemplate(tmpl) {
 			encoded = []byte(renderConnectorTemplate(tmpl, string(encoded), 0, cur.meta, cur.flowMap))
 		}
 		finalOutputs[node.ID] = string(encoded)
@@ -794,6 +881,155 @@ func (m *Manager) runDebugDAG(
 	}
 
 	sess.setTerminal("completed", "", finalOutputs)
+}
+
+// StartLibraryDebugSessionRequest configures an interactive Lua library simulation & debug session.
+type StartLibraryDebugSessionRequest struct {
+	Name        string                    `json:"name"`
+	Version     string                    `json:"version,omitempty"`
+	Code        string                    `json:"code,omitempty"`
+	HarnessCode string                    `json:"harness_code"`
+	Breakpoints []script.BreakpointTarget `json:"breakpoints,omitempty"`
+	StopOnEntry bool                      `json:"stop_on_entry,omitempty"`
+	OwnerID     string                    `json:"-"`
+}
+
+// StartLibraryDebugSession starts an isolated simulation & interactive Lua debug session for a library module.
+func (m *Manager) StartLibraryDebugSession(ctx context.Context, req StartLibraryDebugSessionRequest) (DebugSessionView, error) {
+	if err := library.ValidateName(strings.TrimSpace(req.Name), false); err != nil {
+		return DebugSessionView{}, err
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if strings.TrimSpace(req.HarnessCode) == "" {
+		return DebugSessionView{}, errs.New(errs.KindValidation, "empty_harness_code", "harness_code is required")
+	}
+
+	libs, _ := m.publishedLibraries(ctx)
+	if strings.TrimSpace(req.Code) != "" {
+		libs[req.Name] = script.LibrarySource{
+			Name:    req.Name,
+			Version: req.Version,
+			Code:    req.Code,
+		}
+	} else if m.libraries != nil {
+		lv, err := m.libraries.Get(ctx, req.Name, req.Version)
+		if err != nil {
+			return DebugSessionView{}, err
+		}
+		libs[req.Name] = script.LibrarySource{
+			Name:    lv.Name,
+			Version: lv.Version,
+			Code:    lv.Code,
+		}
+	}
+
+	m.debugMu.Lock()
+	if m.countActiveDebugSessionsLocked() >= m.debugMaxSessions {
+		m.debugMu.Unlock()
+		return DebugSessionView{}, errs.New(errs.KindBusy, "debug_sessions_limit", fmt.Sprintf("maximum concurrent debug sessions (%d) reached", m.debugMaxSessions))
+	}
+	sid := fmt.Sprintf("dbg-%d-%d", m.clk.Now().Unix(), m.debugSeq.Add(1))
+	simCtx, cancel := context.WithCancel(context.Background())
+
+	now := m.clk.Now().UTC()
+	bps := append([]script.BreakpointTarget(nil), req.Breakpoints...)
+	if bps == nil {
+		bps = []script.BreakpointTarget{}
+	}
+	flowKey := "library:" + req.Name
+
+	sess := &debugSession{
+		mgr:      m,
+		id:       sid,
+		flowID:   flowKey,
+		ownerID:  req.OwnerID,
+		cancel:   cancel,
+		notifyCh: make(chan struct{}),
+		view: DebugSessionView{
+			ID:          sid,
+			FlowID:      flowKey,
+			OwnerID:     req.OwnerID,
+			State:       "running",
+			InputNodeID: "harness",
+			Breakpoints: bps,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+	}
+	sess.ctrl = script.NewDebugController(req.Breakpoints, req.StopOnEntry, func(snap script.DebugPauseSnapshot) {
+		sess.setPaused(snap)
+	})
+	sess.idleTimer = time.AfterFunc(m.debugIdleTimeout, func() {
+		sess.ctrl.Stop()
+		cancel()
+		sess.setTerminal("stopped", "debug session expired after idle timeout", nil)
+	})
+	m.debugSessions[sid] = sess
+	m.debugMu.Unlock()
+
+	go m.runDebugLibrary(simCtx, sess, req, libs)
+
+	return sess.waitStateChange(200 * time.Millisecond), nil
+}
+
+func (m *Manager) runDebugLibrary(
+	ctx context.Context,
+	sess *debugSession,
+	req StartLibraryDebugSessionRequest,
+	libs map[string]script.LibrarySource,
+) {
+	// Prefix on the same line so line 1 in harness_code stays line 1 in Lua stack/breakpoints.
+	wrapped := "function send(msg, ctx) " + req.HarnessCode + "\nend"
+	out, err := m.script.RunDebug(ctx, script.DebugRunRequest{
+		Target: script.BreakpointTarget{Scope: "node", NodeID: "harness", Role: "dest", Enabled: true},
+		Source: script.Source{
+			Name:      "harness",
+			Kind:      script.KindScriptDest,
+			Code:      wrapped,
+			Libraries: libs,
+		},
+		Input: script.Input{
+			FlowID:           "library:" + req.Name,
+			ConnectorName:    "harness",
+			InboundType:      "raw",
+			OutboundType:     "raw",
+			DisableGlobalMap: true,
+			DryRun:           true,
+		},
+		Controller: sess.ctrl,
+	})
+	if err != nil {
+		if sess.ctrl.IsStopped() || ctx.Err() != nil {
+			sess.setTerminal("stopped", "", nil)
+		} else {
+			sess.setTerminal("error", err.Error(), nil)
+		}
+		return
+	}
+
+	resultStr := string(out.RawOutput)
+	trimmed := strings.TrimSpace(resultStr)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		var buf bytes.Buffer
+		if json.Indent(&buf, []byte(trimmed), "", "  ") == nil {
+			resultStr = buf.String()
+		}
+	}
+	finals := map[string]string{"result": resultStr}
+	if len(out.Logs) > 0 {
+		if b, mErr := json.Marshal(out.Logs); mErr == nil {
+			finals["logs"] = string(b)
+		}
+	}
+	sess.addTrace(DebugNodeTrace{
+		NodeID:        "harness",
+		NodeName:      req.Name,
+		NodeKind:      "library",
+		Role:          "dest",
+		Status:        "ok",
+		OutputPreview: truncatePreview(resultStr),
+	})
+	sess.setTerminal("completed", "", finals)
 }
 
 func truncatePreview(s string) string {

@@ -23,6 +23,7 @@ type FlowRouteDeps struct {
 	Store       *flows.Store
 	Authz       *authz.Evaluator
 	ConnVal     flows.ConnectorValidator
+	IsDeployed  func(flowID string) bool
 	SSE         *SSEHub
 	Cursor      *CursorSigner
 	MaxBodySize int64
@@ -124,7 +125,7 @@ func RegisterFlowRoutes(reg *Registry, deps FlowRouteDeps) error {
 			Audit:        AuditNone,
 			RateClass:    RateDefault,
 			Responses:    map[int]reflect.Type{http.StatusOK: reflect.TypeOf(FlowsListResponse{})},
-			Handler:      makeListFlowsHandler(deps.Store, signer),
+			Handler:      makeListFlowsHandler(deps.Store, signer, deps.IsDeployed),
 		},
 		{
 			Method:       http.MethodPost,
@@ -541,7 +542,7 @@ func flowScopeResolver(store *flows.Store) ScopeResolver {
 	}
 }
 
-func makeListFlowsHandler(store *flows.Store, signer *CursorSigner) http.Handler {
+func makeListFlowsHandler(store *flows.Store, signer *CursorSigner, isDeployed func(flowID string) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ac, _ := AuthFromContext(r.Context())
 		q := r.URL.Query()
@@ -561,6 +562,16 @@ func makeListFlowsHandler(store *flows.Store, signer *CursorSigner) http.Handler
 			}
 			wantEnabled = &b
 		}
+		deployedParam := strings.TrimSpace(q.Get("deployed"))
+		var wantDeployed *bool
+		if deployedParam != "" {
+			b, err := strconv.ParseBool(deployedParam)
+			if err != nil {
+				WriteProblem(w, r, errs.New(errs.KindBadRequest, "invalid_filter", "deployed filter must be true or false"))
+				return
+			}
+			wantDeployed = &b
+		}
 
 		limit := 50
 		if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
@@ -573,10 +584,11 @@ func makeListFlowsHandler(store *flows.Store, signer *CursorSigner) http.Handler
 		}
 
 		fHash := FilterHash(map[string]string{
-			"tag":     tag,
-			"group":   group,
-			"q":       query,
-			"enabled": enabledParam,
+			"tag":      tag,
+			"group":    group,
+			"q":        query,
+			"enabled":  enabledParam,
+			"deployed": deployedParam,
 		})
 		var cur flowPageCursor
 		if rawCur := strings.TrimSpace(q.Get("cursor")); rawCur != "" {
@@ -599,6 +611,9 @@ func makeListFlowsHandler(store *flows.Store, signer *CursorSigner) http.Handler
 		filtered := make([]flows.Flow, 0, len(all))
 		for _, f := range all {
 			if wantEnabled != nil && f.Enabled != *wantEnabled {
+				continue
+			}
+			if wantDeployed != nil && isDeployed != nil && isDeployed(f.ID) != *wantDeployed {
 				continue
 			}
 			if cur.AfterName != "" && f.Name <= cur.AfterName {

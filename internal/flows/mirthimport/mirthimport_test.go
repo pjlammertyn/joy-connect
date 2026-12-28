@@ -83,6 +83,28 @@ const sampleADTChannelXML = `<?xml version="1.0" encoding="UTF-8"?>
           <retryIntervalMillis>3000</retryIntervalMillis>
         </queueConnectorProperties>
       </properties>
+      <filter>
+        <elements>
+          <com.mirth.connect.plugins.rulebuilder.RuleBuilderRule>
+            <name>Dest Only A01</name>
+            <operator>NONE</operator>
+            <field>MSH.9.2</field>
+            <condition>EQUALS</condition>
+            <values><string>A01</string></values>
+          </com.mirth.connect.plugins.rulebuilder.RuleBuilderRule>
+        </elements>
+      </filter>
+      <transformer>
+        <inboundDataType>HL7V2</inboundDataType>
+        <outboundDataType>HL7V2</outboundDataType>
+        <elements>
+          <com.mirth.connect.plugins.messagebuilder.MessageBuilderStep>
+            <name>Tag Dest</name>
+            <messageSegment>MSH.5.1</messageSegment>
+            <mapping>'RIS'</mapping>
+          </com.mirth.connect.plugins.messagebuilder.MessageBuilderStep>
+        </elements>
+      </transformer>
       <responseTransformer>
         <inboundDataType>HL7V2</inboundDataType>
         <outboundDataType>HL7V2</outboundDataType>
@@ -141,6 +163,19 @@ func TestConvertMirthADTChannelJSAndWriteResult(t *testing.T) {
 	if !strings.Contains(res.Input.Definition.Nodes[0].Filter.Script, `msg.get("MSH.9.1")`) {
 		t.Fatalf("expected converted JS filter, got %q", res.Input.Definition.Nodes[0].Filter.Script)
 	}
+	// Destination filter/transformer must land on the incoming edge, while response_transformer stays on the node.
+	if res.Input.Definition.Nodes[1].Filter != nil || res.Input.Definition.Nodes[1].Transformer != nil {
+		t.Fatalf("expected destination filter/transformer moved to edge, got node=%+v", res.Input.Definition.Nodes[1])
+	}
+	if res.Input.Definition.Nodes[1].ResponseTransformer == nil {
+		t.Fatal("expected destination response_transformer to stay on node")
+	}
+	if res.Input.Definition.Edges[0].Filter == nil || !strings.Contains(res.Input.Definition.Edges[0].Filter.Script, `msg.get("MSH.9.2")`) {
+		t.Fatalf("expected destination filter on edge, got %+v", res.Input.Definition.Edges[0].Filter)
+	}
+	if res.Input.Definition.Edges[0].Transformer == nil || !strings.Contains(res.Input.Definition.Edges[0].Transformer.Script, `msg.set("MSH.5.1"`) {
+		t.Fatalf("expected destination transformer on edge, got %+v", res.Input.Definition.Edges[0].Transformer)
+	}
 	if res.Input.Definition.Scripts.Postprocess != nil {
 		t.Fatal("expected trivial 'return;' postprocess script to be omitted")
 	}
@@ -165,6 +200,12 @@ func TestConvertMirthADTChannelJSAndWriteResult(t *testing.T) {
 	}
 	if roundTrip.Definition.Nodes[0].Transformer == nil || !strings.Contains(roundTrip.Definition.Nodes[0].Transformer.Script, "ctx.flow_map.set") {
 		t.Fatalf("roundtrip transformer missing resolved script: %+v", roundTrip.Definition.Nodes[0].Transformer)
+	}
+	if roundTrip.Definition.Edges[0].Filter == nil || !strings.Contains(roundTrip.Definition.Edges[0].Filter.Script, `msg.get("MSH.9.2")`) {
+		t.Fatalf("roundtrip edge filter missing resolved script: %+v", roundTrip.Definition.Edges[0].Filter)
+	}
+	if roundTrip.Definition.Edges[0].Transformer == nil || !strings.Contains(roundTrip.Definition.Edges[0].Transformer.Script, `msg.set("MSH.5.1"`) {
+		t.Fatalf("roundtrip edge transformer missing resolved script: %+v", roundTrip.Definition.Edges[0].Transformer)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "migration-report.json")); err != nil {
 		t.Fatalf("expected migration-report.json: %v", err)
@@ -247,5 +288,44 @@ func TestConvertMirthFileHTTPDatabaseChannelWriterAndLuaHints(t *testing.T) {
 	}
 	if res.Input.Definition.Nodes[1].Type != "http-sender" || res.Input.Definition.Nodes[2].Type != "script-dest" || res.Input.Definition.Nodes[3].Type != "flow-writer" {
 		t.Fatalf("unexpected destination connector types: %+v", res.Input.Definition.Nodes)
+	}
+}
+
+func TestConvertMirthChannelInitialState(t *testing.T) {
+	stoppedXML := []byte(`<channel version="4.5.0">
+  <name>Stopped Bridge</name>
+  <sourceConnector><name>source</name><transportName>Channel Reader</transportName><mode>SOURCE</mode></sourceConnector>
+  <destinationConnectors/>
+  <properties><initialState>STOPPED</initialState></properties>
+</channel>`)
+	res, err := Convert(stoppedXML, ConvertOptions{})
+	if err != nil {
+		t.Fatalf("Convert stopped: %v", err)
+	}
+	if res.Input.Definition.InitialState != flows.InitialStateStopped {
+		t.Fatalf("expected InitialState=stopped, got %q", res.Input.Definition.InitialState)
+	}
+
+	pausedXML := []byte(`<channel version="4.5.0">
+  <name>Paused Bridge</name>
+  <sourceConnector><name>source</name><transportName>Channel Reader</transportName><mode>SOURCE</mode></sourceConnector>
+  <destinationConnectors/>
+  <properties><initialState>PAUSED</initialState></properties>
+</channel>`)
+	resPaused, err := Convert(pausedXML, ConvertOptions{})
+	if err != nil {
+		t.Fatalf("Convert paused: %v", err)
+	}
+	if resPaused.Input.Definition.InitialState != flows.InitialStateStopped {
+		t.Fatalf("expected PAUSED mapped to stopped, got %q", resPaused.Input.Definition.InitialState)
+	}
+	var sawNote bool
+	for _, item := range resPaused.Report.Items {
+		if item.Area == "initial_state" && item.Status == StatusConvertedWithNotes {
+			sawNote = true
+		}
+	}
+	if !sawNote {
+		t.Fatalf("expected initial_state converted_with_notes entry, got %+v", resPaused.Report.Items)
 	}
 }

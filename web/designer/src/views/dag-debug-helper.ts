@@ -10,32 +10,65 @@ import type {
 export interface DagScriptTarget {
   key: string;
   label: string;
-  scope: "flow" | "node" | "library";
+  scope: "flow" | "node" | "edge" | "library";
   nodeId: string;
+  edgeFrom?: string;
+  edgeTo?: string;
   role: string;
   scriptKind: string;
   readonly: boolean;
   code: string;
 }
 
-export function targetKey(scope: "flow" | "node" | "library", nodeId: string, role: string): string {
+export function targetKey(scope: "flow" | "node" | "edge" | "library", nodeId: string, role: string): string {
   if (scope === "node") return `node:${nodeId}:${role}`;
+  if (scope === "edge") return `edge:${nodeId}:${role}`;
   if (scope === "library") return `library:${role}`;
   return `flow:${role}`;
 }
 
-export function parseTargetKey(key: string): { scope: "flow" | "node" | "library"; nodeId: string; role: string } {
+export function parseTargetKey(key: string): {
+  scope: "flow" | "node" | "edge" | "library";
+  nodeId: string;
+  edgeFrom: string;
+  edgeTo: string;
+  role: string;
+} {
   if (key.startsWith("node:")) {
     const rest = key.slice("node:".length);
     const sep = rest.indexOf(":");
     if (sep >= 0) {
-      return { scope: "node", nodeId: rest.slice(0, sep), role: rest.slice(sep + 1) };
+      return { scope: "node", nodeId: rest.slice(0, sep), edgeFrom: "", edgeTo: "", role: rest.slice(sep + 1) };
+    }
+  }
+  if (key.startsWith("edge:")) {
+    const rest = key.slice("edge:".length);
+    const sep = rest.indexOf(":");
+    if (sep >= 0) {
+      const pair = rest.slice(0, sep);
+      const role = rest.slice(sep + 1);
+      const arrow = pair.indexOf("->");
+      if (arrow >= 0) {
+        return {
+          scope: "edge",
+          nodeId: pair,
+          edgeFrom: pair.slice(0, arrow),
+          edgeTo: pair.slice(arrow + 2),
+          role,
+        };
+      }
     }
   }
   if (key.startsWith("library:")) {
-    return { scope: "library", nodeId: "", role: key.slice("library:".length) };
+    return { scope: "library", nodeId: "", edgeFrom: "", edgeTo: "", role: key.slice("library:".length) };
   }
-  return { scope: "flow", nodeId: "", role: key.startsWith("flow:") ? key.slice("flow:".length) : key };
+  return {
+    scope: "flow",
+    nodeId: "",
+    edgeFrom: "",
+    edgeTo: "",
+    role: key.startsWith("flow:") ? key.slice("flow:".length) : key,
+  };
 }
 
 export function defaultLuaStub(role: string): string {
@@ -63,29 +96,109 @@ export function defaultLuaStub(role: string): string {
 
 export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[] = []): DagScriptTarget[] {
   const targets: DagScriptTarget[] = [];
+  const nodeById = new Map<string, FlowsNode>();
+  for (const n of spec.nodes ?? []) {
+    nodeById.set(n.id, n);
+  }
+
+  for (const e of spec.edges ?? []) {
+    const src = nodeById.get(e.from);
+    const dst = nodeById.get(e.to);
+    const fromLabel = src?.name || src?.type || e.from;
+    const toLabel = dst?.name || dst?.type || e.to;
+    const pair = `${e.from}->${e.to}`;
+    if (e.transformers && e.transformers.length > 0) {
+      e.transformers.forEach((step, idx) => {
+        const suffix = step.name?.trim() ? ` (${step.name.trim()})` : "";
+        const dis = step.enabled === false ? " [disabled]" : "";
+        const role = `transformer:${idx}`;
+        targets.push({
+          key: targetKey("edge", pair, role),
+          label: `${fromLabel} → ${toLabel} · Transformer #${idx + 1}${suffix}${dis}`,
+          scope: "edge",
+          nodeId: pair,
+          edgeFrom: e.from,
+          edgeTo: e.to,
+          role,
+          scriptKind: "transformer",
+          readonly: false,
+          code: step.script ?? "",
+        });
+      });
+    } else {
+      targets.push({
+        key: targetKey("edge", pair, "transformer"),
+        label: `${fromLabel} → ${toLabel} · Transformer`,
+        scope: "edge",
+        nodeId: pair,
+        edgeFrom: e.from,
+        edgeTo: e.to,
+        role: "transformer",
+        scriptKind: "transformer",
+        readonly: false,
+        code: e.transformer?.script ?? "",
+      });
+    }
+    if (e.filters && e.filters.length > 0) {
+      e.filters.forEach((step, idx) => {
+        const suffix = step.name?.trim() ? ` (${step.name.trim()})` : "";
+        const dis = step.enabled === false ? " [disabled]" : "";
+        const role = `filter:${idx}`;
+        targets.push({
+          key: targetKey("edge", pair, role),
+          label: `${fromLabel} → ${toLabel} · Filter #${idx + 1}${suffix}${dis}`,
+          scope: "edge",
+          nodeId: pair,
+          edgeFrom: e.from,
+          edgeTo: e.to,
+          role,
+          scriptKind: "filter",
+          readonly: false,
+          code: step.script ?? "",
+        });
+      });
+    } else {
+      targets.push({
+        key: targetKey("edge", pair, "filter"),
+        label: `${fromLabel} → ${toLabel} · Filter`,
+        scope: "edge",
+        nodeId: pair,
+        edgeFrom: e.from,
+        edgeTo: e.to,
+        role: "filter",
+        scriptKind: "filter",
+        readonly: false,
+        code: e.filter?.script ?? "",
+      });
+    }
+  }
 
   for (const n of spec.nodes ?? []) {
     const title = n.name ? `${n.name} (${n.id})` : n.id;
-    targets.push({
-      key: targetKey("node", n.id, "transformer"),
-      label: `${title} · Transformer`,
-      scope: "node",
-      nodeId: n.id,
-      role: "transformer",
-      scriptKind: "transformer",
-      readonly: false,
-      code: n.transformer?.script ?? "",
-    });
-    targets.push({
-      key: targetKey("node", n.id, "filter"),
-      label: `${title} · Filter`,
-      scope: "node",
-      nodeId: n.id,
-      role: "filter",
-      scriptKind: "filter",
-      readonly: false,
-      code: n.filter?.script ?? "",
-    });
+    if (n.transformer?.script?.trim()) {
+      targets.push({
+        key: targetKey("node", n.id, "transformer"),
+        label: `${title} · Transformer (legacy)`,
+        scope: "node",
+        nodeId: n.id,
+        role: "transformer",
+        scriptKind: "transformer",
+        readonly: false,
+        code: n.transformer.script,
+      });
+    }
+    if (n.filter?.script?.trim()) {
+      targets.push({
+        key: targetKey("node", n.id, "filter"),
+        label: `${title} · Filter (legacy)`,
+        scope: "node",
+        nodeId: n.id,
+        role: "filter",
+        scriptKind: "filter",
+        readonly: false,
+        code: n.filter.script,
+      });
+    }
     if (n.kind === "output") {
       targets.push({
         key: targetKey("node", n.id, "response_transformer"),
@@ -150,12 +263,40 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
 }
 
 export function applyTargetCodeToDefinition(spec: Definition, targetKeyStr: string, code: string): Definition {
-  const { scope, nodeId, role } = parseTargetKey(targetKeyStr);
+  const { scope, nodeId, edgeFrom, edgeTo, role } = parseTargetKey(targetKeyStr);
   if (scope === "library") {
     return spec;
   }
   const trimmed = code.trim();
   const scriptObj = trimmed ? { language: "lua", script: code } : undefined;
+
+  if (scope === "edge") {
+    const nextEdges = (spec.edges ?? []).map((e) => {
+      if (e.from !== edgeFrom || e.to !== edgeTo) return e;
+      if (role === "filter") {
+        return { ...e, filter: scriptObj };
+      }
+      if (role === "transformer") {
+        return { ...e, transformer: scriptObj };
+      }
+      if (role.startsWith("filter:") && e.filters) {
+        const idx = Number(role.slice("filter:".length));
+        if (Number.isInteger(idx) && idx >= 0 && idx < e.filters.length) {
+          const nextFilters = e.filters.map((st, i) => (i === idx ? { ...st, script: code } : st));
+          return { ...e, filters: nextFilters };
+        }
+      }
+      if (role.startsWith("transformer:") && e.transformers) {
+        const idx = Number(role.slice("transformer:".length));
+        if (Number.isInteger(idx) && idx >= 0 && idx < e.transformers.length) {
+          const nextXforms = e.transformers.map((st, i) => (i === idx ? { ...st, script: code } : st));
+          return { ...e, transformers: nextXforms };
+        }
+      }
+      return e;
+    });
+    return { ...spec, edges: nextEdges };
+  }
 
   if (scope === "flow") {
     const prevScripts = { ...(spec.scripts ?? {}) };
@@ -198,4 +339,117 @@ export function flattenBreakpoints(byTarget: Record<string, BreakpointTarget[]>)
     }
   }
   return flat;
+}
+
+function isTargetPopulated(t: DagScriptTarget): boolean {
+  return t.code.trim() !== "";
+}
+
+function isTargetDisabled(t: DagScriptTarget): boolean {
+  return t.label.endsWith("[disabled]");
+}
+
+function isFilterRole(role: string): boolean {
+  return role === "filter" || role.startsWith("filter:");
+}
+
+function isTransformerRole(role: string): boolean {
+  return role === "transformer" || role.startsWith("transformer:");
+}
+
+export function pickDefaultScriptTargetForInput(
+  spec: Definition,
+  targets: readonly DagScriptTarget[],
+  inputNodeId?: string,
+): DagScriptTarget | undefined {
+  if (targets.length === 0) return undefined;
+  const startId = inputNodeId || (spec.nodes ?? []).find((n) => n.kind === "input")?.id || "";
+  if (!startId) {
+    return targets.find(isTargetPopulated) ?? targets[0];
+  }
+
+  // BFS over enabled edges starting at startId.
+  const edges = (spec.edges ?? []).filter((e) => e.enabled !== false);
+  const visitedNodes = new Set<string>([startId]);
+  const reachableNodes: string[] = [startId];
+  const seenEdges = new Set<string>();
+  const reachableEdges: string[] = [];
+  const queue: string[] = [startId];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const e of edges) {
+      if (e.from !== cur) continue;
+      const edgeKey = `${e.from}->${e.to}`;
+      if (!seenEdges.has(edgeKey)) {
+        seenEdges.add(edgeKey);
+        reachableEdges.push(edgeKey);
+      }
+      if (!visitedNodes.has(e.to)) {
+        visitedNodes.add(e.to);
+        reachableNodes.push(e.to);
+        queue.push(e.to);
+      }
+    }
+  }
+
+  const byKey = new Map<string, DagScriptTarget>();
+  const byEdge = new Map<string, DagScriptTarget[]>();
+  for (const t of targets) {
+    byKey.set(t.key, t);
+    if (t.scope === "edge") {
+      const list = byEdge.get(t.nodeId) ?? [];
+      list.push(t);
+      byEdge.set(t.nodeId, list);
+    }
+  }
+
+  // 1. Input node's own script (source, then legacy filter/transformer).
+  for (const role of ["source", "filter", "transformer"]) {
+    const t = byKey.get(targetKey("node", startId, role));
+    if (t && isTargetPopulated(t)) return t;
+  }
+
+  // 2. Reachable edge filters and transformers in BFS order (prefer enabled populated).
+  let disabledEdgeFallback: DagScriptTarget | undefined;
+  for (const edgeKey of reachableEdges) {
+    const edgeTargets = byEdge.get(edgeKey) ?? [];
+    const filters = edgeTargets.filter((t) => isFilterRole(t.role) && isTargetPopulated(t));
+    const enabledFilter = filters.find((t) => !isTargetDisabled(t));
+    if (enabledFilter) return enabledFilter;
+    const xforms = edgeTargets.filter((t) => isTransformerRole(t.role) && isTargetPopulated(t));
+    const enabledXform = xforms.find((t) => !isTargetDisabled(t));
+    if (enabledXform) return enabledXform;
+    if (!disabledEdgeFallback) {
+      disabledEdgeFallback = filters[0] ?? xforms[0];
+    }
+  }
+  if (disabledEdgeFallback) return disabledEdgeFallback;
+
+  // 3. Downstream node scripts in BFS order.
+  for (const nodeId of reachableNodes.slice(1)) {
+    for (const role of ["dest", "response_transformer", "filter", "transformer"]) {
+      const t = byKey.get(targetKey("node", nodeId, role));
+      if (t && isTargetPopulated(t)) return t;
+    }
+  }
+
+  // 4. First populated flow hook.
+  for (const role of ["preprocess", "postprocess", "on_deploy", "on_undeploy"]) {
+    const t = byKey.get(targetKey("flow", "", role));
+    if (t && isTargetPopulated(t)) return t;
+  }
+
+  // 5. First (even empty) target belonging to the input, reachable edges, or downstream nodes.
+  const reachableEdgeSet = new Set(reachableEdges);
+  const branchTarget = targets.find(
+    (t) =>
+      (t.scope === "node" && t.nodeId === startId) ||
+      (t.scope === "edge" && reachableEdgeSet.has(t.nodeId)) ||
+      (t.scope === "node" && visitedNodes.has(t.nodeId)),
+  );
+  if (branchTarget) return branchTarget;
+
+  // 6. Final fallback.
+  return targets.find(isTargetPopulated) ?? targets[0];
 }

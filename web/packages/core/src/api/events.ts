@@ -31,8 +31,13 @@ const DEFAULT_EVENTS = [
   "flow.updated",
   "flow.deleted",
   "flow.deployed",
+  "flow.undeployed",
   "flow.started",
   "flow.stopped",
+  "flow.paused",
+  "flow.rolled_back",
+  "flow.status",
+  "message.processed",
   "alert.fired",
   "debug.paused",
   "debug.resumed",
@@ -52,6 +57,7 @@ export class EventStream {
   private readonly baseDelayMs: number;
   private readonly maxDelayMs: number;
   private readonly listeners = new Map<string, Set<StreamListener>>();
+  private readonly attachedEvents = new Set<string>();
   private source: EventSourceLike | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private attempt = 0;
@@ -71,6 +77,10 @@ export class EventStream {
       this.listeners.set(eventType, set);
     }
     set.add(fn);
+    if (this.source && eventType !== "*" && !this.attachedEvents.has(eventType)) {
+      this.attachedEvents.add(eventType);
+      this.source.addEventListener(eventType, (raw) => this.dispatchEvent(eventType, raw));
+    }
     return () => {
       set?.delete(fn);
     };
@@ -125,8 +135,11 @@ export class EventStream {
       this.scheduleReconnect();
     };
 
+    this.attachedEvents.clear();
     const eventNames = new Set([...DEFAULT_EVENTS, ...this.listeners.keys()]);
     for (const evtName of eventNames) {
+      if (evtName === "*") continue;
+      this.attachedEvents.add(evtName);
       es.addEventListener(evtName, (raw) => this.dispatchEvent(evtName, raw));
     }
   }

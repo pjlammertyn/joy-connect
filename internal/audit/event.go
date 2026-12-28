@@ -83,11 +83,14 @@ type HeadAnchor struct {
 
 // QueryFilter selects audit records for querying or export.
 type QueryFilter struct {
-	FromNs int64
-	ToNs   int64
-	Action string
-	FlowID string
-	Limit  int
+	FromNs      int64
+	ToNs        int64
+	ActorID     string
+	Action      string
+	Actions     []string
+	FlowID      string
+	NewestFirst bool
+	Limit       int
 }
 
 // VerifyReport summarizes hash-chain verification results.

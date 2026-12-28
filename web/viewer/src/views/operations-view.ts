@@ -28,7 +28,8 @@ export class JcOperationsView extends SignalWatcher(LitElement) {
   declare loading: boolean;
 
   static styles = css`
-    :host { display: grid; gap: 16px; }
+    :host { display: grid; gap: var(--jc-space-4, 16px); }
+    h1 { margin: 0; }
     section {
       display: grid;
       gap: 12px;

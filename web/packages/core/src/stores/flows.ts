@@ -12,7 +12,10 @@ export class FlowsStore {
   readonly stale: Signal.State<boolean> = signal<boolean>(false);
   readonly error: Signal.State<string> = signal<string>("");
 
-  constructor(private readonly api: ApiClient) {}
+  constructor(
+    private readonly api: ApiClient,
+    private readonly opts: { deployedOnly?: boolean } = {},
+  ) {}
 
   markStale() {
     this.stale.set(true);
@@ -30,7 +33,10 @@ export class FlowsStore {
     this.loading.set(true);
     this.error.set("");
     try {
-      const res = await this.api.listFlows({ cursor, limit: 100 }, signalArg);
+      const res = await this.api.listFlows(
+        { cursor, limit: 100, deployed: this.opts.deployedOnly ? true : undefined },
+        signalArg,
+      );
       const list = res.items ?? [];
       this.items.set(cursor ? [...this.items.get(), ...list] : list);
       this.nextCursor.set(res.next_cursor ?? "");
@@ -81,15 +87,34 @@ export class FlowsStore {
       return;
     }
     if (!payload || typeof payload !== "object") return;
-    const obj = payload as { id?: string; flow?: Flow };
-    if (eventType === "flow.deleted" && obj.id) {
-      this.items.set(this.items.get().filter((f) => f.id !== obj.id));
-      if (this.selected.get()?.id === obj.id) {
+    const obj = payload as { id?: string; flow_id?: string; flow?: Flow };
+    const id = obj.id ?? obj.flow_id;
+    if (eventType === "flow.deleted" && id) {
+      this.items.set(this.items.get().filter((f) => f.id !== id));
+      if (this.selected.get()?.id === id) {
         this.selected.set(null);
       }
       return;
     }
+    if (eventType === "flow.undeployed" && this.opts.deployedOnly) {
+      if (id) {
+        this.items.set(this.items.get().filter((f) => f.id !== id));
+        if (this.selected.get()?.id === id) {
+          this.selected.set(null);
+        }
+      } else {
+        this.markStale();
+      }
+      return;
+    }
+    if (eventType === "flow.deployed" && this.opts.deployedOnly) {
+      void this.list().catch(() => undefined);
+      return;
+    }
     if ((eventType === "flow.created" || eventType === "flow.updated") && obj.flow) {
+      if (this.opts.deployedOnly && !this.items.get().some((f) => f.id === obj.flow!.id)) {
+        return;
+      }
       this.upsertItem(obj.flow);
       return;
     }

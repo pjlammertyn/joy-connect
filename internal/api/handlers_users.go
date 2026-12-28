@@ -6,8 +6,11 @@ import (
 	"context"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/pjlammertyn/joy-connect/internal/audit"
 	"github.com/pjlammertyn/joy-connect/internal/auth"
 	"github.com/pjlammertyn/joy-connect/internal/authz"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
@@ -52,6 +55,28 @@ type RevokeAllResponse struct {
 	TokensRevoked   int  `json:"tokens_revoked"`
 }
 
+// AdminSessionView describes an active GUI session across all users without exposing raw tokens.
+type AdminSessionView struct {
+	ID           string    `json:"id"`
+	UserID       string    `json:"user_id"`
+	Username     string    `json:"username"`
+	App          string    `json:"app"`
+	AuthMethod   string    `json:"auth_method"`
+	MFASatisfied bool      `json:"mfa_satisfied"`
+	Restricted   bool      `json:"restricted"`
+	IP           string    `json:"ip,omitempty"`
+	UserAgent    string    `json:"user_agent,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	LastSeenAt   time.Time `json:"last_seen_at"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	Current      bool      `json:"current"`
+}
+
+// AdminSessionsListResponse wraps active GUI sessions across all users.
+type AdminSessionsListResponse struct {
+	Items []AdminSessionView `json:"items"`
+}
+
 // BindingsListResponse wraps a principal's RBAC role bindings.
 type BindingsListResponse struct {
 	Items []authz.Binding `json:"items"`
@@ -76,6 +101,121 @@ type UpsertRoleRequest struct {
 
 func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 	routes := []Route{
+		{
+			Method:       http.MethodGet,
+			Pattern:      "/api/v1/sessions",
+			ID:           "listAllSessions",
+			Summary:      "List active GUI sessions across all users",
+			Tags:         []string{"users", "sessions"},
+			Permission:   authz.PermUserRead,
+			ResourceKind: authz.ResourceUser,
+			Audit:        AuditNone,
+			RateClass:    RateDefault,
+			Responses:    map[int]reflect.Type{http.StatusOK: reflect.TypeOf(AdminSessionsListResponse{})},
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ac, _ := AuthFromContext(r.Context())
+				sessions, err := deps.Auth.ListAllActiveSessions(r.Context())
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				curHandle := ""
+				if ac.Session != nil {
+					curHandle = ac.Session.HandleID
+				}
+				items := make([]AdminSessionView, 0, len(sessions))
+				for _, s := range sessions {
+					handle := s.HandleID
+					if handle == "" {
+						handle = s.ID
+					}
+					items = append(items, AdminSessionView{
+						ID:           handle,
+						UserID:       s.UserID,
+						Username:     s.Username,
+						App:          s.App,
+						AuthMethod:   s.AuthMethod,
+						MFASatisfied: s.MFASatisfied,
+						Restricted:   s.Restricted,
+						IP:           s.IP,
+						UserAgent:    s.UserAgent,
+						CreatedAt:    s.CreatedAt,
+						LastSeenAt:   s.LastSeenAt,
+						ExpiresAt:    s.ExpiresAt,
+						Current:      curHandle != "" && handle == curHandle,
+					})
+				}
+				WriteJSON(w, http.StatusOK, AdminSessionsListResponse{Items: items})
+			}),
+		},
+		{
+			Method:       http.MethodGet,
+			Pattern:      "/api/v1/sessions/history",
+			ID:           "listSessionHistory",
+			Summary:      "List authentication and session lifecycle history across all users",
+			Tags:         []string{"users", "sessions"},
+			Permission:   authz.PermUserRead,
+			ResourceKind: authz.ResourceUser,
+			Audit:        AuditNone,
+			RateClass:    RateDefault,
+			Responses:    map[int]reflect.Type{http.StatusOK: reflect.TypeOf(SessionHistoryResponse{})},
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if deps.Audit == nil {
+					WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: []SessionHistoryEntry{}})
+					return
+				}
+				limit := 200
+				if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+					n, err := strconv.Atoi(raw)
+					if err != nil || n <= 0 || n > 500 {
+						WriteProblem(w, r, errs.New(errs.KindBadRequest, "invalid_limit", "limit must be between 1 and 500"))
+						return
+					}
+					limit = n
+				}
+				recs, err := deps.Audit.Query(r.Context(), audit.QueryFilter{
+					Actions:     sessionHistoryActions,
+					NewestFirst: true,
+					Limit:       limit,
+				})
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: sessionHistoryFromAudit(recs)})
+			}),
+		},
+		{
+			Method:       http.MethodDelete,
+			Pattern:      "/api/v1/sessions/{id}",
+			ID:           "revokeAnySession",
+			Summary:      "Revoke an active GUI session by handle ID",
+			Tags:         []string{"users", "sessions"},
+			Permission:   authz.PermSessionRevokeAny,
+			ResourceKind: authz.ResourceUser,
+			Audit:        AuditSyncFailClosed,
+			AuditAction:  "auth.session_revoke",
+			RateClass:    RateDefault,
+			Responses:    map[int]reflect.Type{http.StatusNoContent: nil},
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ac, _ := AuthFromContext(r.Context())
+				targetHandle := r.PathValue("id")
+				ownerID, err := deps.Auth.RevokeSessionByHandleAny(r.Context(), targetHandle, ac.Principal.ID)
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				if ac.Session != nil && (ac.Session.HandleID == targetHandle || ac.Session.ID == targetHandle) {
+					if deps.SSE != nil {
+						deps.SSE.DropBySession(ac.Session.ID)
+					}
+					http.SetCookie(w, auth.ClearSessionCookie())
+				} else if deps.SSE != nil && ownerID != "" {
+					deps.SSE.DropByPrincipal(ownerID)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}),
+		},
 		{
 			Method:       http.MethodGet,
 			Pattern:      "/api/v1/users",

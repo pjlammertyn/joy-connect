@@ -5,11 +5,13 @@ package api
 import (
 	"bytes"
 	"crypto/subtle"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/netip"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,15 +78,72 @@ type ReauthRequest struct {
 
 // MeResponse describes the authenticated principal and effective permissions.
 type MeResponse struct {
-	User        *auth.User      `json:"user,omitempty"`
-	PrincipalID string          `json:"principal_id"`
-	Username    string          `json:"username"`
-	Type        string          `json:"principal_type"`
-	AuthMethod  string          `json:"auth_method"`
-	Restricted  bool            `json:"restricted"`
-	CSRFToken   string          `json:"csrf_token,omitempty"`
-	Bindings    []authz.Binding `json:"bindings,omitempty"`
-	Permissions []string        `json:"permissions"`
+	User             *auth.User      `json:"user,omitempty"`
+	PrincipalID      string          `json:"principal_id"`
+	Username         string          `json:"username"`
+	Type             string          `json:"principal_type"`
+	AuthMethod       string          `json:"auth_method"`
+	Restricted       bool            `json:"restricted"`
+	CSRFToken        string          `json:"csrf_token,omitempty"`
+	Bindings         []authz.Binding `json:"bindings,omitempty"`
+	Permissions      []string        `json:"permissions"`
+	LocalAuthEnabled bool            `json:"local_auth_enabled"`
+	OIDCEnabled      bool            `json:"oidc_enabled,omitempty"`
+	LDAPEnabled      bool            `json:"ldap_enabled,omitempty"`
+}
+
+var sessionHistoryActions = []string{
+	"auth.login",
+	"auth.logout",
+	"auth.session_revoke",
+	"session.revoke_all",
+	"auth.webauthn.login",
+	"auth.oidc.login",
+	"auth.ldap.login",
+	"auth.bootstrap",
+	"auth.password_change",
+	"user.revoke_sessions",
+	"user.revoke_all",
+}
+
+// SessionHistoryEntry represents an authentication or session lifecycle audit event.
+type SessionHistoryEntry struct {
+	ID             int64          `json:"id"`
+	Timestamp      time.Time      `json:"timestamp"`
+	ActorID        string         `json:"actor_id"`
+	ActorName      string         `json:"actor_name"`
+	Action         string         `json:"action"`
+	Outcome        string         `json:"outcome"`
+	IP             string         `json:"ip,omitempty"`
+	UserAgentClass string         `json:"user_agent_class,omitempty"`
+	Detail         map[string]any `json:"detail,omitempty"`
+}
+
+// SessionHistoryResponse wraps session lifecycle history entries.
+type SessionHistoryResponse struct {
+	Items []SessionHistoryEntry `json:"items"`
+}
+
+func sessionHistoryFromAudit(recs []audit.Record) []SessionHistoryEntry {
+	items := make([]SessionHistoryEntry, 0, len(recs))
+	for _, rec := range recs {
+		var detail map[string]any
+		if strings.TrimSpace(rec.DetailJSON) != "" && rec.DetailJSON != "{}" {
+			_ = json.Unmarshal([]byte(rec.DetailJSON), &detail)
+		}
+		items = append(items, SessionHistoryEntry{
+			ID:             rec.ID,
+			Timestamp:      time.Unix(0, rec.TsNs).UTC(),
+			ActorID:        rec.ActorID,
+			ActorName:      rec.ActorName,
+			Action:         rec.Action,
+			Outcome:        string(rec.Outcome),
+			IP:             rec.IP,
+			UserAgentClass: rec.UserAgentClass,
+			Detail:         detail,
+		})
+	}
+	return items
 }
 
 // ChangePasswordRequest changes the caller's own password.
@@ -292,17 +351,64 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 				if ac.Session != nil {
 					csrf = ac.Session.CSRFToken
 				}
+				localOn, oidcOn, ldapOn := false, deps.OIDCConfig.Enabled || deps.OIDC != nil, false
+				if deps.Auth != nil {
+					var authOIDC bool
+					localOn, authOIDC, ldapOn = deps.Auth.AuthProviders()
+					oidcOn = oidcOn || authOIDC
+				}
 				WriteJSON(w, http.StatusOK, MeResponse{
-					User:        uPtr,
-					PrincipalID: ac.Principal.ID,
-					Username:    ac.Principal.Name,
-					Type:        ac.Principal.Type,
-					AuthMethod:  ac.AuthMethod,
-					Restricted:  ac.Restricted,
-					CSRFToken:   csrf,
-					Bindings:    ac.Principal.Bindings,
-					Permissions: sortedEffectivePerms(deps.Authz, ac.Principal),
+					User:             uPtr,
+					PrincipalID:      ac.Principal.ID,
+					Username:         ac.Principal.Name,
+					Type:             ac.Principal.Type,
+					AuthMethod:       ac.AuthMethod,
+					Restricted:       ac.Restricted,
+					CSRFToken:        csrf,
+					Bindings:         ac.Principal.Bindings,
+					Permissions:      sortedEffectivePerms(deps.Authz, ac.Principal),
+					LocalAuthEnabled: localOn,
+					OIDCEnabled:      oidcOn,
+					LDAPEnabled:      ldapOn,
 				})
+			}),
+		},
+		{
+			Method:            http.MethodGet,
+			Pattern:           "/api/v1/me/session-history",
+			ID:                "meSessionHistory",
+			Summary:           "List authentication and session history for the current user",
+			Tags:              []string{"me"},
+			AuthenticatedOnly: true,
+			Audit:             AuditNone,
+			RateClass:         RateDefault,
+			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(SessionHistoryResponse{})},
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ac, _ := AuthFromContext(r.Context())
+				if deps.Audit == nil {
+					WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: []SessionHistoryEntry{}})
+					return
+				}
+				limit := 100
+				if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+					n, err := strconv.Atoi(raw)
+					if err != nil || n <= 0 || n > 500 {
+						WriteProblem(w, r, errs.New(errs.KindBadRequest, "invalid_limit", "limit must be between 1 and 500"))
+						return
+					}
+					limit = n
+				}
+				recs, err := deps.Audit.Query(r.Context(), audit.QueryFilter{
+					ActorID:     ac.Principal.ID,
+					Actions:     sessionHistoryActions,
+					NewestFirst: true,
+					Limit:       limit,
+				})
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: sessionHistoryFromAudit(recs)})
 			}),
 		},
 		{

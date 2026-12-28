@@ -343,6 +343,18 @@ end`},
 	if _, err := mgr.Status(ctx, fl.ID); err != nil {
 		t.Fatal(err)
 	}
+	sseMu.Lock()
+	var sawFlowStatus bool
+	for _, ev := range sseEvents {
+		if ev == "flow.status" {
+			sawFlowStatus = true
+			break
+		}
+	}
+	sseMu.Unlock()
+	if !sawFlowStatus {
+		t.Fatalf("expected SSEPublish to receive flow.status event, got %v", sseEvents)
+	}
 
 	// Extra coverage: JSON/XML/Raw sync queue_mode=never, template rendering, error branches
 	var memMu sync.Mutex
@@ -375,7 +387,7 @@ end`},
 				{
 					ID: "jout", Kind: flows.NodeOutput, Type: "memory", OutboundType: "json",
 					Queue:    &flows.QueueConfig{Mode: "never"},
-					Template: `${flow_map.k}:${message.encoded}`,
+					Template: `${flow_map.k}:${message.toString()}`,
 				},
 			},
 			Edges: []flows.Edge{{From: "jin", To: "jout"}},
@@ -788,5 +800,65 @@ func TestDebugSessionMultiNodeAndLifecycleCoverage(t *testing.T) {
 	res, err := mgr.SendDebugCommand(pView.ID, script.CmdStop)
 	if err != nil || res.State != "stopped" {
 		t.Fatalf("SendDebugCommand(CmdStop) = (%+v, %v)", res, err)
+	}
+}
+
+func TestDeployFlowRespectsInitialState(t *testing.T) {
+	ctx, fs, ls, _ := setupEngineEnv(t)
+	mgr, err := NewManager(Options{Flows: fs, Live: ls})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(context.Background())
+
+	makeFlow := func(name string, initState flows.InitialState) flows.Flow {
+		t.Helper()
+		fl, cErr := fs.Create(ctx, flows.CreateInput{
+			Name: name, Enabled: true,
+			Definition: flows.Definition{
+				InitialState: initState,
+				Storage:      flows.StorageConfig{Preset: flows.PresetProduction},
+				Nodes: []flows.Node{
+					{ID: "i1", Kind: flows.NodeInput, Type: "memory"},
+					{ID: "o1", Kind: flows.NodeOutput, Type: "memory"},
+				},
+				Edges: []flows.Edge{{From: "i1", To: "o1"}},
+			},
+		})
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		return fl
+	}
+
+	flDefault := makeFlow("init_default", "")
+	stDefault, err := mgr.DeployFlow(ctx, flDefault.ID)
+	if err != nil || stDefault.State != StateStarted {
+		t.Fatalf("DeployFlow default initial_state = (%+v, %v), want STARTED", stDefault, err)
+	}
+
+	flStarted := makeFlow("init_started", flows.InitialStateStarted)
+	stStarted, err := mgr.DeployFlow(ctx, flStarted.ID)
+	if err != nil || stStarted.State != StateStarted {
+		t.Fatalf("DeployFlow initial_state=started = (%+v, %v), want STARTED", stStarted, err)
+	}
+
+	flStopped := makeFlow("init_stopped", flows.InitialStateStopped)
+	stStopped, err := mgr.DeployFlow(ctx, flStopped.ID)
+	if err != nil || stStopped.State != StateStopped || stStopped.DeployedAt <= 0 {
+		t.Fatalf("DeployFlow initial_state=stopped = (%+v, %v), want STOPPED with DeployedAt > 0", stStopped, err)
+	}
+
+	// Explicit StartFlow still starts a stopped-initial-state flow.
+	stManual, err := mgr.StartFlow(ctx, flStopped.ID)
+	if err != nil || stManual.State != StateStarted {
+		t.Fatalf("StartFlow on stopped-initial-state flow = (%+v, %v), want STARTED", stManual, err)
+	}
+
+	// Calling StartFlow on an undeployed stopped-initial-state flow deploys and starts it without recursion.
+	flStoppedUndeployed := makeFlow("init_stopped_direct_start", flows.InitialStateStopped)
+	stDirect, err := mgr.StartFlow(ctx, flStoppedUndeployed.ID)
+	if err != nil || stDirect.State != StateStarted {
+		t.Fatalf("direct StartFlow on undeployed stopped-initial-state flow = (%+v, %v), want STARTED", stDirect, err)
 	}
 }

@@ -82,3 +82,24 @@ test("EventStream multiplexes topics, tracks Last-Event-ID, and reconnects with 
   stream.disconnect();
   expect(stream.state.get()).toBe("disconnected");
 });
+
+test("EventStream delivers custom events subscribed after connect()", () => {
+  const created: FakeEventSource[] = [];
+  const stream = new EventStream({
+    url: "/api/v1/events",
+    eventSourceFactory: (url) => {
+      const es = new FakeEventSource(url);
+      created.push(es);
+      return es;
+    },
+  });
+
+  stream.connect();
+  created[0].onopen?.();
+
+  const received: unknown[] = [];
+  stream.subscribe("custom.late", (p) => received.push(p));
+  created[0].emit("custom.late", { ok: true }, "99");
+  expect(received).toEqual([{ ok: true }]);
+  stream.disconnect();
+});

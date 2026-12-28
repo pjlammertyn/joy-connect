@@ -19,6 +19,7 @@ export class JcHl7Viewer extends LitElement {
 
   static styles = css`
     :host {
+      position: relative;
       display: grid;
       gap: 8px;
     }

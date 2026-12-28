@@ -99,6 +99,8 @@ In VS Code, install the recommended `@env-spec` extension (`varlock.env-spec-lan
    varlock load
    ```
 
+> **Dev Container persistence:** [`.devcontainer/devcontainer.json`](../.devcontainer/devcontainer.json) bind-mounts host `~/.config/varlock` (`0700`) into `/home/dev/.config/varlock` (creating it via `initializeCommand` if missing) so `varlock-local-encrypt` keys survive full container rebuilds.
+
 > **External Secret Managers (Optional):** Instead of local encryption, teams can use official Varlock plugins (`@varlock/1password-plugin`, `@varlock/bitwarden-plugin`, AWS/Azure/GCP/HashiCorp Vault, or macOS `keychain()`) in `.env.schema` or `.env.local`.
 
 ### Common Varlock Commands

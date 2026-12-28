@@ -526,6 +526,29 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 			}),
 		},
 		{
+			Method:       http.MethodDelete,
+			Pattern:      "/api/v1/library-versions/{name}",
+			ID:           "deleteLibrary",
+			Summary:      "Delete all versions of a user library",
+			Tags:         []string{"libraries"},
+			Permission:   authz.PermLibraryDelete,
+			ResourceKind: authz.ResourceLibrary,
+			Audit:        AuditSyncFailClosed,
+			AuditAction:  "library.delete",
+			RateClass:    RateDefault,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if deps.Libraries == nil {
+					WriteProblem(w, r, errs.New(errs.KindNotImplemented, "libraries_not_configured", "library store not configured"))
+					return
+				}
+				if err := deps.Libraries.DeleteAll(r.Context(), r.PathValue("name")); err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}),
+		},
+		{
 			Method:       http.MethodGet,
 			Pattern:      "/api/v1/blobs/{sha256}",
 			ID:           "downloadBlob",

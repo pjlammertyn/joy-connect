@@ -88,4 +88,8 @@ desktop.ini
 *.swp
 *.swo
 *~
-
+__debug_bin*
+joy-connect-designer
+.gitignore
+joy-connect-viewer
+joy-connect-engine

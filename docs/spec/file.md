@@ -185,6 +185,8 @@ Directory templates are split on `/`; each component is sanitized as above; empt
 
 SFTP/SMB connection properties: §6, §7.
 
+> **Compatibility note:** `ParseSourceConfig` accepts both nested `vfs.*` fields (`vfs.scheme`, `vfs.host`, `vfs.port`, `vfs.username`, `vfs.password_ref`, `vfs.connect_timeout_ms`, `vfs.op_timeout_ms`, etc.) and legacy flat `scheme`, as well as integer millisecond aliases `poll_interval_ms` and `quiet_period_ms` emitted by the Designer schema form alongside Go `time.Duration` values.
+
 ### 5.2 Poll cycle
 
 ```
@@ -410,10 +412,12 @@ Secrets are resolved just-in-time from `internal/secrets`, kept only in the conn
 | `file_mode` | `0640` | local/SFTP |
 | `preserve_mtime` | `false` | |
 | `write_marker` | none | `<suffix>` e.g. `.done`: after the final rename create an empty `<final><suffix>` file |
-| `template` | `${message.encoded}` | content template |
+| `template` | `${message.toString()}` | content template |
 | `max_file_size` | `256MiB` | |
 | `threads` | 1 | = number of `FS` instances (SPEC §8.11) |
 | `orphan_cleanup` | `1h` | §9.6 |
+
+> **Compatibility note:** `ParseDestConfig` accepts both nested `vfs.*` fields (`vfs.scheme`, `vfs.connect_timeout_ms`, `vfs.op_timeout_ms`, etc.) and legacy flat `scheme`.
 
 ### 9.2 Send algorithm
 

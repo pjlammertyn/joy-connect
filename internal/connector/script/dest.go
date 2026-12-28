@@ -14,8 +14,9 @@ import (
 
 // SendOutcome describes the destination execution result for a message.
 type SendOutcome struct {
-	Status  string `json:"status"` // "SENT" | "QUEUED" | "ERROR"
-	Message string `json:"message,omitempty"`
+	Status   string `json:"status"` // "SENT" | "QUEUED" | "ERROR"
+	Message  string `json:"message,omitempty"`
+	Response string `json:"response,omitempty"`
 }
 
 // Destination executes `function send(msg, ctx)` custom Lua destination scripts.
@@ -41,7 +42,7 @@ func (d *Destination) SetSandboxOptions(mode string, maxMemoryMB int, limits scr
 
 // Send runs code's `send(msg, ctx)` with full connector budgets and returns SendOutcome.
 func (d *Destination) Send(ctx context.Context, code string, payload []byte, sourceMap map[string]any) (SendOutcome, error) {
-	var outcomeStatus, outcomeMsg string
+	var outcomeStatus, outcomeMsg, outcomeResp string
 
 	eng := script.NewEngine(script.EngineOptions{
 		SandboxMode: d.sandboxMode,
@@ -64,6 +65,11 @@ func (d *Destination) Send(ctx context.Context, code string, payload []byte, sou
 					}
 					if mv, ok := tbl.RawGetString("message").(lua.LString); ok {
 						outcomeMsg = string(mv)
+					}
+					if rv, ok := tbl.RawGetString("response").(lua.LString); ok {
+						outcomeResp = string(rv)
+					} else if av, ok := tbl.RawGetString("ack").(lua.LString); ok {
+						outcomeResp = string(av)
 					}
 				} else if sv, ok := v.(lua.LString); ok {
 					outcomeStatus = strings.ToUpper(string(sv))
@@ -100,10 +106,10 @@ func (d *Destination) Send(ctx context.Context, code string, payload []byte, sou
 		},
 	})
 	if runErr != nil {
-		return SendOutcome{Status: "ERROR", Message: runErr.Error()}, runErr
+		return SendOutcome{Status: "ERROR", Message: runErr.Error(), Response: outcomeResp}, runErr
 	}
 	if outcomeStatus == "" {
 		outcomeStatus = "SENT"
 	}
-	return SendOutcome{Status: outcomeStatus, Message: outcomeMsg}, nil
+	return SendOutcome{Status: outcomeStatus, Message: outcomeMsg, Response: outcomeResp}, nil
 }

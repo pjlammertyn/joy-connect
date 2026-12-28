@@ -233,7 +233,7 @@ Send(ctx, out):
 
 ### 5.4 Payload
 
-Template default `${message.encoded}`. The sender transcodes to the configured charset, verifies the payload contains no `SB`/`EB` byte (`ErrPayloadContainsFrameByte` → non-retryable `ERROR`), and enforces `max_message_size`.
+Template default `${message.toString()}`. The sender transcodes to the configured charset, verifies the payload contains no `SB`/`EB` byte (`ErrPayloadContainsFrameByte` → non-retryable `ERROR`), and enforces `max_message_size`.
 
 ### 5.5 Health
 
@@ -249,7 +249,7 @@ All TLS uses `crypto/tls`; no third-party code.
 
 | Property | Default | Notes |
 |---|---|---|
-| `tls.enabled` | false | |
+| `tls.enabled` | `true` (Designer default) | Go struct zero-value remains `false` for legacy flows without a `tls` block; new Designer connectors default to `true` via radio button and display a security warning when disabled |
 | `tls.cert_ref` / `tls.key_ref` | — | PEM from secret store, file, or GUI upload; chain supported |
 | `tls.min_version` | `1.2` | allowed `1.2`, `1.3`; `1.0/1.1` not offered |
 | `tls.max_version` | `1.3` | |
@@ -272,10 +272,10 @@ Implementation notes:
 
 | Property | Default | Notes |
 |---|---|---|
-| `tls.enabled` | false | |
+| `tls.enabled` | `true` (Designer default) | Go struct zero-value remains `false` for legacy flows without a `tls` block; new Designer connectors default to `true` via radio button and display a security warning when disabled |
 | `tls.ca_ref` | system roots | PEM bundle; pins trust to a private CA when set (system roots are then **not** used) |
 | `tls.server_name` | host | SNI and verification name |
-| `tls.client_cert_ref` / `tls.client_key_ref` | — | for mTLS |
+| `tls.client_cert_ref` / `tls.client_key_ref` | — | optional, for mTLS (enabled via `tls.mtls_enabled`) |
 | `tls.min_version`, `tls.cipher_suites` | as server | |
 | `tls.pin_sha256` | empty | optional leaf or SPKI pin(s); mismatch → non-retryable-for-this-attempt connect failure + alert |
 | `tls.insecure_skip_verify` | **false** | only settable with `tls.i_understand = true`; GUI shows a persistent warning; audited |

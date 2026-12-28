@@ -4,15 +4,20 @@ package engine
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/flows"
+	"github.com/pjlammertyn/joy-connect/internal/ids"
+	"github.com/pjlammertyn/joy-connect/internal/library"
 	"github.com/pjlammertyn/joy-connect/internal/livestore"
 	"github.com/pjlammertyn/joy-connect/internal/script"
+	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
 
 func setupDebugEngineFixture(t *testing.T, idle time.Duration) (*Manager, *flows.Store, *livestore.Store, flows.Flow) {
@@ -273,5 +278,121 @@ func TestDebugSessionConcurrencyCapAndIdleExpiry(t *testing.T) {
 		StopOnEntry: true,
 	}); err != nil {
 		t.Fatalf("expected session after idle expiry, got %v", err)
+	}
+}
+
+func TestPublishedLibraryVersionsAndLibraryDebugSession(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2025, 4, 1, 12, 0, 0, 0, time.UTC))
+	db, err := sqlite.Open(ctx, sqlite.Options{
+		Path:       filepath.Join(t.TempDir(), "libdbg.db"),
+		Durability: sqlite.DurabilityNormal,
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	idg := ids.NewGenerator(clk, nil)
+	fs, err := flows.NewStore(db, clk, idg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls, err := livestore.New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libStore, err := library.NewStore(library.StoreOptions{DB: db, Clock: clk, IDs: idg})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := libStore.SaveDraft(ctx, library.LibraryVersion{
+		Name:    "acme.math",
+		Version: "1.0.0",
+		Code: `local M = {}
+function M.add(a, b)
+  local sum = a + b
+  return sum
+end
+return M`,
+	}); err != nil {
+		t.Fatalf("SaveDraft: %v", err)
+	}
+	if _, err := libStore.Publish(ctx, "acme.math", "1.0.0", "alice"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	mgr, err := NewManager(Options{
+		Flows:            fs,
+		Live:             ls,
+		Libraries:        libStore,
+		Clock:            clk,
+		DebugIdleTimeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Shutdown(ctx) })
+
+	// 1. publishedLibraries exposes published library_versions to flows/dry-run/debug
+	libs, err := mgr.publishedLibraries(ctx)
+	if err != nil {
+		t.Fatalf("publishedLibraries: %v", err)
+	}
+	if libs["acme.math"].Version != "1.0.0" {
+		t.Fatalf("expected acme.math@1.0.0 in publishedLibraries, got %+v", libs["acme.math"])
+	}
+	if _, ok := libs["std.hl7util"]; !ok {
+		t.Fatal("expected std.hl7util in publishedLibraries")
+	}
+
+	// 2. Instant simulate without breakpoints captures return value
+	sim, err := mgr.StartLibraryDebugSession(ctx, StartLibraryDebugSessionRequest{
+		Name:        "acme.math",
+		Version:     "1.0.0",
+		OwnerID:     "u-1",
+		HarnessCode: "local m = require('acme.math')\nreturn m.add(2, 5)",
+	})
+	if err != nil {
+		t.Fatalf("StartLibraryDebugSession simulate: %v", err)
+	}
+	if sim.State != "completed" || strings.TrimSpace(sim.FinalOutputs["result"]) != "7" {
+		t.Fatalf("expected completed result 7, got state=%q finals=%+v err=%q", sim.State, sim.FinalOutputs, sim.Error)
+	}
+
+	// 3. Interactive debug with live draft override + breakpoint inside library module
+	dbg, err := mgr.StartLibraryDebugSession(ctx, StartLibraryDebugSessionRequest{
+		Name:    "acme.math",
+		Version: "1.0.1-draft",
+		OwnerID: "u-1",
+		Code: `local M = {}
+function M.add(a, b)
+  local sum = a + b + 10
+  return sum
+end
+return M`,
+		HarnessCode: "local m = require('acme.math')\nreturn m.add(2, 5)",
+		Breakpoints: []script.BreakpointTarget{
+			{Scope: "library", Role: "acme.math", Line: 4, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartLibraryDebugSession debug: %v", err)
+	}
+	if dbg.State != "paused" || dbg.Paused == nil || dbg.Paused.Target.Scope != "library" || dbg.Paused.Target.Role != "acme.math" || dbg.Paused.Target.Line != 4 {
+		t.Fatalf("expected pause at library acme.math line 4, got %+v", dbg)
+	}
+	ev, err := mgr.EvalDebugExpression(ctx, dbg.ID, "sum")
+	if err != nil || ev.Error != "" || ev.Value != float64(17) {
+		t.Fatalf("expected watch eval sum == 17, got (%+v, %v)", ev, err)
+	}
+	dbg, err = mgr.SendDebugCommand(dbg.ID, script.CmdContinue)
+	if err != nil {
+		t.Fatalf("continue: %v", err)
+	}
+	if dbg.State != "completed" || strings.TrimSpace(dbg.FinalOutputs["result"]) != "17" {
+		t.Fatalf("expected completed draft result 17, got state=%q finals=%+v err=%q", dbg.State, dbg.FinalOutputs, dbg.Error)
 	}
 }

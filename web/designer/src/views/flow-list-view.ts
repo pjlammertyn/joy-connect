@@ -9,6 +9,16 @@ import {
   type AppServices,
   type Flow,
 } from "../../../packages/core/src/index.js";
+import {
+  INITIAL_STATE_OPTIONS,
+  STORAGE_PRESET_OPTIONS,
+  getStoragePresetSummary,
+} from "./flow-settings-options.js";
+
+const BUILTIN_DEMO_FLOW_NAMES = [
+  "Demo: HL7 MLLP Sync (No Queue)",
+  "Demo: HL7 MLLP Queued (Dummy ACK)",
+] as const;
 
 export class JcFlowListView extends SignalWatcher(LitElement) {
   static properties = {
@@ -21,8 +31,10 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
     newGroup: { type: String, state: true },
     newTags: { type: String, state: true },
     newPreset: { type: String, state: true },
+    newInitialState: { type: String, state: true },
     importYAMLText: { type: String, state: true },
     importUpsert: { type: Boolean, state: true },
+    demoBusy: { type: Boolean, state: true },
   };
 
   declare query: string;
@@ -34,8 +46,10 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
   declare newGroup: string;
   declare newTags: string;
   declare newPreset: string;
+  declare newInitialState: "started" | "stopped";
   declare importYAMLText: string;
   declare importUpsert: boolean;
+  declare demoBusy: boolean;
 
   private readonly svc = new ContextConsumer(this, {
     context: appServicesContext,
@@ -46,6 +60,9 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
     :host {
       display: grid;
       gap: var(--jc-space-4, 16px);
+    }
+    h1 {
+      margin: 0;
     }
     .toolbar {
       display: flex;
@@ -73,6 +90,15 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
       display: grid;
       gap: 10px;
     }
+    .preset-help {
+      padding: 8px 10px;
+      border: 1px solid var(--jc-border);
+      border-radius: var(--jc-radius-md, 6px);
+      background: var(--jc-surface-2);
+      font-size: var(--jc-text-xs, 12px);
+      line-height: 1.45;
+      color: var(--jc-text-muted);
+    }
   `;
 
   constructor() {
@@ -86,8 +112,10 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
     this.newGroup = "";
     this.newTags = "";
     this.newPreset = "production";
+    this.newInitialState = "started";
     this.importYAMLText = "";
     this.importUpsert = false;
+    this.demoBusy = false;
   }
 
   private get services(): AppServices | undefined {
@@ -123,6 +151,7 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
     if (!s) return;
     const def = createDefaultDefinition();
     def.storage.preset = this.newPreset;
+    def.initial_state = this.newInitialState;
     const tags = this.newTags
       .split(",")
       .map((x) => x.trim())
@@ -140,6 +169,8 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
       this.newName = "";
       this.newGroup = "";
       this.newTags = "";
+      this.newPreset = "production";
+      this.newInitialState = "started";
       s.toasts.push(`Created flow ${created.name}.`, "ok");
       await s.router.navigate(`/flows/${encodeURIComponent(created.id)}`);
     } catch (err) {
@@ -163,6 +194,25 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
     }
   }
 
+  private async onInstallDemos() {
+    const s = this.services;
+    if (!s || this.demoBusy) return;
+    this.demoBusy = true;
+    try {
+      const res = await s.api.installDemoFlows();
+      await s.flows.list();
+      const names = (res.items ?? []).map((f) => f.name).join(", ");
+      s.toasts.push(
+        names ? `Installed demo flows: ${names}.` : "Installed built-in demo flows.",
+        "ok",
+      );
+    } catch (err) {
+      s.toasts.push(err instanceof Error ? err.message : "Install demo flows failed", "err");
+    } finally {
+      this.demoBusy = false;
+    }
+  }
+
   private async confirmDelete() {
     const s = this.services;
     const target = this.deleteTarget;
@@ -179,6 +229,10 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
 
   render() {
     const s = this.services;
+    const allFlows = s?.flows.items.get() ?? [];
+    const demosInstalled = BUILTIN_DEMO_FLOW_NAMES.every((name) =>
+      allFlows.some((f) => f.name === name),
+    );
     const rows = this.filteredFlows();
     const loading = Boolean(s?.flows.loading.get());
 
@@ -215,8 +269,20 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
 
         <jc-can permission="flow:write">
           <div class="actions">
+            ${!demosInstalled
+              ? html`
+                  <jc-button
+                    variant="secondary"
+                    ?loading=${this.demoBusy}
+                    @click=${() => void this.onInstallDemos()}
+                  >
+                    <jc-icon name="play" .size=${14}></jc-icon>
+                    <span>Install Demo Flows</span>
+                  </jc-button>
+                `
+              : nothing}
             <jc-button variant="secondary" @click=${() => (this.importOpen = true)}>
-              <jc-icon name="upload" .size=${14}></jc-icon>
+              <jc-icon name="download" .size=${14}></jc-icon>
               <span>${s?.i18n.t("flows.import") ?? "Import YAML"}</span>
             </jc-button>
             <jc-button variant="primary" @click=${() => (this.createOpen = true)}>
@@ -241,6 +307,7 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
                 render: (row: Record<string, unknown>) =>
                   html`<jc-led state=${row.enabled ? "running" : "stopped"} label=${row.enabled ? "Enabled" : "Disabled"}></jc-led>`,
               },
+              { key: "initial_state", header: "Initial State" },
               { key: "revision", header: "Rev" },
               {
                 key: "actions",
@@ -269,6 +336,7 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
               group: f.group || "-",
               tags: (f.tags ?? []).join(", ") || "-",
               enabled: f.enabled,
+              initial_state: f.spec?.initial_state === "stopped" ? "Stopped" : "Started",
               revision: f.revision,
               _flow: f,
             }))}
@@ -304,13 +372,21 @@ export class JcFlowListView extends SignalWatcher(LitElement) {
           ></jc-input>
           <jc-select
             label="Storage Preset"
+            hint="Controls which message payloads and stages are persisted for inspection and reprocessing."
             .value=${this.newPreset}
-            .options=${[
-              { value: "production", label: "production" },
-              { value: "high-throughput", label: "high-throughput" },
-              { value: "ephemeral", label: "ephemeral" },
-            ]}
+            .options=${STORAGE_PRESET_OPTIONS}
             @jc-change=${(e: CustomEvent<{ value: string }>) => (this.newPreset = e.detail.value)}
+          ></jc-select>
+          <div class="preset-help">
+            ${getStoragePresetSummary(this.newPreset)}
+          </div>
+          <jc-select
+            label="Initial State"
+            hint="Runtime state entered automatically when this flow is deployed."
+            .value=${this.newInitialState}
+            .options=${INITIAL_STATE_OPTIONS}
+            @jc-change=${(e: CustomEvent<{ value: "started" | "stopped" }>) =>
+              (this.newInitialState = e.detail.value)}
           ></jc-select>
         </form>
         <jc-button slot="footer" @click=${() => (this.createOpen = false)}>Cancel</jc-button>

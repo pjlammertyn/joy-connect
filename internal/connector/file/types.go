@@ -68,11 +68,39 @@ type DestConfig struct {
 }
 
 // ParseSourceConfig decodes raw flow node JSON properties into SourceConfig with defaults.
+// Accepts both nested vfs.* and legacy flat scheme, plus poll_interval_ms / quiet_period_ms /
+// vfs.connect_timeout_ms / vfs.op_timeout_ms millisecond fields from the Designer schema form.
 func ParseSourceConfig(raw json.RawMessage) (SourceConfig, error) {
 	var cfg SourceConfig
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return SourceConfig{}, err
+		}
+		var alias struct {
+			Scheme         string `json:"scheme"`
+			PollIntervalMs int64  `json:"poll_interval_ms"`
+			QuietPeriodMs  int64  `json:"quiet_period_ms"`
+			VFS            struct {
+				ConnectTimeoutMs int64 `json:"connect_timeout_ms"`
+				OpTimeoutMs      int64 `json:"op_timeout_ms"`
+			} `json:"vfs"`
+		}
+		if json.Unmarshal(raw, &alias) == nil {
+			if cfg.VFS.Scheme == "" && alias.Scheme != "" {
+				cfg.VFS.Scheme = alias.Scheme
+			}
+			if cfg.PollInterval <= 0 && alias.PollIntervalMs > 0 {
+				cfg.PollInterval = time.Duration(alias.PollIntervalMs) * time.Millisecond
+			}
+			if cfg.QuietPeriod <= 0 && alias.QuietPeriodMs > 0 {
+				cfg.QuietPeriod = time.Duration(alias.QuietPeriodMs) * time.Millisecond
+			}
+			if cfg.VFS.ConnectTimeout <= 0 && alias.VFS.ConnectTimeoutMs > 0 {
+				cfg.VFS.ConnectTimeout = time.Duration(alias.VFS.ConnectTimeoutMs) * time.Millisecond
+			}
+			if cfg.VFS.OpTimeout <= 0 && alias.VFS.OpTimeoutMs > 0 {
+				cfg.VFS.OpTimeout = time.Duration(alias.VFS.OpTimeoutMs) * time.Millisecond
+			}
 		}
 	}
 	if cfg.VFS.Scheme == "" {
@@ -100,11 +128,30 @@ func ParseSourceConfig(raw json.RawMessage) (SourceConfig, error) {
 }
 
 // ParseDestConfig decodes raw flow node JSON properties into DestConfig with defaults.
+// Accepts both nested vfs.* and legacy flat scheme, plus vfs.connect_timeout_ms / vfs.op_timeout_ms.
 func ParseDestConfig(raw json.RawMessage) (DestConfig, error) {
 	var cfg DestConfig
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return DestConfig{}, err
+		}
+		var alias struct {
+			Scheme string `json:"scheme"`
+			VFS    struct {
+				ConnectTimeoutMs int64 `json:"connect_timeout_ms"`
+				OpTimeoutMs      int64 `json:"op_timeout_ms"`
+			} `json:"vfs"`
+		}
+		if json.Unmarshal(raw, &alias) == nil {
+			if cfg.VFS.Scheme == "" && alias.Scheme != "" {
+				cfg.VFS.Scheme = alias.Scheme
+			}
+			if cfg.VFS.ConnectTimeout <= 0 && alias.VFS.ConnectTimeoutMs > 0 {
+				cfg.VFS.ConnectTimeout = time.Duration(alias.VFS.ConnectTimeoutMs) * time.Millisecond
+			}
+			if cfg.VFS.OpTimeout <= 0 && alias.VFS.OpTimeoutMs > 0 {
+				cfg.VFS.OpTimeout = time.Duration(alias.VFS.OpTimeoutMs) * time.Millisecond
+			}
 		}
 	}
 	if cfg.VFS.Scheme == "" {

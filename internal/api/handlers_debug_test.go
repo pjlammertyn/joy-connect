@@ -280,4 +280,33 @@ end`},
 	if delRec.Code != http.StatusOK {
 		t.Fatalf("delete debug session = %d %s", delRec.Code, delRec.Body.String())
 	}
+
+	// Start interactive library simulation/debug session with live code + breakpoint
+	libRec := doRaw(dev1Cookie, dev1CSRF, http.MethodPost, "/api/v1/debug/library-sessions", map[string]any{
+		"name":         "acme.helpers",
+		"version":      "1.0.0",
+		"code":         "local M = {}\nfunction M.greet(n)\n  local out = 'hi ' .. n\n  return out\nend\nreturn M",
+		"harness_code": "local h = require('acme.helpers')\nreturn h.greet('jc')",
+		"breakpoints": []map[string]any{
+			{"scope": "library", "role": "acme.helpers", "line": 4, "enabled": true},
+		},
+	})
+	if libRec.Code != http.StatusCreated {
+		t.Fatalf("start library debug = %d %s", libRec.Code, libRec.Body.String())
+	}
+	var libSess engine.DebugSessionView
+	_ = json.Unmarshal(libRec.Body.Bytes(), &libSess)
+	if libSess.State != "paused" || libSess.Paused == nil || libSess.Paused.Target.Role != "acme.helpers" || libSess.Paused.Target.Line != 4 {
+		t.Fatalf("expected paused library session at acme.helpers:4, got %+v", libSess)
+	}
+	libCont := doRaw(dev1Cookie, dev1CSRF, http.MethodPost, "/api/v1/debug/sessions/"+libSess.ID+"/command", map[string]string{
+		"command": "continue",
+	})
+	if libCont.Code != http.StatusOK {
+		t.Fatalf("library continue = %d %s", libCont.Code, libCont.Body.String())
+	}
+	_ = json.Unmarshal(libCont.Body.Bytes(), &libSess)
+	if libSess.State != "completed" || !strings.Contains(libSess.FinalOutputs["result"], "hi jc") {
+		t.Fatalf("expected completed library result containing 'hi jc', got %+v", libSess)
+	}
 }

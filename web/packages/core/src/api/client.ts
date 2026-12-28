@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type {
+  AdminSessionsListResponse,
   AuditExportRequest,
   AuditListResponse,
+  Binding,
+  BindingsListResponse,
   BootstrapRequest,
   ChangePasswordRequest,
   ChangePasswordResponse,
   CreateFlowRequest,
   CreateTokenRequest,
   CreateTokenResponse,
+  CreateUserRequest,
   FieldError,
   Flow,
   FlowRevisionsResponse,
@@ -19,7 +23,9 @@ import type {
   MeResponse,
   Problem,
   RecoveryCodesResponse,
+  RolesListResponse,
   RollbackFlowRequest,
+  SessionHistoryResponse,
   SessionsListResponse,
   SystemHealthResponse,
   SystemInfoResponse,
@@ -28,6 +34,7 @@ import type {
   TokenListResponse,
   UpdateFlowUIRequest,
   User,
+  UsersListResponse,
   ValidateFlowRequest,
   ValidateFlowResponse,
   VerifyReport,
@@ -290,10 +297,11 @@ export class ApiClient {
     return res;
   }
 
-  listFlows(params: { cursor?: string; limit?: number } = {}, signal?: AbortSignal): Promise<FlowsListResponse> {
+  listFlows(params: { cursor?: string; limit?: number; deployed?: boolean } = {}, signal?: AbortSignal): Promise<FlowsListResponse> {
     const qs = new URLSearchParams();
     if (params.cursor) qs.set("cursor", params.cursor);
     if (params.limit) qs.set("limit", String(params.limit));
+    if (params.deployed !== undefined) qs.set("deployed", String(params.deployed));
     const q = qs.toString();
     return this.request<FlowsListResponse>(`/api/v1/flows${q ? `?${q}` : ""}`, { signal });
   }
@@ -370,6 +378,12 @@ export class ApiClient {
       rawBody: yamlBody,
       contentType: "application/yaml",
       idempotencyKey,
+    });
+  }
+
+  installDemoFlows(): Promise<{ items: Flow[] }> {
+    return this.request<{ items: Flow[] }>("/api/v1/flows/demos", {
+      method: "POST",
     });
   }
 
@@ -474,6 +488,67 @@ export class ApiClient {
   revokeMyToken(id: string): Promise<void> {
     return this.request<void>(`/api/v1/me/tokens/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    });
+  }
+
+  listMySessionHistory(limit = 100, signal?: AbortSignal): Promise<SessionHistoryResponse> {
+    return this.request<SessionHistoryResponse>(`/api/v1/me/session-history?limit=${encodeURIComponent(String(limit))}`, {
+      signal,
+    });
+  }
+
+  listAllSessions(signal?: AbortSignal): Promise<AdminSessionsListResponse> {
+    return this.request<AdminSessionsListResponse>("/api/v1/sessions", { signal });
+  }
+
+  revokeAnySession(id: string): Promise<void> {
+    return this.request<void>(`/api/v1/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  listSessionHistory(limit = 200, signal?: AbortSignal): Promise<SessionHistoryResponse> {
+    return this.request<SessionHistoryResponse>(`/api/v1/sessions/history?limit=${encodeURIComponent(String(limit))}`, {
+      signal,
+    });
+  }
+
+  listUsers(signal?: AbortSignal): Promise<UsersListResponse> {
+    return this.request<UsersListResponse>("/api/v1/users", { signal });
+  }
+
+  createUser(req: CreateUserRequest): Promise<User> {
+    return this.request<User>("/api/v1/users", { method: "POST", body: req });
+  }
+
+  deleteUser(id: string): Promise<void> {
+    return this.request<void>(`/api/v1/users/${encodeURIComponent(id)}`, { method: "DELETE" });
+  }
+
+  disableUser(id: string): Promise<void> {
+    return this.request<void>(`/api/v1/users/${encodeURIComponent(id)}/disable`, { method: "POST" });
+  }
+
+  enableUser(id: string): Promise<void> {
+    return this.request<void>(`/api/v1/users/${encodeURIComponent(id)}/enable`, { method: "POST" });
+  }
+
+  unlockUser(id: string): Promise<void> {
+    return this.request<void>(`/api/v1/users/${encodeURIComponent(id)}/unlock`, { method: "POST" });
+  }
+
+  revokeUserSessions(id: string): Promise<void> {
+    return this.request<void>(`/api/v1/users/${encodeURIComponent(id)}/revoke-sessions`, { method: "POST" });
+  }
+
+  listRoles(signal?: AbortSignal): Promise<RolesListResponse> {
+    return this.request<RolesListResponse>("/api/v1/roles", { signal });
+  }
+
+  putUserBindings(id: string, bindings: Array<Pick<Binding, "role_name" | "scope_kind" | "scope_value" | "flow_ids">>): Promise<BindingsListResponse> {
+    return this.request<BindingsListResponse>(`/api/v1/users/${encodeURIComponent(id)}/bindings`, {
+      method: "PUT",
+      body: { bindings },
     });
   }
 
@@ -802,6 +877,20 @@ export class ApiClient {
     );
   }
 
+  deleteLibraryVersion(name: string, version: string): Promise<void> {
+    return this.request<void>(
+      `/api/v1/library-versions/${encodeURIComponent(name)}/${encodeURIComponent(version)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  deleteLibraryAllVersions(name: string): Promise<void> {
+    return this.request<void>(
+      `/api/v1/library-versions/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    );
+  }
+
   getDicomConformance(): Promise<DicomConformanceRecord> {
     return this.request<DicomConformanceRecord>("/api/v1/dicom/conformance");
   }
@@ -814,6 +903,10 @@ export class ApiClient {
   getConnectorSchema(type: string, kind?: string): Promise<ConnectorDescriptorRecord> {
     const qs = kind ? `?kind=${encodeURIComponent(kind)}` : "";
     return this.request<ConnectorDescriptorRecord>(`/api/v1/connectors/${encodeURIComponent(type)}/schema${qs}`);
+  }
+
+  listDataTypes(): Promise<{ items?: DataTypeDescriptorRecord[] }> {
+    return this.request<{ items?: DataTypeDescriptorRecord[] }>("/api/v1/datatypes");
   }
 
   listWorkspaces(): Promise<{ items?: WorkspaceRecord[] }> {
@@ -848,6 +941,13 @@ export class ApiClient {
 
   startDebugSession(flowId: string, req: StartDebugSessionRequest): Promise<DebugSessionView> {
     return this.request<DebugSessionView>(`/api/v1/flows/${encodeURIComponent(flowId)}/debug/sessions`, {
+      method: "POST",
+      body: req,
+    });
+  }
+
+  startLibraryDebugSession(req: StartLibraryDebugSessionRequest): Promise<DebugSessionView> {
+    return this.request<DebugSessionView>("/api/v1/debug/library-sessions", {
       method: "POST",
       body: req,
     });
@@ -902,6 +1002,7 @@ export interface FlowRuntimeStatus {
   revision: number;
   state: "STOPPED" | "STARTING" | "STARTED" | "PAUSED" | "DEGRADED" | "STOPPING" | string;
   last_error?: string;
+  deployed_at_ns?: number;
   started_at_ns?: number;
   stats: FlowStats;
   nodes?: Record<string, string>;
@@ -931,7 +1032,8 @@ export interface MessageNodeRecord {
   node_kind: string;
   node_seq: number;
   status: string;
-  attempts: number;
+  attempts?: number;
+  send_attempts?: number;
   max_attempts: number;
   error_text?: string;
   created_at_ns: number;
@@ -1279,6 +1381,16 @@ export interface DicomConformanceRecord {
   supported_dimse_operations: string[];
 }
 
+export interface ConnectorFieldOptionRecord {
+  value: unknown;
+  label: string;
+}
+
+export interface ConnectorFieldConditionRecord {
+  field: string;
+  values: unknown[];
+}
+
 export interface ConnectorFieldSchemaRecord {
   name: string;
   type: string;
@@ -1286,9 +1398,13 @@ export interface ConnectorFieldSchemaRecord {
   required?: boolean;
   default?: unknown;
   enum?: string[];
+  options?: ConnectorFieldOptionRecord[];
   group?: string;
   help?: string;
   profile_type?: string;
+  visible_when?: ConnectorFieldConditionRecord[];
+  warning_when?: ConnectorFieldConditionRecord[];
+  warning_message?: string;
 }
 
 export interface ConnectorDescriptorRecord {
@@ -1297,8 +1413,20 @@ export interface ConnectorDescriptorRecord {
   label: string;
   category: string;
   description: string;
+  default_inbound_type?: string;
+  default_outbound_type?: string;
   defaults?: Record<string, unknown>;
   fields: ConnectorFieldSchemaRecord[];
+}
+
+export interface DataTypeDescriptorRecord {
+  type: string;
+  label: string;
+  description: string;
+  inbound_defaults?: Record<string, unknown>;
+  inbound_fields: ConnectorFieldSchemaRecord[];
+  outbound_defaults?: Record<string, unknown>;
+  outbound_fields: ConnectorFieldSchemaRecord[];
 }
 
 export interface WorkspaceRecord {
@@ -1360,8 +1488,10 @@ export interface ClientErrorRequest {
 export type DebugCommand = "continue" | "step_over" | "step_into" | "step_out" | "pause" | "stop";
 
 export interface BreakpointTarget {
-  scope: "flow" | "node" | "library";
+  scope: "flow" | "node" | "edge" | "library";
   node_id?: string;
+  edge_from?: string;
+  edge_to?: string;
   role: string;
   line: number;
   condition?: string;
@@ -1374,6 +1504,8 @@ export interface DebugStackFrame {
   source: string;
   scope: string;
   node_id?: string;
+  edge_from?: string;
+  edge_to?: string;
   role: string;
   line: number;
 }
@@ -1430,6 +1562,15 @@ export interface StartDebugSessionRequest {
   payload: string;
   source_map?: Record<string, string>;
   flow_map?: Record<string, unknown>;
+  breakpoints?: BreakpointTarget[];
+  stop_on_entry?: boolean;
+}
+
+export interface StartLibraryDebugSessionRequest {
+  name: string;
+  version?: string;
+  code?: string;
+  harness_code: string;
   breakpoints?: BreakpointTarget[];
   stop_on_entry?: boolean;
 }

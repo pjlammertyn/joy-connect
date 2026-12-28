@@ -45,11 +45,13 @@ const (
 	CmdStop     DebugCommand = "stop"
 )
 
-// BreakpointTarget addresses a line inside any flow, node, or library Lua chunk (docs/spec/script.md §16.1).
+// BreakpointTarget addresses a line inside any flow, node, edge, or library Lua chunk (docs/spec/script.md §16.1).
 type BreakpointTarget struct {
-	Scope     string `json:"scope"`             // "flow" | "node" | "library"
-	NodeID    string `json:"node_id,omitempty"` // required when Scope == "node"
-	Role      string `json:"role"`              // "filter"|"transformer"|"response_transformer"|"preprocess"|"postprocess"|"on_deploy"|"on_undeploy"|"build_ack"|"source"|"dest"|library name
+	Scope     string `json:"scope"`               // "flow" | "node" | "edge" | "library"
+	NodeID    string `json:"node_id,omitempty"`   // required when Scope == "node"
+	EdgeFrom  string `json:"edge_from,omitempty"` // required when Scope == "edge"
+	EdgeTo    string `json:"edge_to,omitempty"`   // required when Scope == "edge"
+	Role      string `json:"role"`                // "filter"|"transformer"|"response_transformer"|"preprocess"|"postprocess"|"on_deploy"|"on_undeploy"|"build_ack"|"source"|"dest"|library name
 	Line      int    `json:"line"`
 	Condition string `json:"condition,omitempty"`
 	Enabled   bool   `json:"enabled"`
@@ -60,6 +62,8 @@ func (b BreakpointTarget) ChunkKey() string {
 	switch strings.TrimSpace(b.Scope) {
 	case "node":
 		return "node:" + strings.TrimSpace(b.NodeID) + ":" + strings.TrimSpace(b.Role)
+	case "edge":
+		return "edge:" + strings.TrimSpace(b.EdgeFrom) + "->" + strings.TrimSpace(b.EdgeTo) + ":" + strings.TrimSpace(b.Role)
 	case "library":
 		return "library:" + strings.TrimSpace(b.Role)
 	default:
@@ -72,6 +76,14 @@ func parseChunkKey(key string) BreakpointTarget {
 		rest := strings.TrimPrefix(key, "node:")
 		if nodeID, role, ok := strings.Cut(rest, ":"); ok {
 			return BreakpointTarget{Scope: "node", NodeID: nodeID, Role: role, Enabled: true}
+		}
+	}
+	if strings.HasPrefix(key, "edge:") {
+		rest := strings.TrimPrefix(key, "edge:")
+		if pair, role, ok := strings.Cut(rest, ":"); ok {
+			if from, to, ok2 := strings.Cut(pair, "->"); ok2 {
+				return BreakpointTarget{Scope: "edge", EdgeFrom: from, EdgeTo: to, Role: role, Enabled: true}
+			}
 		}
 	}
 	if strings.HasPrefix(key, "library:") {
@@ -90,6 +102,8 @@ type DebugStackFrame struct {
 	Source   string `json:"source"`
 	Scope    string `json:"scope"`
 	NodeID   string `json:"node_id,omitempty"`
+	EdgeFrom string `json:"edge_from,omitempty"`
+	EdgeTo   string `json:"edge_to,omitempty"`
 	Role     string `json:"role"`
 	Line     int    `json:"line"`
 }
@@ -961,6 +975,8 @@ func captureDebugSnapshot(L *lua.LState, st *runState, chunkKey string, line int
 			Source:   src,
 			Scope:    parsedSrc.Scope,
 			NodeID:   parsedSrc.NodeID,
+			EdgeFrom: parsedSrc.EdgeFrom,
+			EdgeTo:   parsedSrc.EdgeTo,
 			Role:     parsedSrc.Role,
 			Line:     curLine,
 		})

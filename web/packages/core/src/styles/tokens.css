@@ -189,7 +189,9 @@ html,
 body {
   margin: 0;
   padding: 0;
-  min-block-size: 100%;
+  block-size: 100%;
+  overflow: hidden;
+  overflow: clip;
   background: var(--jc-bg);
   color: var(--jc-text);
   font-family: var(--jc-font-sans);

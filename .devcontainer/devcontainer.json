@@ -6,8 +6,10 @@
   },
   "workspaceFolder": "/workspace",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,Z",
+  "initializeCommand": "mkdir -p \"${localEnv:HOME}/.config/varlock\" && chmod 700 \"${localEnv:HOME}/.config/varlock\"",
   "mounts": [
-    "source=${localEnv:HOME}/.gemini,target=/home/dev/.gemini,type=bind,Z"
+    "source=${localEnv:HOME}/.gemini,target=/home/dev/.gemini,type=bind,Z",
+    "source=${localEnv:HOME}/.config/varlock,target=/home/dev/.config/varlock,type=bind,Z"
   ],
   "containerUser": "dev",
   "remoteUser": "dev",

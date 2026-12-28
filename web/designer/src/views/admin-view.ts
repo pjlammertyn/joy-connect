@@ -9,11 +9,12 @@ import {
   type AlertRuleRecord,
   type AppServices,
   type ApprovalRecord,
+  type DicomConformanceRecord,
   type SecretMetadataRecord,
   type StorageFileRecord,
 } from "../../../packages/core/src/index.js";
 
-type AdminTab = "secrets" | "storage" | "approvals" | "alerts";
+type AdminTab = "secrets" | "storage" | "approvals" | "alerts" | "dicom";
 
 export class JcAdminView extends SignalWatcher(LitElement) {
   static properties = {
@@ -24,6 +25,7 @@ export class JcAdminView extends SignalWatcher(LitElement) {
     approvals: { attribute: false },
     alertRules: { attribute: false },
     alertEvents: { attribute: false },
+    dicomConformance: { attribute: false },
     secretName: { type: String, state: true },
     secretValue: { type: String, state: true },
     secretDesc: { type: String, state: true },
@@ -44,6 +46,7 @@ export class JcAdminView extends SignalWatcher(LitElement) {
   declare approvals: ApprovalRecord[];
   declare alertRules: AlertRuleRecord[];
   declare alertEvents: AlertEventRecord[];
+  declare dicomConformance: DicomConformanceRecord | null;
   declare secretName: string;
   declare secretValue: string;
   declare secretDesc: string;
@@ -65,6 +68,9 @@ export class JcAdminView extends SignalWatcher(LitElement) {
     :host {
       display: grid;
       gap: var(--jc-space-4, 16px);
+    }
+    h1 {
+      margin: 0;
     }
     section.panel {
       display: grid;
@@ -92,6 +98,7 @@ export class JcAdminView extends SignalWatcher(LitElement) {
     this.approvals = [];
     this.alertRules = [];
     this.alertEvents = [];
+    this.dicomConformance = null;
     this.secretName = "";
     this.secretValue = "";
     this.secretDesc = "";
@@ -137,6 +144,8 @@ export class JcAdminView extends SignalWatcher(LitElement) {
         const [rules, events] = await Promise.all([s.api.listAlertRules(), s.api.listAlertEvents()]);
         this.alertRules = rules.items ?? [];
         this.alertEvents = events.items ?? [];
+      } else if (this.tab === "dicom") {
+        this.dicomConformance = await s.api.getDicomConformance();
       }
     } catch (err) {
       s.toasts.push(err instanceof Error ? err.message : "Failed to load admin data", "err");
@@ -294,8 +303,8 @@ export class JcAdminView extends SignalWatcher(LitElement) {
   render() {
     const s = this.services;
     return html`
+      <h1>${s?.i18n.t("admin.title") ?? "Administration"}</h1>
       <section class="panel">
-        <h1>${s?.i18n.t("admin.title") ?? "Administration"}</h1>
         <div class="tabs">
           <jc-button
             variant=${this.tab === "secrets" ? "primary" : "secondary"}
@@ -320,6 +329,12 @@ export class JcAdminView extends SignalWatcher(LitElement) {
             @click=${() => void this.switchTab("alerts")}
           >
             ${s?.i18n.t("admin.tabs.alerts") ?? "Alerts"}
+          </jc-button>
+          <jc-button
+            variant=${this.tab === "dicom" ? "primary" : "secondary"}
+            @click=${() => void this.switchTab("dicom")}
+          >
+            DICOM Conformance
           </jc-button>
           <jc-button variant="ghost" ?loading=${this.loading} @click=${() => void this.refreshTab()}>
             Refresh
@@ -427,7 +442,20 @@ export class JcAdminView extends SignalWatcher(LitElement) {
                 ></jc-table>
               </section>
             `
-          : this.tab === "approvals"
+          : this.tab === "dicom"
+            ? html`
+                <section class="panel">
+                  ${this.dicomConformance
+                    ? html`
+                        <h2>${this.dicomConformance.product_name}</h2>
+                        <div>Implementation UID: ${this.dicomConformance.implementation_class_uid}</div>
+                        <div>DIMSE: ${this.dicomConformance.supported_dimse_operations.join(", ")}</div>
+                        <div>Charsets: ${this.dicomConformance.supported_character_sets.join(", ")}</div>
+                      `
+                    : html`<p>DICOM conformance details are not available yet.</p>`}
+                </section>
+              `
+            : this.tab === "approvals"
             ? html`
                 <section class="panel">
                   <div class="row">

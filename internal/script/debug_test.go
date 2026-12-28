@@ -229,3 +229,15 @@ end`
 		t.Fatalf("expected stopped error, got %v", err)
 	}
 }
+
+func TestEdgeBreakpointChunkKeyRoundTrip(t *testing.T) {
+	bp := BreakpointTarget{Scope: "edge", EdgeFrom: "in1", EdgeTo: "out1", Role: "filter", Line: 2, Enabled: true}
+	key := bp.ChunkKey()
+	if key != "edge:in1->out1:filter" {
+		t.Fatalf("unexpected chunk key: %q", key)
+	}
+	parsed := parseChunkKey(key)
+	if parsed.Scope != "edge" || parsed.EdgeFrom != "in1" || parsed.EdgeTo != "out1" || parsed.Role != "filter" {
+		t.Fatalf("unexpected parsed chunk key: %+v", parsed)
+	}
+}

@@ -2,10 +2,12 @@
 
 import { expect, test } from "vitest";
 import {
+  DATA_TYPE_OPTIONS,
   addFlowEdge,
   addFlowNode,
   computeLineDiff,
   createDefaultDefinition,
+  defaultNodeDataTypes,
   removeFlowEdge,
   removeFlowNode,
 } from "./outline.js";
@@ -14,6 +16,8 @@ test("outline DAG helpers add/remove nodes cleanly and prevent self-loops, dupli
   let def = createDefaultDefinition();
   expect(def.nodes?.length).toBe(2);
   expect(def.edges?.length).toBe(1);
+  expect(def.nodes?.[0]?.inbound_type).toBe("hl7v2");
+  expect((def.nodes?.[0]?.properties as { tls?: { enabled?: boolean } } | undefined)?.tls?.enabled).toBe(true);
 
   def = addFlowNode(def, { id: "mid-1", name: "Filter", kind: "internal", type: "script", enabled: true });
   expect(def.nodes?.length).toBe(3);
@@ -54,4 +58,26 @@ test("computeLineDiff reports added, removed, and equal lines deterministically"
     { kind: "equal", text: "c" },
     { kind: "add", text: "d" },
   ]);
+});
+
+test("DATA_TYPE_OPTIONS and defaultNodeDataTypes cover canonical engine types", () => {
+  expect(DATA_TYPE_OPTIONS.map((o) => o.value)).toEqual(["hl7v2", "json", "xml", "fhir", "dicom", "raw"]);
+  expect(defaultNodeDataTypes("input", "mllp")).toEqual({ inbound_type: "hl7v2" });
+  expect(defaultNodeDataTypes("input", "fhir-listener")).toEqual({ inbound_type: "fhir" });
+  expect(defaultNodeDataTypes("input", "dicom-scp")).toEqual({ inbound_type: "dicom" });
+  expect(defaultNodeDataTypes("input", "http-listener")).toEqual({ inbound_type: "json" });
+  expect(defaultNodeDataTypes("input", "db-reader")).toEqual({ inbound_type: "json" });
+  expect(defaultNodeDataTypes("input", "soap-listener")).toEqual({ inbound_type: "xml" });
+  expect(defaultNodeDataTypes("input", "file")).toEqual({ inbound_type: "raw" });
+  expect(defaultNodeDataTypes("input", "file", { default_inbound_type: "xml" })).toEqual({ inbound_type: "xml" });
+
+  expect(defaultNodeDataTypes("output", "mllp")).toEqual({ outbound_type: "hl7v2" });
+  expect(defaultNodeDataTypes("output", "db-writer")).toEqual({ outbound_type: "json" });
+  expect(defaultNodeDataTypes("output", "soap-sender")).toEqual({ outbound_type: "xml" });
+  expect(defaultNodeDataTypes("output", "smtp-sender")).toEqual({ outbound_type: "raw" });
+  expect(defaultNodeDataTypes("output", "document-writer")).toEqual({ outbound_type: "raw" });
+  expect(defaultNodeDataTypes("internal", "hl7-to-fhir")).toEqual({ outbound_type: "fhir" });
+  expect(defaultNodeDataTypes("output", "dicomweb-sender")).toEqual({ outbound_type: "dicom" });
+  expect(defaultNodeDataTypes("output", "file")).toEqual({});
+  expect(defaultNodeDataTypes("output", "file", { default_outbound_type: "xml" })).toEqual({ outbound_type: "xml" });
 });

@@ -38,6 +38,7 @@ type XMLExportData struct {
 }
 
 type XMLChannelProperties struct {
+	InitialState    string              `xml:"initialState"`
 	MetaDataColumns []XMLMetaDataColumn `xml:"metaDataColumns>metaDataColumn"`
 	AttachmentProps struct {
 		Type string `xml:"type"`

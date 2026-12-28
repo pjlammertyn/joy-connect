@@ -15,6 +15,7 @@ export class JcTextarea extends LitElement {
     readonly: { type: Boolean },
     disabled: { type: Boolean },
     error: { type: String },
+    compact: { type: Boolean, reflect: true },
   };
 
   declare label: string;
@@ -24,6 +25,7 @@ export class JcTextarea extends LitElement {
   declare readonly: boolean;
   declare disabled: boolean;
   declare error: string;
+  declare compact: boolean;
 
   private readonly taID = `jc-ta-${++nextTextareaID}`;
 
@@ -32,11 +34,19 @@ export class JcTextarea extends LitElement {
       display: grid;
       gap: 4px;
     }
+    :host([compact]) {
+      gap: 2px;
+    }
     label {
       font-size: var(--jc-text-sm, 13px);
       font-weight: 500;
     }
+    :host([compact]) label {
+      font-size: 12px;
+      line-height: 1.2;
+    }
     textarea {
+      box-sizing: border-box;
       inline-size: 100%;
       padding: var(--jc-ctrl-pad-y, 7px) var(--jc-ctrl-pad-x, 12px);
       border-radius: var(--jc-radius-md, 6px);
@@ -45,6 +55,11 @@ export class JcTextarea extends LitElement {
       color: var(--jc-text);
       font: inherit;
       resize: vertical;
+    }
+    :host([compact]) textarea {
+      padding: 4px 8px;
+      font-size: 12px;
+      border-radius: var(--jc-radius-sm, 5px);
     }
     :host([monospace]) textarea {
       font-family: var(--jc-font-mono);
@@ -69,6 +84,7 @@ export class JcTextarea extends LitElement {
     this.readonly = false;
     this.disabled = false;
     this.error = "";
+    this.compact = false;
   }
 
   private onInput(e: Event) {
@@ -79,12 +95,13 @@ export class JcTextarea extends LitElement {
   }
 
   render() {
+    const effRows = this.compact && this.rows === 4 ? 3 : this.rows;
     return html`
       ${this.label ? html`<label for=${this.taID}>${this.label}</label>` : ""}
       <textarea
         id=${this.taID}
         .value=${this.value}
-        rows=${this.rows}
+        rows=${effRows}
         ?readonly=${this.readonly}
         ?disabled=${this.disabled}
         aria-invalid=${this.error ? "true" : "false"}

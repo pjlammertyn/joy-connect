@@ -211,6 +211,17 @@ func (s *Service) Limiter() *Limiter {
 	return s.limiter
 }
 
+// AuthProviders reports which authentication providers are active for this engine instance.
+func (s *Service) AuthProviders() (localEnabled, oidcEnabled, ldapEnabled bool) {
+	return s.cfg.Local, s.cfg.OIDC.Enabled, s.cfg.LDAP.Enabled || s.ldap != nil
+}
+
+// SessionWithUser attaches the owning username to an active Session record.
+type SessionWithUser struct {
+	Session
+	Username string `json:"username"`
+}
+
 // EnsureBootstrapToken creates a one-time 256-bit setup token (15m TTL) if zero active admins exist.
 func (s *Service) EnsureBootstrapToken(ctx context.Context) (string, bool, error) {
 	hasAdmin, err := s.hasActiveAdmin(ctx)
@@ -1452,6 +1463,87 @@ func (s *Service) ListSessions(ctx context.Context, userID string) ([]Session, e
 		out = append(out, sess)
 	}
 	return out, rows.Err()
+}
+
+// ListAllActiveSessions returns non-expired sessions across all users ordered by most recent activity.
+// Always emits opaque handle IDs rather than raw cookie tokens.
+func (s *Service) ListAllActiveSessions(ctx context.Context) ([]SessionWithUser, error) {
+	nowNs := s.clk.Now().UTC().UnixNano()
+	rows, err := s.db.Reader().QueryContext(ctx, `
+		SELECT s.id, s.handle_id, s.user_id, u.username, s.app, s.auth_method, s.mfa_satisfied, s.restricted,
+		       s.ip, s.user_agent, s.created_at_ns, s.last_seen_ns, s.expires_at_ns, s.step_up_at_ns
+		FROM sessions s
+		JOIN users u ON s.user_id = u.id
+		WHERE s.expires_at_ns > ?
+		ORDER BY s.last_seen_ns DESC, s.created_at_ns DESC
+	`, nowNs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionWithUser
+	for rows.Next() {
+		var row SessionWithUser
+		var storedID, handleID string
+		var mfaInt, resInt int
+		var cr, ls, ex, stepUpNs int64
+		if err := rows.Scan(
+			&storedID, &handleID, &row.UserID, &row.Username, &row.App, &row.AuthMethod,
+			&mfaInt, &resInt, &row.IP, &row.UserAgent, &cr, &ls, &ex, &stepUpNs,
+		); err != nil {
+			return nil, err
+		}
+		if handleID == "" {
+			handleID = storedID
+		}
+		row.ID = handleID
+		row.HandleID = handleID
+		row.MFASatisfied = mfaInt != 0
+		row.Restricted = resInt != 0
+		row.CreatedAt = time.Unix(0, cr).UTC()
+		row.LastSeenAt = time.Unix(0, ls).UTC()
+		row.ExpiresAt = time.Unix(0, ex).UTC()
+		if stepUpNs > 0 {
+			t := time.Unix(0, stepUpNs).UTC()
+			row.StepUpAt = &t
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// RevokeSessionByHandleAny deletes any user's session matching opaque handleID and records an audit event.
+// Returns the owning userID so callers can drop SSE connections.
+func (s *Service) RevokeSessionByHandleAny(ctx context.Context, handleID, actorID string) (string, error) {
+	var ownerID string
+	err := s.db.Submit(ctx, sqlite.Unit{
+		Flow: "_auth",
+		Prio: sqlite.PrioHigh,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			qErr := tx.QueryRowContext(ctx,
+				`SELECT user_id FROM sessions WHERE handle_id = ? OR (handle_id = '' AND id = ?) LIMIT 1`,
+				handleID, handleID,
+			).Scan(&ownerID)
+			if qErr == sql.ErrNoRows {
+				return errs.New(errs.KindNotFound, "session_not_found", "session not found")
+			}
+			if qErr != nil {
+				return qErr
+			}
+			_, err := tx.ExecContext(ctx,
+				`DELETE FROM sessions WHERE handle_id = ? OR (handle_id = '' AND id = ?)`,
+				handleID, handleID,
+			)
+			return err
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := s.recordSync(ctx, audit.NewUserRoleEvent("user", actorOrSystem(actorID), actorOrSystem(actorID), "", "", "auth.session_revoke", "user", ownerID, audit.OutcomeSuccess, map[string]any{"session_handle": handleID})); err != nil {
+		return ownerID, err
+	}
+	return ownerID, nil
 }
 
 // RevokeSession deletes a single session by raw session token (or legacy ID).

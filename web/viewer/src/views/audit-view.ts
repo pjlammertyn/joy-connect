@@ -37,6 +37,9 @@ export class JcAuditView extends SignalWatcher(LitElement) {
       display: grid;
       gap: var(--jc-space-4, 16px);
     }
+    h1 {
+      margin: 0;
+    }
     .toolbar {
       display: flex;
       flex-wrap: wrap;

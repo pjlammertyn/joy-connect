@@ -14,6 +14,7 @@ import (
 const (
 	maxFlowNameLen     = 128
 	maxMetadataColumns = 64
+	maxEdgeScriptSteps = 64
 	colorUnvisited     = 0
 	colorVisiting      = 1
 	colorVisited       = 2
@@ -69,6 +70,13 @@ func ValidateFlow(name string, def Definition, connVal ConnectorValidator) []err
 			Message: fmt.Sprintf("invalid script_language %q (want lua or js)", def.ScriptLanguage),
 		})
 	}
+	if def.InitialState != "" && def.InitialState != InitialStateStarted && def.InitialState != InitialStateStopped {
+		fe = append(fe, errs.FieldError{
+			Pointer: "/spec/initial_state",
+			Code:    "invalid_initial_state",
+			Message: fmt.Sprintf("invalid initial_state %q (want started or stopped)", def.InitialState),
+		})
+	}
 	fe = append(fe, validateScriptSpec(def.Scripts.Preprocess, "/spec/scripts/preprocess")...)
 	fe = append(fe, validateScriptSpec(def.Scripts.Postprocess, "/spec/scripts/postprocess")...)
 	fe = append(fe, validateScriptSpec(def.Scripts.OnDeploy, "/spec/scripts/on_deploy")...)
@@ -120,6 +128,20 @@ func ValidateFlow(name string, def Definition, connVal ConnectorValidator) []err
 			})
 		} else if connVal != nil {
 			fe = append(fe, connVal.Validate(n.Kind, n.Type, n.Properties)...)
+		}
+		if len(n.InboundProperties) > 0 && !json.Valid(n.InboundProperties) {
+			fe = append(fe, errs.FieldError{
+				Pointer: ptr + "/inbound_properties",
+				Code:    "invalid_json",
+				Message: "node inbound_properties must be valid JSON",
+			})
+		}
+		if len(n.OutboundProperties) > 0 && !json.Valid(n.OutboundProperties) {
+			fe = append(fe, errs.FieldError{
+				Pointer: ptr + "/outbound_properties",
+				Code:    "invalid_json",
+				Message: "node outbound_properties must be valid JSON",
+			})
 		}
 		fe = append(fe, validateScriptSpec(n.Filter, ptr+"/filter")...)
 		fe = append(fe, validateScriptSpec(n.Transformer, ptr+"/transformer")...)
@@ -189,6 +211,33 @@ func ValidateFlow(name string, def Definition, connVal ConnectorValidator) []err
 				Message: fmt.Sprintf("input node %q cannot have incoming edges", e.To),
 			})
 		}
+		if len(e.Name) > 128 {
+			fe = append(fe, errs.FieldError{
+				Pointer: ptr + "/name",
+				Code:    "invalid_length",
+				Message: "edge name must be at most 128 characters",
+			})
+		}
+		if len(e.Description) > 1024 {
+			fe = append(fe, errs.FieldError{
+				Pointer: ptr + "/description",
+				Code:    "invalid_length",
+				Message: "edge description must be at most 1024 characters",
+			})
+		}
+		switch strings.ToLower(strings.TrimSpace(e.ErrorAction)) {
+		case "", "continue", "fail_message":
+		default:
+			fe = append(fe, errs.FieldError{
+				Pointer: ptr + "/error_action",
+				Code:    "invalid_error_action",
+				Message: fmt.Sprintf("invalid edge error_action %q (want continue or fail_message)", e.ErrorAction),
+			})
+		}
+		fe = append(fe, validateScriptSpec(e.Filter, ptr+"/filter")...)
+		fe = append(fe, validateScriptSpec(e.Transformer, ptr+"/transformer")...)
+		fe = append(fe, validateEdgeScriptSteps(e.Filters, ptr+"/filters", true)...)
+		fe = append(fe, validateEdgeScriptSteps(e.Transformers, ptr+"/transformers", false)...)
 		adj[e.From] = append(adj[e.From], e.To)
 	}
 
@@ -393,6 +442,49 @@ func validateScriptSpec(spec *ScriptSpec, ptr string) []errs.FieldError {
 		}}
 	}
 	return nil
+}
+
+func validateEdgeScriptSteps(steps []EdgeScriptStep, ptr string, allowOperator bool) []errs.FieldError {
+	var fe []errs.FieldError
+	if len(steps) > maxEdgeScriptSteps {
+		fe = append(fe, errs.FieldError{
+			Pointer: ptr,
+			Code:    "too_many_steps",
+			Message: fmt.Sprintf("at most %d steps are permitted per edge", maxEdgeScriptSteps),
+		})
+		return fe
+	}
+	for i, step := range steps {
+		sptr := fmt.Sprintf("%s/%d", ptr, i)
+		if len(step.Name) > 128 {
+			fe = append(fe, errs.FieldError{
+				Pointer: sptr + "/name",
+				Code:    "invalid_length",
+				Message: "edge script step name must be at most 128 characters",
+			})
+		}
+		op := strings.ToUpper(strings.TrimSpace(step.Operator))
+		if allowOperator {
+			switch op {
+			case "", "AND", "OR":
+			default:
+				fe = append(fe, errs.FieldError{
+					Pointer: sptr + "/operator",
+					Code:    "invalid_operator",
+					Message: fmt.Sprintf("invalid filter step operator %q (want AND or OR)", step.Operator),
+				})
+			}
+		} else if op != "" {
+			fe = append(fe, errs.FieldError{
+				Pointer: sptr + "/operator",
+				Code:    "operator_not_allowed",
+				Message: "operator is only valid on filter steps",
+			})
+		}
+		sp := step.ToScriptSpec()
+		fe = append(fe, validateScriptSpec(&sp, sptr)...)
+	}
+	return fe
 }
 
 func validateNodeQueue(n Node, ptr string, declaredCols map[string]struct{}) []errs.FieldError {

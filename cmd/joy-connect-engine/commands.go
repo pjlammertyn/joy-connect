@@ -494,9 +494,27 @@ func buildServeHTTPHandler(
 		Registry:          mreg,
 		Telemetry:         otelProv,
 		SSEPublish: func(event string, payload any) {
+			topic := "runtime"
+			if event == "flow.status" {
+				topic = "flow.status"
+			}
+			var flowID string
+			switch v := payload.(type) {
+			case engine.FlowRuntimeStatus:
+				flowID = v.FlowID
+			case *engine.FlowRuntimeStatus:
+				if v != nil {
+					flowID = v.FlowID
+				}
+			case map[string]any:
+				if s, ok := v["flow_id"].(string); ok {
+					flowID = s
+				}
+			}
 			sseHub.Publish(api.SSEEvent{
-				Topic:        "runtime",
+				Topic:        topic,
 				EventType:    event,
+				FlowID:       flowID,
 				RequiredPerm: authz.PermFlowRead,
 				ResourceKind: authz.ResourceFlow,
 				Data:         payload,
@@ -560,7 +578,7 @@ func buildServeHTTPHandler(
 		}},
 		{"flow", func() error {
 			return api.RegisterFlowRoutes(reg, api.FlowRouteDeps{
-				Store: flowStore, Authz: eval, SSE: sseHub, MaxBodySize: int64(cfg.API.MaxBody),
+				Store: flowStore, Authz: eval, IsDeployed: mgr.IsDeployed, SSE: sseHub, MaxBodySize: int64(cfg.API.MaxBody),
 			})
 		}},
 		{"audit", func() error {

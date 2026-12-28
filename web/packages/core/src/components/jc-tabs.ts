@@ -20,23 +20,48 @@ export class JcTabs extends LitElement {
 
   static styles = css`
     :host {
-      display: block;
+      display: flex;
+      flex-direction: column;
+      min-block-size: 0;
     }
     [role="tablist"] {
       display: flex;
       gap: 4px;
       border-block-end: 1px solid var(--jc-border);
-      margin-block-end: var(--jc-space-3, 12px);
+      margin-block-end: var(--jc-space-2, 8px);
+      overflow-x: auto;
+      scrollbar-width: thin;
+      flex-shrink: 0;
+    }
+    [role="tabpanel"] {
+      position: relative;
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      min-block-size: 0;
+      overflow: auto;
+      overscroll-behavior: contain;
     }
     [role="tab"] {
       padding: 8px 12px;
       border: none;
       border-block-end: 2px solid transparent;
+      border-radius: var(--jc-radius-sm, 4px) var(--jc-radius-sm, 4px) 0 0;
       background: transparent;
       color: var(--jc-text-muted);
       font: inherit;
       font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
       cursor: pointer;
+      transition: color 120ms ease-out, border-color 120ms ease-out;
+    }
+    [role="tab"]:hover {
+      color: var(--jc-text);
+    }
+    [role="tab"]:focus-visible {
+      outline: 2px solid var(--jc-accent);
+      outline-offset: -2px;
     }
     [role="tab"][aria-selected="true"] {
       color: var(--jc-accent);

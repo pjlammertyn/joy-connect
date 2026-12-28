@@ -55,6 +55,63 @@ test("FlowsStore reacts to SSE flow.deleted and resync events", () => {
   expect(flows.stale.get()).toBe(true);
 });
 
+test("FlowsStore deployedOnly filters list, ignores undeployed creates, removes on undeploy, and reloads on deploy", async () => {
+  const seenUrls: string[] = [];
+  const api = new ApiClient({
+    fetchFn: async (input) => {
+      seenUrls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: "fl_dep",
+              name: "deployed-flow",
+              enabled: true,
+              revision: 1,
+              ui_revision: 1,
+              definition_hash: "h",
+              created_at: "",
+              updated_at: "",
+              spec: { storage: {} },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+  const flows = new FlowsStore(api, { deployedOnly: true });
+  await flows.list();
+  expect(seenUrls[0]).toContain("deployed=true");
+  expect(flows.items.get().map((f) => f.id)).toEqual(["fl_dep"]);
+
+  // Undeployed flow.created must not appear in viewer store.
+  flows.applyEvent("flow.created", {
+    flow: {
+      id: "fl_draft",
+      name: "draft-flow",
+      enabled: false,
+      revision: 1,
+      ui_revision: 1,
+      definition_hash: "h2",
+      created_at: "",
+      updated_at: "",
+      spec: { storage: {} },
+    },
+  });
+  expect(flows.items.get().map((f) => f.id)).toEqual(["fl_dep"]);
+
+  // Undeploy immediately removes flow.
+  flows.applyEvent("flow.undeployed", { flow_id: "fl_dep" });
+  expect(flows.items.get().length).toBe(0);
+
+  // Deploy reloads from API.
+  flows.applyEvent("flow.deployed", { flow_id: "fl_dep" });
+  await new Promise((r) => setTimeout(r, 15));
+  expect(seenUrls.length).toBe(2);
+  expect(flows.items.get().map((f) => f.id)).toEqual(["fl_dep"]);
+});
+
 test("ToastStore manages notifications and ShortcutsRegistry detects conflicts", () => {
   const toasts = new ToastStore();
   const id = toasts.push("Saved flow", "ok", 0);

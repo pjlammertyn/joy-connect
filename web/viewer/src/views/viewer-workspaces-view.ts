@@ -6,6 +6,7 @@ import { LitElement, css, html, nothing } from "lit";
 import {
   appServicesContext,
   extractSavedPositions,
+  filterFlowsForWorkspace,
   type AppServices,
   type WorkspaceRecord,
 } from "../../../packages/core/src/index.js";
@@ -25,7 +26,8 @@ export class JcViewerWorkspacesView extends SignalWatcher(LitElement) {
   declare errorMsg: string;
 
   static styles = css`
-    :host { display: grid; gap: 16px; }
+    :host { display: grid; gap: var(--jc-space-4, 16px); }
+    h1 { margin: 0; }
     .panel {
       display: grid;
       gap: 12px;
@@ -93,6 +95,7 @@ export class JcViewerWorkspacesView extends SignalWatcher(LitElement) {
     const s = this.services;
     const flows = s?.flows.items.get() ?? [];
     const selected = this.workspaces.find((w) => w.id === this.selectedWorkspaceId);
+    const visibleFlows = filterFlowsForWorkspace(flows, selected ?? null);
     const positions = extractSavedPositions((selected?.layout ?? {}) as Record<string, unknown>);
 
     return html`
@@ -113,7 +116,8 @@ export class JcViewerWorkspacesView extends SignalWatcher(LitElement) {
         </div>
 
         <jc-workspace-canvas
-          .flows=${flows}
+          .workspaceId=${this.selectedWorkspaceId}
+          .flows=${visibleFlows}
           .positions=${positions}
           .readonly=${true}
           @jc-workspace-flow-open=${(e: CustomEvent<{ flowId: string }>) =>

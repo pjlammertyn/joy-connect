@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MPL-2.0
 set -e
 
-# 1. Ensure ~/.gemini exists (in case it's a fresh mount)
+# 1. Ensure ~/.gemini and ~/.config/varlock exist with strict permissions
 mkdir -p "$HOME/.gemini"
+mkdir -p "$HOME/.config/varlock" && chmod 700 "$HOME/.config/varlock"
 
 # 2. User-level Gortex & RTK wiring (runs once per mounted ~/.gemini config)
 export RTK_TELEMETRY_DISABLED=1

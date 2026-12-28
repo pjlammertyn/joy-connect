@@ -221,8 +221,27 @@ func Convert(xmlBytes []byte, opts ConvertOptions) (Result, error) {
 		})
 	}
 
+	initialState := flows.InitialStateStarted
+	switch strings.ToUpper(strings.TrimSpace(ch.Properties.InitialState)) {
+	case "", "STARTED":
+		initialState = flows.InitialStateStarted
+	case "STOPPED":
+		initialState = flows.InitialStateStopped
+	case "PAUSED":
+		initialState = flows.InitialStateStopped
+		addReport(ReportEntry{
+			Area:       "initial_state",
+			SourceName: ch.Properties.InitialState,
+			TargetRef:  string(initialState),
+			Status:     StatusConvertedWithNotes,
+			Summary:    "Mirth initialState PAUSED mapped to stopped",
+			Notes:      []string{"Joy Connect supports started and stopped initial states"},
+		})
+	}
+
 	def := flows.Definition{
 		ScriptLanguage: lang,
+		InitialState:   initialState,
 		Storage: flows.StorageConfig{
 			Preset:          flows.PresetProduction,
 			MetadataColumns: metaCols,
@@ -243,8 +262,16 @@ func Convert(xmlBytes []byte, opts ConvertOptions) (Result, error) {
 	for idx, dest := range ch.DestinationList.Items {
 		id := fmt.Sprintf("dest_%d", idx+1)
 		dn := convertConnector(dest, flows.NodeOutput, id, slugify(name), lang, addReport)
+		edge := flows.Edge{
+			From:        srcNode.ID,
+			To:          dn.ID,
+			Filter:      dn.Filter,
+			Transformer: dn.Transformer,
+		}
+		dn.Filter = nil
+		dn.Transformer = nil
 		def.Nodes = append(def.Nodes, dn)
-		def.Edges = append(def.Edges, flows.Edge{From: srcNode.ID, To: dn.ID})
+		def.Edges = append(def.Edges, edge)
 	}
 	if len(ch.DestinationList.Items) == 0 {
 		noop := flows.Node{
@@ -994,7 +1021,7 @@ func convertTemplate(raw string) string {
 		return ""
 	}
 	if strings.Contains(trimmed, "${message.encodedData}") {
-		return strings.ReplaceAll(trimmed, "${message.encodedData}", "${message.encoded}")
+		return strings.ReplaceAll(trimmed, "${message.encodedData}", "${message.toString()}")
 	}
 	return trimmed
 }
@@ -1019,6 +1046,14 @@ func cloneDefinitionForYAML(def flows.Definition) flows.Definition {
 		n.Transformer = cloneScriptSpec(n.Transformer)
 		n.ResponseTransformer = cloneScriptSpec(n.ResponseTransformer)
 	}
+	out.Edges = append([]flows.Edge(nil), def.Edges...)
+	for i := range out.Edges {
+		e := &out.Edges[i]
+		e.Filter = cloneScriptSpec(e.Filter)
+		e.Transformer = cloneScriptSpec(e.Transformer)
+		e.Filters = cloneEdgeScriptSteps(e.Filters)
+		e.Transformers = cloneEdgeScriptSteps(e.Transformers)
+	}
 	out.Scripts.Preprocess = cloneScriptSpec(def.Scripts.Preprocess)
 	out.Scripts.Postprocess = cloneScriptSpec(def.Scripts.Postprocess)
 	out.Scripts.OnDeploy = cloneScriptSpec(def.Scripts.OnDeploy)
@@ -1032,6 +1067,22 @@ func cloneScriptSpec(s *flows.ScriptSpec) *flows.ScriptSpec {
 	}
 	cp := *s
 	return &cp
+}
+
+func cloneEdgeScriptSteps(steps []flows.EdgeScriptStep) []flows.EdgeScriptStep {
+	if len(steps) == 0 {
+		return nil
+	}
+	out := make([]flows.EdgeScriptStep, len(steps))
+	for i, s := range steps {
+		cp := s
+		if s.Enabled != nil {
+			b := *s.Enabled
+			cp.Enabled = &b
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 func extractDefScripts(def *flows.Definition, files map[string]string, ext string) {
@@ -1057,6 +1108,21 @@ func extractDefScripts(def *flows.Definition, files map[string]string, ext strin
 		extractOne(n.ID+"_filter", n.Filter)
 		extractOne(n.ID+"_transformer", n.Transformer)
 		extractOne(n.ID+"_response_transformer", n.ResponseTransformer)
+	}
+	for i := range def.Edges {
+		e := &def.Edges[i]
+		extractOne("edge_"+e.From+"_"+e.To+"_filter", e.Filter)
+		extractOne("edge_"+e.From+"_"+e.To+"_transformer", e.Transformer)
+		for j := range e.Filters {
+			sp := e.Filters[j].ToScriptSpec()
+			extractOne(fmt.Sprintf("edge_%s_%s_filter_%d", e.From, e.To, j), &sp)
+			e.Filters[j].Script = sp.Script
+		}
+		for j := range e.Transformers {
+			sp := e.Transformers[j].ToScriptSpec()
+			extractOne(fmt.Sprintf("edge_%s_%s_transformer_%d", e.From, e.To, j), &sp)
+			e.Transformers[j].Script = sp.Script
+		}
 	}
 }
 

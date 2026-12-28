@@ -13,6 +13,26 @@ export interface APIToken {
   created_by?: string;
 }
 
+export interface AdminSessionView {
+  id: string;
+  user_id: string;
+  username: string;
+  app: string;
+  auth_method: string;
+  mfa_satisfied: boolean;
+  restricted: boolean;
+  ip?: string;
+  user_agent?: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  current: boolean;
+}
+
+export interface AdminSessionsListResponse {
+  items?: AdminSessionView[];
+}
+
 export interface AuditExportRequest {
   action?: string;
   flow_id?: string;
@@ -122,6 +142,7 @@ export interface CreateUserRequest {
 
 export interface Definition {
   script_language?: string;
+  initial_state?: string;
   storage: StorageConfig;
   nodes?: FlowsNode[];
   edges?: Edge[];
@@ -131,7 +152,26 @@ export interface Definition {
 export interface Edge {
   from: string;
   to: string;
+  name?: string;
+  description?: string;
+  priority?: number;
+  wait_for_previous?: boolean;
+  error_action?: string;
   enabled?: boolean;
+  filter?: ScriptSpec;
+  transformer?: ScriptSpec;
+  filters?: EdgeScriptStep[];
+  transformers?: EdgeScriptStep[];
+}
+
+export interface EdgeScriptStep {
+  id?: string;
+  name?: string;
+  enabled?: boolean;
+  operator?: string;
+  language?: string;
+  script?: string;
+  source_hash?: string;
 }
 
 export interface ExtractedLibrary {
@@ -186,6 +226,8 @@ export interface FlowsNode {
   enabled?: boolean;
   inbound_type?: string;
   outbound_type?: string;
+  inbound_properties?: Record<string, unknown>;
+  outbound_properties?: Record<string, unknown>;
   properties?: Record<string, unknown>;
   filter?: ScriptSpec;
   transformer?: ScriptSpec;
@@ -245,6 +287,9 @@ export interface MeResponse {
   csrf_token?: string;
   bindings?: Binding[];
   permissions?: string[];
+  local_auth_enabled: boolean;
+  oidc_enabled?: boolean;
+  ldap_enabled?: boolean;
 }
 
 export interface MetadataColumn {
@@ -341,6 +386,22 @@ export interface ScriptSpec {
   language?: string;
   script: string;
   source_hash?: string;
+}
+
+export interface SessionHistoryEntry {
+  id: number;
+  timestamp: string;
+  actor_id: string;
+  actor_name: string;
+  action: string;
+  outcome: string;
+  ip?: string;
+  user_agent_class?: string;
+  detail?: Record<string, unknown>;
+}
+
+export interface SessionHistoryResponse {
+  items?: SessionHistoryEntry[];
 }
 
 export interface SessionView {
@@ -539,11 +600,13 @@ export type ApiRouteId =
   | "getUserBindings"
   | "importFlowYAML"
   | "importMirthFlow"
+  | "listAllSessions"
   | "listAllTokens"
   | "listApprovals"
   | "listFlowRevisions"
   | "listFlows"
   | "listRoles"
+  | "listSessionHistory"
   | "listUsers"
   | "meBeginTOTP"
   | "meBeginWebAuthnRegister"
@@ -561,11 +624,13 @@ export type ApiRouteId =
   | "meRegenerateRecoveryCodes"
   | "meRevokeSession"
   | "meRevokeToken"
+  | "meSessionHistory"
   | "putUserBindings"
   | "queryAudit"
   | "rejectRequest"
   | "resetUserPassword"
   | "revokeAdminToken"
+  | "revokeAnySession"
   | "revokeUserAll"
   | "revokeUserSessions"
   | "rollbackFlow"

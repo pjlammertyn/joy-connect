@@ -123,7 +123,7 @@ Failed poll → `Health.last_error` (structured error from §6), metric, alert a
 
 | Property | Default | Notes |
 |---|---|---|
-| `template` | `${message.encoded}` | rendered payload (for scripts that want text); the **structured** message is always available as `msg` |
+| `template` | `${message.toString()}` | rendered payload (for scripts that want text); the **structured** message is always available as `msg` |
 | `threads` | 1 | queue workers (`engine.md` §7); scripts must be safe for concurrent runs (no reliance on shared mutable state besides `kv`) |
 | `limits.timeout` | 60 s | per send attempt |
 | `on_script_error` | `error` | for **uncaught plain-string errors**: `error` (non-retryable) or `retry`; structured errors use their `retryable` flag (§4.3) |

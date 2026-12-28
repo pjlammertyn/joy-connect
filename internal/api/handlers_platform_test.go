@@ -260,6 +260,16 @@ func TestPlatformRoutesConnectionsGrantsLibrariesBlobsDICOM(t *testing.T) {
 
 	// Cleanup routes
 	_ = doReq(http.MethodDelete, "/api/v1/library-versions/team.fmt/1.0.0", nil, nil)
+	if dRec := doReq(http.MethodPost, "/api/v1/library-versions", map[string]any{
+		"name":    "team.delall",
+		"version": "1.0.0",
+		"code":    `local M = {}; return M`,
+	}, nil); dRec.Code != http.StatusOK {
+		t.Fatalf("saveLibraryDraft delall = %d %s", dRec.Code, dRec.Body.String())
+	}
+	if delAll := doReq(http.MethodDelete, "/api/v1/library-versions/team.delall", nil, nil); delAll.Code != http.StatusNoContent {
+		t.Fatalf("deleteLibrary = %d %s", delAll.Code, delAll.Body.String())
+	}
 	_ = doReq(http.MethodDelete, "/api/v1/grants/"+gObj.ID, nil, nil)
 	_ = doReq(http.MethodDelete, "/api/v1/connections/pacs_lab", nil, nil)
 

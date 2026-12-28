@@ -8,19 +8,52 @@ import {
   flattenBreakpoints,
   listDagScriptTargets,
   parseTargetKey,
+  pickDefaultScriptTargetForInput,
   targetKey,
 } from "./dag-debug-helper.js";
 
 describe("dag-debug-helper", () => {
-  it("builds and parses target keys for node, library, flow, and bare fallbacks", () => {
+  it("builds and parses target keys for node, edge, library, flow, and bare fallbacks", () => {
     expect(targetKey("node", "n1", "transformer")).toBe("node:n1:transformer");
+    expect(targetKey("edge", "in1->out1", "filter")).toBe("edge:in1->out1:filter");
     expect(targetKey("library", "", "std.hl7")).toBe("library:std.hl7");
     expect(targetKey("flow", "", "preprocess")).toBe("flow:preprocess");
 
-    expect(parseTargetKey("node:n1:filter")).toEqual({ scope: "node", nodeId: "n1", role: "filter" });
-    expect(parseTargetKey("library:std.hl7")).toEqual({ scope: "library", nodeId: "", role: "std.hl7" });
-    expect(parseTargetKey("flow:postprocess")).toEqual({ scope: "flow", nodeId: "", role: "postprocess" });
-    expect(parseTargetKey("custom")).toEqual({ scope: "flow", nodeId: "", role: "custom" });
+    expect(parseTargetKey("node:n1:filter")).toEqual({
+      scope: "node",
+      nodeId: "n1",
+      edgeFrom: "",
+      edgeTo: "",
+      role: "filter",
+    });
+    expect(parseTargetKey("edge:in1->out1:transformer")).toEqual({
+      scope: "edge",
+      nodeId: "in1->out1",
+      edgeFrom: "in1",
+      edgeTo: "out1",
+      role: "transformer",
+    });
+    expect(parseTargetKey("library:std.hl7")).toEqual({
+      scope: "library",
+      nodeId: "",
+      edgeFrom: "",
+      edgeTo: "",
+      role: "std.hl7",
+    });
+    expect(parseTargetKey("flow:postprocess")).toEqual({
+      scope: "flow",
+      nodeId: "",
+      edgeFrom: "",
+      edgeTo: "",
+      role: "postprocess",
+    });
+    expect(parseTargetKey("custom")).toEqual({
+      scope: "flow",
+      nodeId: "",
+      edgeFrom: "",
+      edgeTo: "",
+      role: "custom",
+    });
   });
 
   it("returns expected Lua stubs for every supported role", () => {
@@ -35,7 +68,7 @@ describe("dag-debug-helper", () => {
     expect(defaultLuaStub("transformer")).toContain("function transform(msg, ctx)");
   });
 
-  it("lists script targets across nodes, script connectors, flow hooks, and readonly libraries", () => {
+  it("lists script targets across edges, legacy nodes, script connectors, flow hooks, and readonly libraries", () => {
     const spec: Definition = {
       storage: {},
       nodes: [
@@ -56,6 +89,14 @@ describe("dag-debug-helper", () => {
           response_transformer: { language: "lua", script: "rt1" },
         },
       ],
+      edges: [
+        {
+          from: "in1",
+          to: "out1",
+          filter: { language: "lua", script: "ef1" },
+          transformer: { language: "lua", script: "et1" },
+        },
+      ],
       scripts: {
         preprocess: { language: "lua", script: "pre" },
       },
@@ -66,11 +107,13 @@ describe("dag-debug-helper", () => {
 
     const targets = listDagScriptTargets(spec, libs);
     const keys = targets.map((t) => t.key);
+    expect(keys).toContain("edge:in1->out1:transformer");
+    expect(keys).toContain("edge:in1->out1:filter");
     expect(keys).toContain("node:in1:transformer");
     expect(keys).toContain("node:in1:filter");
     expect(keys).toContain("node:in1:source");
-    expect(keys).toContain("node:out1:transformer");
-    expect(keys).toContain("node:out1:filter");
+    expect(keys).not.toContain("node:out1:transformer");
+    expect(keys).not.toContain("node:out1:filter");
     expect(keys).toContain("node:out1:response_transformer");
     expect(keys).toContain("node:out1:dest");
     expect(keys).toContain("flow:preprocess");
@@ -81,21 +124,35 @@ describe("dag-debug-helper", () => {
 
     const libTarget = targets.find((t) => t.key === "library:helpers")!;
     expect(libTarget.readonly).toBe(true);
+    expect(targets.find((t) => t.key === "edge:in1->out1:filter")!.code).toBe("ef1");
+    expect(targets.find((t) => t.key === "edge:in1->out1:transformer")!.code).toBe("et1");
     expect(targets.find((t) => t.key === "node:in1:source")!.code).toBe("return 'hi'");
     expect(targets.find((t) => t.key === "node:out1:response_transformer")!.code).toBe("rt1");
   });
 
-  it("applies and clears target code without mutating libraries", () => {
+  it("applies and clears target code for edges, nodes, and flow hooks without mutating libraries", () => {
     const base: Definition = {
       storage: {},
       nodes: [
         { id: "in1", kind: "input", type: "script-source", properties: {} },
         { id: "out1", kind: "output", type: "script-dest", properties: {} },
       ],
+      edges: [{ from: "in1", to: "out1" }],
       scripts: {},
     };
 
     expect(applyTargetCodeToDefinition(base, "library:helpers", "changed")).toBe(base);
+
+    const withEdgeFlt = applyTargetCodeToDefinition(base, "edge:in1->out1:filter", "return true");
+    expect(withEdgeFlt.edges?.[0].filter).toEqual({ language: "lua", script: "return true" });
+    const withEdgeTx = applyTargetCodeToDefinition(withEdgeFlt, "edge:in1->out1:transformer", "return msg");
+    expect(withEdgeTx.edges?.[0].transformer).toEqual({ language: "lua", script: "return msg" });
+    const clearedEdgeTx = applyTargetCodeToDefinition(withEdgeTx, "edge:in1->out1:transformer", "  ");
+    expect(clearedEdgeTx.edges?.[0].transformer).toBeUndefined();
+    expect(applyTargetCodeToDefinition(withEdgeFlt, "edge:in1->out1:unknown", "x").edges?.[0].filter).toEqual({
+      language: "lua",
+      script: "return true",
+    });
 
     const withPre = applyTargetCodeToDefinition(base, "flow:preprocess", "return raw");
     expect(withPre.scripts?.preprocess).toEqual({ language: "lua", script: "return raw" });
@@ -128,5 +185,116 @@ describe("dag-debug-helper", () => {
       ],
     });
     expect(flat.map((b) => b.line)).toEqual([4, 9]);
+  });
+
+  it("lists and updates multi-step edge filters and transformers independently", () => {
+    const spec: Definition = {
+      storage: {},
+      nodes: [
+        { id: "in1", name: "In", kind: "input", type: "mllp" },
+        { id: "out1", name: "Out", kind: "output", type: "mllp" },
+      ],
+      edges: [
+        {
+          from: "in1",
+          to: "out1",
+          filters: [
+            { id: "f1", name: "Check MSH", script: "f-one" },
+            { id: "f2", operator: "OR", enabled: false, script: "f-two" },
+          ],
+          transformers: [
+            { id: "t1", name: "Normalize", script: "t-one" },
+            { id: "t2", script: "t-two" },
+          ],
+        },
+      ],
+    };
+
+    const targets = listDagScriptTargets(spec);
+    const f0 = targets.find((t) => t.key === "edge:in1->out1:filter:0")!;
+    const f1 = targets.find((t) => t.key === "edge:in1->out1:filter:1")!;
+    const t0 = targets.find((t) => t.key === "edge:in1->out1:transformer:0")!;
+    const t1 = targets.find((t) => t.key === "edge:in1->out1:transformer:1")!;
+    expect(f0.label).toContain("Filter #1 (Check MSH)");
+    expect(f1.label).toContain("Filter #2 [disabled]");
+    expect(t0.code).toBe("t-one");
+    expect(t1.code).toBe("t-two");
+
+    const updated = applyTargetCodeToDefinition(spec, "edge:in1->out1:transformer:1", "t-two-edited");
+    expect(updated.edges?.[0].transformers?.[0].script).toBe("t-one");
+    expect(updated.edges?.[0].transformers?.[1].script).toBe("t-two-edited");
+    const updatedF = applyTargetCodeToDefinition(updated, "edge:in1->out1:filter:0", "f-one-edited");
+    expect(updatedF.edges?.[0].filters?.[0].script).toBe("f-one-edited");
+    expect(updatedF.edges?.[0].filters?.[1].script).toBe("f-two");
+  });
+
+  it("picks default script target based on the selected input connector pipeline", () => {
+    const spec: Definition = {
+      storage: { preset: "development" },
+      nodes: [
+        { id: "gen", name: "Lua HL7 Generator", kind: "input", type: "script-source", properties: { code: "function poll(ctx) end" } },
+        { id: "mllp_in", name: "MLLP Receiver", kind: "input", type: "mllp" },
+        { id: "mllp_out", name: "MLLP Sender", kind: "output", type: "mllp" },
+        { id: "ehr_in", name: "Sim EHR", kind: "input", type: "mllp" },
+        { id: "ehr_ack", name: "ACK Script", kind: "output", type: "script-dest", properties: { code: "function send(msg, ctx) return 'AA' end" } },
+        { id: "idle_in", name: "Idle Input", kind: "input", type: "mllp" },
+        { id: "idle_out", name: "Idle Output", kind: "output", type: "file" },
+      ],
+      edges: [
+        {
+          from: "mllp_in",
+          to: "mllp_out",
+          filters: [
+            { id: "f-dis", enabled: false, script: "return false" },
+            { id: "f-en", script: "return true" },
+          ],
+          transformer: { language: "lua", script: "return msg" },
+        },
+        {
+          from: "ehr_in",
+          to: "ehr_ack",
+        },
+        {
+          from: "idle_in",
+          to: "idle_out",
+        },
+      ],
+      scripts: {
+        preprocess: { language: "lua", script: "function preprocess(raw) return raw end" },
+      },
+    };
+    const targets = listDagScriptTargets(spec);
+
+    expect(pickDefaultScriptTargetForInput(spec, targets, "gen")?.key).toBe("node:gen:source");
+    expect(pickDefaultScriptTargetForInput(spec, targets, "mllp_in")?.key).toBe("edge:mllp_in->mllp_out:filter:1");
+    expect(pickDefaultScriptTargetForInput(spec, targets, "ehr_in")?.key).toBe("node:ehr_ack:dest");
+    expect(pickDefaultScriptTargetForInput(spec, targets, "idle_in")?.key).toBe("flow:preprocess");
+
+    // Falls back to transformer when edge filter is empty.
+    const noFilterSpec: Definition = {
+      ...spec,
+      edges: [
+        { from: "mllp_in", to: "mllp_out", transformer: { language: "lua", script: "return msg" } },
+      ],
+    };
+    const noFilterTargets = listDagScriptTargets(noFilterSpec);
+    expect(pickDefaultScriptTargetForInput(noFilterSpec, noFilterTargets, "mllp_in")?.key).toBe(
+      "edge:mllp_in->mllp_out:transformer",
+    );
+
+    // Falls back to input branch's own empty target when no flow hooks exist.
+    const bareSpec: Definition = {
+      storage: { preset: "development" },
+      nodes: [
+        { id: "idle_in", kind: "input", type: "mllp" },
+        { id: "idle_out", kind: "output", type: "file" },
+      ],
+      edges: [{ from: "idle_in", to: "idle_out" }],
+    };
+    const bareTargets = listDagScriptTargets(bareSpec);
+    expect(pickDefaultScriptTargetForInput(bareSpec, bareTargets, "idle_in")?.key).toBe(
+      "edge:idle_in->idle_out:transformer",
+    );
+    expect(pickDefaultScriptTargetForInput(bareSpec, [], "idle_in")).toBeUndefined();
   });
 });

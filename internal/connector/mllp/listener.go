@@ -518,7 +518,7 @@ func (l *Listener) handleConn(ctx context.Context, rawConn net.Conn, dispatcher 
 }
 
 func (l *Listener) resolveACK(raw []byte, res DispatchResult, dispErr error) []byte {
-	if dispErr == nil && len(res.ACK) > 0 {
+	if len(res.ACK) > 0 {
 		return res.ACK
 	}
 

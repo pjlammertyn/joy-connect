@@ -257,6 +257,53 @@ func TestFlowStoreCRUDRevisionsUIUpdateScopeFilterAndYAML(t *testing.T) {
 	if err != nil || len(revs) != 3 || revs[0].Revision != 3 {
 		t.Fatalf("ListRevisions = (%d, %v)", len(revs), err)
 	}
+
+	// No-op Update with identical content must not bump Revision, UIRevision, or add a revision.
+	noop, err := st.Update(ctx, created.ID, rb.Revision, UpdateInput{
+		Name:        rb.Name,
+		Description: rb.Description,
+		Enabled:     rb.Enabled,
+		Group:       rb.Group,
+		Tags:        rb.Tags,
+		Definition:  rb.Definition,
+		UI:          rb.UI,
+		Comment:     "no-op save",
+		ActorID:     "user-2",
+	})
+	if err != nil || noop.Revision != rb.Revision || noop.UIRevision != rb.UIRevision {
+		t.Fatalf("no-op Update = (%+v, %v), want rev=%d uiRev=%d", noop, err, rb.Revision, rb.UIRevision)
+	}
+	if revsAfterNoop, err := st.ListRevisions(ctx, created.ID); err != nil || len(revsAfterNoop) != 3 {
+		t.Fatalf("ListRevisions after no-op Update = (%d, %v), want 3", len(revsAfterNoop), err)
+	}
+
+	// UI-only Update bumps UIRevision without creating a new flow revision.
+	uiOnly, err := st.Update(ctx, created.ID, rb.Revision, UpdateInput{
+		Name:        rb.Name,
+		Description: rb.Description,
+		Enabled:     rb.Enabled,
+		Group:       rb.Group,
+		Tags:        rb.Tags,
+		Definition:  rb.Definition,
+		UI:          json.RawMessage(`{"nodes":{"in":{"x":99,"y":42}}}`),
+		Comment:     "move node",
+		ActorID:     "user-2",
+	})
+	if err != nil || uiOnly.Revision != rb.Revision || uiOnly.UIRevision != rb.UIRevision+1 {
+		t.Fatalf("UI-only Update = (%+v, %v), want rev=%d uiRev=%d", uiOnly, err, rb.Revision, rb.UIRevision+1)
+	}
+	if revsAfterUI, err := st.ListRevisions(ctx, created.ID); err != nil || len(revsAfterUI) != 3 {
+		t.Fatalf("ListRevisions after UI-only Update = (%d, %v), want 3", len(revsAfterUI), err)
+	}
+
+	// Rollback to rev 1 (identical DefinitionHash to rev 3) must not append a new revision.
+	rbNoop, err := st.Rollback(ctx, created.ID, 1, rb.Revision, "", "user-2")
+	if err != nil || rbNoop.Revision != rb.Revision {
+		t.Fatalf("no-op Rollback = (%+v, %v), want rev=%d", rbNoop, err, rb.Revision)
+	}
+	if revsAfterRbNoop, err := st.ListRevisions(ctx, created.ID); err != nil || len(revsAfterRbNoop) != 3 {
+		t.Fatalf("ListRevisions after no-op Rollback = (%d, %v), want 3", len(revsAfterRbNoop), err)
+	}
 	if gotR1, err := st.GetRevision(ctx, created.ID, 1); err != nil || gotR1.Comment != "initial revision" {
 		t.Fatalf("GetRevision(1) = (%+v, %v)", gotR1, err)
 	}
@@ -424,5 +471,379 @@ spec:
 	missYAML := []byte(strings.ReplaceAll(string(yml), "file://scripts/f.lua", "file://scripts/missing.lua"))
 	if _, err := ImportYAMLFromDir(missYAML, dir); !errs.HasKind(err, errs.KindValidation) {
 		t.Fatalf("expected missing script rejection, got %v", err)
+	}
+}
+
+func TestEdgeScriptsValidationAndYAMLResolution(t *testing.T) {
+	dir := t.TempDir()
+	scriptsDir := filepath.Join(dir, "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	edgeFlt := "function filter(msg, ctx) return true end\n"
+	edgeTx := "function transform(msg, ctx) return msg end\n"
+	if err := os.WriteFile(filepath.Join(scriptsDir, "ef.lua"), []byte(edgeFlt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scriptsDir, "et.lua"), []byte(edgeTx), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	yml := []byte(`apiVersion: joy-connect/v1
+kind: Flow
+metadata:
+  name: edge-scripts-flow
+  enabled: true
+spec:
+  storage:
+    preset: production
+  nodes:
+    - { id: in1, kind: input, type: mllp }
+    - { id: out1, kind: output, type: file }
+  edges:
+    - from: in1
+      to: out1
+      filter: { language: lua, script: file://scripts/ef.lua }
+      transformer: { language: lua, script: file://scripts/et.lua }
+`)
+
+	inp, err := ImportYAMLFromDir(yml, dir)
+	if err != nil {
+		t.Fatalf("ImportYAMLFromDir: %v", err)
+	}
+	edge := inp.Definition.Edges[0]
+	if edge.Filter == nil || edge.Filter.Script != edgeFlt || !strings.HasPrefix(edge.Filter.SourceHash, "sha256:") {
+		t.Fatalf("unexpected resolved edge filter: %+v", edge.Filter)
+	}
+	if edge.Transformer == nil || edge.Transformer.Script != edgeTx || !strings.HasPrefix(edge.Transformer.SourceHash, "sha256:") {
+		t.Fatalf("unexpected resolved edge transformer: %+v", edge.Transformer)
+	}
+
+	exported, err := ExportYAML(Flow{Name: inp.Name, Enabled: inp.Enabled, Definition: inp.Definition})
+	if err != nil {
+		t.Fatalf("ExportYAML: %v", err)
+	}
+	roundTrip, err := ImportYAML(exported)
+	if err != nil {
+		t.Fatalf("ImportYAML round-trip: %v", err)
+	}
+	if roundTrip.Definition.Edges[0].Filter == nil || roundTrip.Definition.Edges[0].Filter.Script != edgeFlt {
+		t.Fatalf("edge filter lost in YAML round-trip: %+v", roundTrip.Definition.Edges[0])
+	}
+	if roundTrip.Definition.Edges[0].Transformer == nil || roundTrip.Definition.Edges[0].Transformer.Script != edgeTx {
+		t.Fatalf("edge transformer lost in YAML round-trip: %+v", roundTrip.Definition.Edges[0])
+	}
+
+	// Invalid script language on edge filter must report /spec/edges/0/filter/language
+	badDef := inp.Definition
+	badDef.Edges[0].Filter = &ScriptSpec{Language: "python", Script: "pass"}
+	fe := ValidateFlow("edge-scripts-flow", badDef, nil)
+	found := false
+	for _, f := range fe {
+		if f.Pointer == "/spec/edges/0/filter/language" && f.Code == "invalid_script_language" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected invalid_script_language at /spec/edges/0/filter/language, got %+v", fe)
+	}
+}
+
+func TestNodeDataTypePropertiesValidationAndYAML(t *testing.T) {
+	yml := []byte(`apiVersion: joy-connect/v1
+kind: Flow
+metadata:
+  name: dt-props-flow
+  enabled: true
+spec:
+  storage:
+    preset: production
+  nodes:
+    - id: in1
+      kind: input
+      type: mllp
+      inbound_type: hl7v2
+      inbound_properties:
+        convert_line_breaks: false
+        segment_delimiter: '\n'
+    - id: out1
+      kind: output
+      type: file
+      outbound_type: xml
+      outbound_properties:
+        strip_namespaces: true
+  edges:
+    - from: in1
+      to: out1
+`)
+	inp, err := ImportYAML(yml)
+	if err != nil {
+		t.Fatalf("ImportYAML: %v", err)
+	}
+	if !strings.Contains(string(inp.Definition.Nodes[0].InboundProperties), `"convert_line_breaks":false`) {
+		t.Fatalf("unexpected inbound_properties: %s", inp.Definition.Nodes[0].InboundProperties)
+	}
+	if !strings.Contains(string(inp.Definition.Nodes[1].OutboundProperties), `"strip_namespaces":true`) {
+		t.Fatalf("unexpected outbound_properties: %s", inp.Definition.Nodes[1].OutboundProperties)
+	}
+	exported, err := ExportYAML(Flow{Name: inp.Name, Enabled: inp.Enabled, Definition: inp.Definition})
+	if err != nil {
+		t.Fatalf("ExportYAML: %v", err)
+	}
+	rt, err := ImportYAML(exported)
+	if err != nil {
+		t.Fatalf("ImportYAML round-trip: %v", err)
+	}
+	if !strings.Contains(string(rt.Definition.Nodes[0].InboundProperties), `"convert_line_breaks":false`) ||
+		!strings.Contains(string(rt.Definition.Nodes[1].OutboundProperties), `"strip_namespaces":true`) {
+		t.Fatalf("data type properties lost on round-trip: %+v", rt.Definition.Nodes)
+	}
+
+	// Invalid JSON in inbound_properties / outbound_properties must fail validation.
+	badDef := inp.Definition
+	badDef.Nodes[0].InboundProperties = json.RawMessage(`{bad`)
+	badDef.Nodes[1].OutboundProperties = json.RawMessage(`{bad`)
+	fe := ValidateFlow("dt-props-flow", badDef, nil)
+	var sawIn, sawOut bool
+	for _, f := range fe {
+		if f.Pointer == "/spec/nodes/0/inbound_properties" && f.Code == "invalid_json" {
+			sawIn = true
+		}
+		if f.Pointer == "/spec/nodes/1/outbound_properties" && f.Code == "invalid_json" {
+			sawOut = true
+		}
+	}
+	if !sawIn || !sawOut {
+		t.Fatalf("expected invalid_json for inbound/outbound properties, got %+v", fe)
+	}
+}
+
+func TestEdgeRoutingPropertiesYAMLRoundTripAndValidation(t *testing.T) {
+	yml := []byte(`apiVersion: joy-connect/v1
+kind: Flow
+metadata:
+  name: edge-props-flow
+  enabled: true
+spec:
+  nodes:
+    - id: in1
+      kind: input
+      type: mllp
+    - id: out1
+      kind: output
+      type: file
+    - id: out2
+      kind: output
+      type: http-sender
+  edges:
+    - from: in1
+      to: out1
+      name: Primary Archive
+      description: Archive first before notifying HTTP endpoint
+      priority: 1
+      error_action: fail_message
+    - from: in1
+      to: out2
+      name: Downstream HTTP
+      priority: 2
+      wait_for_previous: true
+      error_action: continue
+`)
+	inp, err := ImportYAML(yml)
+	if err != nil {
+		t.Fatalf("ImportYAML: %v", err)
+	}
+	exported, err := ExportYAML(Flow{Name: inp.Name, Enabled: inp.Enabled, Definition: inp.Definition})
+	if err != nil {
+		t.Fatalf("ExportYAML: %v", err)
+	}
+	rt, err := ImportYAML(exported)
+	if err != nil {
+		t.Fatalf("ImportYAML round-trip: %v", err)
+	}
+	e0, e1 := rt.Definition.Edges[0], rt.Definition.Edges[1]
+	if e0.Name != "Primary Archive" || e0.Description != "Archive first before notifying HTTP endpoint" || e0.Priority != 1 || e0.ErrorAction != "fail_message" || e0.WaitForPrevious {
+		t.Fatalf("edge 0 lost properties on round-trip: %+v", e0)
+	}
+	if e1.Name != "Downstream HTTP" || e1.Priority != 2 || !e1.WaitForPrevious || e1.ErrorAction != "continue" {
+		t.Fatalf("edge 1 lost properties on round-trip: %+v", e1)
+	}
+
+	// Validation checks.
+	bad := rt.Definition
+	bad.Edges[0].Name = strings.Repeat("a", 129)
+	bad.Edges[0].Description = strings.Repeat("b", 1025)
+	bad.Edges[0].ErrorAction = "panic"
+	fe := ValidateFlow("edge-props-flow", bad, nil)
+	var sawName, sawDesc, sawErr bool
+	for _, f := range fe {
+		switch f.Pointer {
+		case "/spec/edges/0/name":
+			sawName = f.Code == "invalid_length"
+		case "/spec/edges/0/description":
+			sawDesc = f.Code == "invalid_length"
+		case "/spec/edges/0/error_action":
+			sawErr = f.Code == "invalid_error_action"
+		}
+	}
+	if !sawName || !sawDesc || !sawErr {
+		t.Fatalf("expected edge property validation errors, got %+v", fe)
+	}
+}
+
+func TestEdgeMultiStepFiltersAndTransformersYAMLRoundTripAndValidation(t *testing.T) {
+	yml := []byte(`apiVersion: joy-connect/v1
+kind: Flow
+metadata:
+  name: edge-multistep-flow
+  enabled: true
+spec:
+  nodes:
+    - id: in1
+      kind: input
+      type: mllp
+    - id: out1
+      kind: output
+      type: file
+  edges:
+    - from: in1
+      to: out1
+      filters:
+        - id: f1
+          name: Allow ADT
+          language: lua
+          script: "function filter(msg, ctx) return true end"
+        - id: f2
+          name: Disabled check
+          enabled: false
+          operator: AND
+          language: lua
+          script: "function filter(msg, ctx) return false end"
+        - id: f3
+          name: Fallback OR
+          operator: OR
+          language: lua
+          script: "function filter(msg, ctx) return true end"
+      transformers:
+        - id: t1
+          name: Normalize
+          language: lua
+          script: "function transform(msg, ctx) return msg end"
+        - id: t2
+          name: Tag
+          enabled: false
+          language: lua
+          script: "function transform(msg, ctx) return msg end"
+`)
+	inp, err := ImportYAML(yml)
+	if err != nil {
+		t.Fatalf("ImportYAML: %v", err)
+	}
+	exported, err := ExportYAML(Flow{Name: inp.Name, Enabled: inp.Enabled, Definition: inp.Definition})
+	if err != nil {
+		t.Fatalf("ExportYAML: %v", err)
+	}
+	rt, err := ImportYAML(exported)
+	if err != nil {
+		t.Fatalf("ImportYAML round-trip: %v", err)
+	}
+	e := rt.Definition.Edges[0]
+	if len(e.Filters) != 3 || len(e.Transformers) != 2 {
+		t.Fatalf("expected 3 filters and 2 transformers after round-trip, got %d/%d", len(e.Filters), len(e.Transformers))
+	}
+	if e.Filters[0].Name != "Allow ADT" || e.Filters[1].IsEnabled() || e.Filters[2].Operator != "OR" {
+		t.Fatalf("unexpected filters after round-trip: %+v", e.Filters)
+	}
+	if len(e.ActiveFilters()) != 2 || len(e.ActiveTransformers()) != 1 {
+		t.Fatalf("unexpected active step counts: filters=%d xforms=%d", len(e.ActiveFilters()), len(e.ActiveTransformers()))
+	}
+
+	// All-disabled Filters slice must NOT fall back to legacy Filter.
+	allOff := false
+	onlyDisabled := Edge{
+		From:    "in1",
+		To:      "out1",
+		Filter:  &ScriptSpec{Script: "function filter(msg, ctx) return true end"},
+		Filters: []EdgeScriptStep{{Enabled: &allOff, Script: "function filter(msg, ctx) return false end"}},
+	}
+	if got := onlyDisabled.ActiveFilters(); len(got) != 0 {
+		t.Fatalf("expected 0 active filters when Filters are all disabled, got %+v", got)
+	}
+
+	// Validation: invalid filter operator, operator on transformer, too many steps, bad language.
+	bad := rt.Definition
+	bad.Edges[0].Filters[1].Operator = "XOR"
+	bad.Edges[0].Transformers[0].Operator = "AND"
+	bad.Edges[0].Transformers[1].Language = "python"
+	fe := ValidateFlow("edge-multistep-flow", bad, nil)
+	var sawOp, sawXformOp, sawLang bool
+	for _, f := range fe {
+		switch f.Pointer {
+		case "/spec/edges/0/filters/1/operator":
+			sawOp = f.Code == "invalid_operator"
+		case "/spec/edges/0/transformers/0/operator":
+			sawXformOp = f.Code == "operator_not_allowed"
+		case "/spec/edges/0/transformers/1/language":
+			sawLang = f.Code == "invalid_script_language"
+		}
+	}
+	if !sawOp || !sawXformOp || !sawLang {
+		t.Fatalf("expected multi-step validation errors, got %+v", fe)
+	}
+
+	tooMany := rt.Definition
+	tooMany.Edges[0].Filters = make([]EdgeScriptStep, maxEdgeScriptSteps+1)
+	feMany := ValidateFlow("edge-multistep-flow", tooMany, nil)
+	var sawTooMany bool
+	for _, f := range feMany {
+		if f.Pointer == "/spec/edges/0/filters" && f.Code == "too_many_steps" {
+			sawTooMany = true
+		}
+	}
+	if !sawTooMany {
+		t.Fatalf("expected too_many_steps error, got %+v", feMany)
+	}
+}
+
+func TestInitialStateValidationAndYAMLRoundTrip(t *testing.T) {
+	base := Definition{
+		Storage: StorageConfig{Preset: PresetProduction},
+		Nodes: []Node{
+			{ID: "in1", Kind: NodeInput, Type: "memory"},
+			{ID: "out1", Kind: NodeOutput, Type: "memory"},
+		},
+		Edges: []Edge{{From: "in1", To: "out1"}},
+	}
+
+	for _, st := range []InitialState{"", InitialStateStarted, InitialStateStopped} {
+		def := base
+		def.InitialState = st
+		if fe := ValidateFlow("init-state-flow", def, nil); len(fe) != 0 {
+			t.Fatalf("expected initial_state %q valid, got %+v", st, fe)
+		}
+	}
+	if base.EffectiveInitialState() != InitialStateStarted {
+		t.Fatalf("expected empty initial_state to default to started")
+	}
+
+	bad := base
+	bad.InitialState = "paused"
+	fe := ValidateFlow("init-state-flow", bad, nil)
+	if len(fe) != 1 || fe[0].Pointer != "/spec/initial_state" || fe[0].Code != "invalid_initial_state" {
+		t.Fatalf("expected invalid_initial_state error for paused, got %+v", fe)
+	}
+
+	stopped := base
+	stopped.InitialState = InitialStateStopped
+	yml, err := ExportYAML(Flow{Name: "init-stopped", Enabled: true, Definition: stopped})
+	if err != nil {
+		t.Fatalf("ExportYAML: %v", err)
+	}
+	rt, err := ImportYAML(yml)
+	if err != nil {
+		t.Fatalf("ImportYAML: %v", err)
+	}
+	if rt.Definition.InitialState != InitialStateStopped {
+		t.Fatalf("expected round-tripped initial_state=stopped, got %q", rt.Definition.InitialState)
 	}
 }

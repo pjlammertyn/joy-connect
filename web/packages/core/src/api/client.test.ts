@@ -243,6 +243,12 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
       if (url.endsWith("/api/v1/library-versions/std.v2tofhir/1.0.0/test")) {
         return jsonResp(200, { name: "std.v2tofhir", version: "1.0.0", passed: true, duration_ms: 4 });
       }
+      if (url.endsWith("/api/v1/library-versions/acme.helpers/1.0.0") && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/api/v1/library-versions/acme.helpers") && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
       if (url.endsWith("/api/v1/dicom/conformance")) {
         return jsonResp(200, { product_name: "Joy Connect DICOM", implementation_class_uid: "2.25.1", implementation_version: "1", default_max_pdu_length: 65536, supported_sop_classes: [], supported_transfer_syntaxes: [], supported_character_sets: [], supported_dimse_operations: [] });
       }
@@ -272,6 +278,8 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
   expect((await client.listAlertEvents()).items?.[0]?.status).toBe("open");
   expect((await client.ackAlertEvent("e1")).status).toBe("acked");
   expect((await client.listConnections()).items?.[0]?.name).toBe("hisdb");
+  await client.deleteLibraryVersion("acme.helpers", "1.0.0");
+  await client.deleteLibraryAllVersions("acme.helpers");
   expect((await client.upsertConnection({ name: "hisdb", kind: "db", enabled: true, config: {} })).name).toBe("hisdb");
   expect((await client.testConnection("hisdb")).ok).toBe(true);
   expect((await client.listGrants()).items?.[0]?.id).toBe("g1");
@@ -295,6 +303,9 @@ test("ApiClient covers G2-G4 connectors, workspaces, flow-links, trace, and clie
       }
       if (url.includes("/api/v1/connectors")) {
         return jsonResp(200, { items: [{ type: "mllp", kind: "input", label: "MLLP", category: "HL7 v2", description: "Recv", fields: [] }] });
+      }
+      if (url.endsWith("/api/v1/datatypes")) {
+        return jsonResp(200, { items: [{ type: "hl7v2", label: "HL7 v2.x", description: "HL7", inbound_fields: [], outbound_fields: [] }] });
       }
       if (url.endsWith("/api/v1/workspaces") && method === "GET") {
         return jsonResp(200, { items: [{ id: "all", name: "All flows", owner: "system", shared: true, layout: {}, revision: 1, updated_at: "2026-05-01T00:00:00Z" }] });
@@ -327,6 +338,7 @@ test("ApiClient covers G2-G4 connectors, workspaces, flow-links, trace, and clie
   client.setCSRF("csrf-g5");
   expect((await client.listConnectors("input")).items?.[0]?.type).toBe("mllp");
   expect((await client.getConnectorSchema("fhir-sender")).kind).toBe("output");
+  expect((await client.listDataTypes()).items?.[0]?.type).toBe("hl7v2");
   expect((await client.listWorkspaces()).items?.[0]?.id).toBe("all");
   const created = await client.createWorkspace({ name: "Core", shared: true, layout: {} });
   expect(created.id).toBe("ws1");
@@ -338,7 +350,7 @@ test("ApiClient covers G2-G4 connectors, workspaces, flow-links, trace, and clie
   const trace = await client.getRelatedMessages("f1", 7);
   expect(trace.correlation_id).toBe("c-7");
   await client.reportClientError({ route: "/flows", code: "UI_ERR", message: "test" });
-  expect(calls.length).toBe(10);
+  expect(calls.length).toBe(11);
   expect(findMissingKeys()).toEqual([]);
 });
 
@@ -370,6 +382,18 @@ test("ApiClient supports §5.7 interactive Lua debug and DAG simulation endpoint
       if (url.endsWith("/api/v1/debug/sessions/dbg-1") && method === "DELETE") {
         return jsonResp(200, { id: "dbg-1", flow_id: "f1", state: "stopped", input_node_id: "in1", breakpoints: [], created_at: "", updated_at: "" });
       }
+      if (url.endsWith("/api/v1/debug/library-sessions") && method === "POST") {
+        return jsonResp(201, {
+          id: "dbg-lib-1",
+          flow_id: "library:acme.helpers",
+          state: "completed",
+          input_node_id: "harness",
+          breakpoints: [],
+          final_outputs: { result: '"pong"' },
+          created_at: "",
+          updated_at: "",
+        });
+      }
       return jsonResp(404, { type: "about:blank", title: "Not found", status: 404 });
     },
   });
@@ -385,4 +409,11 @@ test("ApiClient supports §5.7 interactive Lua debug and DAG simulation endpoint
   expect((await client.updateDebugBreakpoints("dbg-1", [])).breakpoints.length).toBe(0);
   expect((await client.sendDebugCommand("dbg-1", "continue")).state).toBe("completed");
   expect((await client.stopDebugSession("dbg-1")).state).toBe("stopped");
+  const libDbg = await client.startLibraryDebugSession({
+    name: "acme.helpers",
+    version: "1.0.0",
+    harness_code: "local m = require('acme.helpers')\nreturn m.ping()",
+  });
+  expect(libDbg.id).toBe("dbg-lib-1");
+  expect(libDbg.final_outputs?.result).toBe('"pong"');
 });

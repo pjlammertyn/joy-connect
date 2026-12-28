@@ -101,7 +101,7 @@ func TestRuntimeRoutesEndToEndAndPHIGating(t *testing.T) {
 	reg := NewRegistry()
 	_ = RegisterSystemRoutes(reg, SystemRouteDeps{Metrics: mreg, OpenAPIInfo: OpenAPIInfo{Title: "T", Version: "1"}})
 	_ = RegisterAuthRoutes(reg, AuthRouteDeps{Auth: authSvc, Authz: eval, AuthzStore: azStore, Audit: aud, SSE: hub, Clock: clk, DefaultApp: auth.AppDesigner})
-	_ = RegisterFlowRoutes(reg, FlowRouteDeps{Store: flStore, Authz: eval, SSE: hub})
+	_ = RegisterFlowRoutes(reg, FlowRouteDeps{Store: flStore, Authz: eval, IsDeployed: mgr.IsDeployed, SSE: hub})
 	if err := RegisterRuntimeRoutes(reg, RuntimeRouteDeps{Flows: flStore, Live: liveStore, Engine: mgr, Authz: eval, Audit: aud, SSE: hub}); err != nil {
 		t.Fatalf("RegisterRuntimeRoutes failed: %v", err)
 	}
@@ -392,9 +392,20 @@ func TestRuntimeRoutesEndToEndAndPHIGating(t *testing.T) {
 		t.Fatalf("RegisterRuntimeRoutes(empty) should fail")
 	}
 
+	// Deployed-only filter: deployed flow appears while deployed, disappears after undeploy.
+	if r := doReq(adminCookie, "", http.MethodGet, "/api/v1/flows?deployed=true", nil); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), fl.ID) {
+		t.Fatalf("list flows deployed=true before undeploy = %d %s", r.Code, r.Body.String())
+	}
+	if r := doReq(adminCookie, "", http.MethodGet, "/api/v1/flows?deployed=invalid", nil); r.Code != http.StatusBadRequest {
+		t.Fatalf("list flows deployed=invalid = %d, want 400", r.Code)
+	}
+
 	// Teardown & deletes
 	_ = doReq(adminCookie, adminCSRF, http.MethodPost, "/api/v1/flows/"+fl.ID+"/stop", nil)
 	_ = doReq(adminCookie, adminCSRF, http.MethodPost, "/api/v1/flows/"+fl.ID+"/undeploy", nil)
+	if r := doReq(adminCookie, "", http.MethodGet, "/api/v1/flows?deployed=true", nil); r.Code != http.StatusOK || strings.Contains(r.Body.String(), fl.ID) {
+		t.Fatalf("list flows deployed=true after undeploy = %d %s", r.Code, r.Body.String())
+	}
 	if r := doReq(adminCookie, adminCSRF, http.MethodDelete, "/api/v1/lookups/gmap", nil); r.Code != http.StatusNoContent {
 		t.Fatalf("deleteLookup = %d", r.Code)
 	}

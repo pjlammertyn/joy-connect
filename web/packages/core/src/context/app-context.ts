@@ -47,7 +47,7 @@ export function createAppServices(opts: {
   });
   const session = new SessionStore(api);
   const events = new EventStream();
-  const flows = new FlowsStore(api);
+  const flows = new FlowsStore(api, { deployedOnly: opts.app === "viewer" });
   const toasts = new ToastStore();
   const theme = new ThemeStore();
   const i18n = new I18nService();
@@ -61,6 +61,8 @@ export function createAppServices(opts: {
   events.subscribe("flow.created", (p) => flows.applyEvent("flow.created", p));
   events.subscribe("flow.updated", (p) => flows.applyEvent("flow.updated", p));
   events.subscribe("flow.deleted", (p) => flows.applyEvent("flow.deleted", p));
+  events.subscribe("flow.deployed", (p) => flows.applyEvent("flow.deployed", p));
+  events.subscribe("flow.undeployed", (p) => flows.applyEvent("flow.undeployed", p));
 
   return {
     app: opts.app,

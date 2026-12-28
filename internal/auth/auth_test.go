@@ -391,6 +391,24 @@ func TestBootstrapLockoutSessionsCSRFAndMFA(t *testing.T) {
 	if sessions[0].ID == newestSess.ID {
 		t.Fatal("ListSessions must return opaque handle ID, never raw cookie session token")
 	}
+	// AuthProviders reports local mode; ListAllActiveSessions includes username & opaque handle ID; RevokeSessionByHandleAny deletes it.
+	localOn, _, _ := h.svc.AuthProviders()
+	if !localOn {
+		t.Fatal("expected local auth enabled in test harness")
+	}
+	allSess, err := h.svc.ListAllActiveSessions(ctx)
+	if err != nil || len(allSess) < 3 {
+		t.Fatalf("ListAllActiveSessions = (%d, %v)", len(allSess), err)
+	}
+	if allSess[0].Username == "" {
+		t.Fatalf("expected username populated in ListAllActiveSessions, got %+v", allSess[0])
+	}
+	if ownerID, err := h.svc.RevokeSessionByHandleAny(ctx, sessions[2].ID, adminUser.ID); err != nil || ownerID != viewerUser.ID {
+		t.Fatalf("RevokeSessionByHandleAny = (%q, %v), want %q", ownerID, err, viewerUser.ID)
+	}
+	if _, err := h.svc.RevokeSessionByHandleAny(ctx, "no-such-handle", adminUser.ID); !errs.HasKind(err, errs.KindNotFound) {
+		t.Fatalf("expected KindNotFound revoking missing session handle, got %v", err)
+	}
 	if _, _, err := h.svc.AuthenticateSession(ctx, newestSess.ID, AppDesigner); !errs.HasKind(err, errs.KindForbidden) {
 		t.Fatalf("expected app_mismatch 403, got %v", err)
 	}

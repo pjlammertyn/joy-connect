@@ -71,9 +71,22 @@ func isDebugRoute(cleanPath string) bool {
 	return false
 }
 
+func isFlowExportRoute(cleanPath string) bool {
+	if !strings.HasPrefix(cleanPath, "/api/v1/flows/") {
+		return false
+	}
+	rest := strings.TrimPrefix(cleanPath, "/api/v1/flows/")
+	_, afterFlow, ok := strings.Cut(rest, "/")
+	return ok && (afterFlow == "export" || strings.HasPrefix(afterFlow, "export/"))
+}
+
 func isViewerAPIAllowed(method, cleanPath string) bool {
 	// Interactive Lua debugging and DAG simulation are Designer-only (SPEC §5.7, api.md §5.5).
 	if isDebugRoute(cleanPath) {
+		return false
+	}
+	// Viewer must never expose raw flow YAML/config snapshots.
+	if isFlowExportRoute(cleanPath) {
 		return false
 	}
 	// All read-only API GET/HEAD routes (including /flows, /messages, /audit, /events, /metrics, /openapi.json)

@@ -84,7 +84,7 @@ Same property set as `mllp.md` §6.2 (`ca_ref`, `server_name`, `client_cert_ref/
 | `url` / `path` | — | template relative to `base_url` (or absolute within egress policy); query params map with template values (URL-encoded automatically) |
 | `headers` | `{}` | templates (`${message.id}`, `${sourceMap.k}`, `${metadata.col}`, `${secret:name}` limited to header values) |
 | `content_type` | by outbound type | `application/json`, `application/xml`, `application/hl7-v2`, `text/plain`, `application/octet-stream`, …; `application/x-www-form-urlencoded` supported with `form` template |
-| `body` | `${message.encoded}` | template; `${blob:<ref>}` streams a blob as body (no buffering) |
+| `body` | `${message.toString()}` | template; `${blob:<ref>}` streams a blob as body (no buffering) |
 | `success_codes` | `2xx` | list/ranges (`200-299, 304`) |
 | `retry_on` | `408, 425, 429, 500, 502, 503, 504` | statuses retryable; network errors always retryable |
 | `no_retry_on` | `400, 401(after refresh), 403, 404, 405, 409, 410, 413, 415, 422` | explicit non-retryable (others: 4xx non-retryable, 5xx retryable) |
@@ -211,7 +211,7 @@ For anything beyond this (multi-request flows, data joins), use the script conne
 | `headers` | `[]` | extra SOAP header blocks (XML templates) |
 | `ws_security` | none | `username_token` {`username`, `password_ref`, `password_type: text|digest`, `nonce`, `created`}, `timestamp` {`ttl` 300 s}; `digest` per OASIS UsernameToken Profile 1.0 (Base64(SHA1(nonce + created + password))) — legacy-mandated by the standard; plaintext password only over TLS (validator refuses otherwise) |
 | `ws_addressing` | off | adds `wsa:To`, `wsa:Action`, `wsa:MessageID`, `wsa:ReplyTo` (anonymous) |
-| `body` | `${message.encoded}` | the **body child element** XML (the connector wraps it in the Envelope); a full Envelope may be sent with `envelope_mode: full` |
+| `body` | `${message.toString()}` | the **body child element** XML (the connector wraps it in the Envelope); a full Envelope may be sent with `envelope_mode: full` |
 
 Behaviour:
 
@@ -231,7 +231,15 @@ Behaviour:
 
 ### 6.2 Listener (SOAP endpoint)
 
-Route with `protocol: soap`: validates envelope structure and version by namespace; extracts `SOAPAction`/action; message `Raw` = the **body child** XML (or full envelope with `envelope_mode: full`); `sourceMap.soap_action`, `soap_operation` (QName of the body child), `soap_version`, `soap_headers` (serialized XML of header blocks, redacted for `Security`). Optional `ws_security` validation: `username_token` against configured users (digest supported), `timestamp` freshness (±5 min). Responses: success → envelope with the template body (`soap_response_body` template, default `<ns:Ack xmlns:ns="…"><ns:id>${message.id}</ns:id></ns:Ack>` configurable per operation); errors → SOAP Fault (`Client` for parse/validation, `Server` for processing errors, versions per request) with HTTP 500. `GET ?wsdl` serves the configured WSDL when `publish_wsdl` is set.
+Dedicated connector type `soap-listener` (`kind: input`, default `inbound_type: xml`) as well as HTTP routes with `protocol: soap`: validates envelope structure and version by namespace; extracts `SOAPAction`/action; message `Raw` = the **body child** XML (or full envelope with `envelope_mode: full`); `sourceMap.soap_action`, `soap_operation` (QName of the body child), `soap_version`, `soap_headers` (serialized XML of header blocks, redacted for `Security`). Optional `ws_security` validation: `username_token` against configured users (secret-ref password via `ws_password_ref`, digest enforced when `ws_require_digest` is true), `timestamp` freshness (±5 min). Responses: success → envelope with the template body; errors → SOAP Fault (`Client` for parse/validation, `Server` for processing errors, versions per request) with HTTP 500. `GET ?wsdl` serves the configured WSDL when `wsdl_document` is set.
+
+### 6.2.1 Dedicated Designer connector catalog split
+
+In the connector catalog (`GET /api/v1/connectors`), HTTP/REST and SOAP are exposed as separate connectors with Mirth-style grouped properties:
+- **`http-listener`** (`input`, default `inbound_type: json`): `listen_address`, `port` (`0` = virtual/`SubmitMessage`), `base_path`, `allowed_methods`, `receive_timeout_ms`, `max_body_bytes`, `auth_type` (`none | basic | bearer | hmac` with `*_ref` secrets), `response_content_type`, `response_status_code`, `response_headers`, and TLS-on-by-default (`tls.enabled` radio with plaintext security warning + optional mTLS).
+- **`http-sender`** (`output`): `url`, `method` radio (`POST | GET | PUT | DELETE | PATCH`), `content_type`, `send_timeout_ms`, `idempotency_header`, `success_codes`, `retry_on_codes`, `query_params`, `headers`, `use_proxy` / `proxy_url`, and `auth_type` (`none | basic | bearer | api_key` with `*_ref` secrets).
+- **`soap-listener`** (`input`, default `inbound_type: xml`): `listen_address`, `port` (`0` = virtual), `base_path`, `max_body_bytes`, `wsdl_document`, WS-Security (`ws_security_enabled`, `ws_username`, `ws_password_ref`, `ws_require_digest`), and TLS-on-by-default with plaintext warning + optional mTLS.
+- **`soap-sender`** (`output`, default `outbound_type: xml`): `wsdl_url`, `url`, `soap_version` radio (`1.1 | 1.2`), `operation`, `soap_action`, `invocation_type` (`two_way | one_way`), `envelope_mode` (`body | full`), `send_timeout_ms`, `envelope_template`, `headers`, `auth_type` (`none | basic | ws_security`), `username`, `password_ref`, `ws_password_type` (`digest | text`), `ws_timestamp_ttl_s`, and `ws_addressing`.
 
 ### 6.3 WSDL profile (`wsdl` connection profile)
 
@@ -280,7 +288,7 @@ Server (`http-listener` route `protocol: grpc`): serves unary methods listed in 
 
 ## 8. Other styles via templates
 
-- **JSON-RPC 2.0** (REST sender): body template `{"jsonrpc":"2.0","id":"${message.id}","method":"…","params":${message.encoded}}`; response transformer checks `error` field (`resp:json().error`) → `result.error`.
+- **JSON-RPC 2.0** (REST sender): body template `{"jsonrpc":"2.0","id":"${message.id}","method":"…","params":${message.toString()}}`; response transformer checks `error` field (`resp:json().error`) → `result.error`.
 - **OData**, generic **webhooks**, **AWS-style signed requests** (SigV4) are expressed via REST templates + `hmac` auth; SigV4 is **not** built in (listed as a later auth type).
 
 ---

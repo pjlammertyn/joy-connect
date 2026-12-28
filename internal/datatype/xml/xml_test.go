@@ -162,3 +162,34 @@ func TestXPathNamespacesAndMutations(t *testing.T) {
 		t.Errorf("newchild text = (%q, %v)", v, ok)
 	}
 }
+
+func TestStripNamespacesOnParseAndMethod(t *testing.T) {
+	raw := []byte(`<hl7:ClinicalDocument xmlns:hl7="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hl7:id xsi:type="II" root="2.16"/></hl7:ClinicalDocument>`)
+	stripped, err := Parse(raw, datatype.ParseOptions{StripNamespaces: true})
+	if err != nil {
+		t.Fatalf("Parse(StripNamespaces): %v", err)
+	}
+	out, err := stripped.Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+	if strings.Contains(string(out), "xmlns") || stripped.Root.Space != "" {
+		t.Fatalf("expected namespaces stripped on parse, got space=%q out=%s", stripped.Root.Space, out)
+	}
+
+	preserved, err := Parse(raw, datatype.ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse(default): %v", err)
+	}
+	if preserved.Root.Space == "" {
+		t.Fatalf("expected namespace preserved by default")
+	}
+	preserved.StripNamespaces()
+	out2, err := preserved.Serialize()
+	if err != nil {
+		t.Fatalf("Serialize after StripNamespaces(): %v", err)
+	}
+	if strings.Contains(string(out2), "xmlns") || preserved.Root.Space != "" {
+		t.Fatalf("expected namespaces stripped by method, got space=%q out=%s", preserved.Root.Space, out2)
+	}
+}

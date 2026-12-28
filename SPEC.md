@@ -200,10 +200,11 @@ A **Flow** models a hospital domain data flow (e.g., *ADT Flow*, *Labo Flow*, *B
 
 - `id` (UUID), `name`, `description`, `enabled`, `revision`, `tags` / `groups`
 - **Graph (`nodes` and `edges`):** a directed acyclic graph (**DAG**) of connectors. A single Flow may contain **one or more completely separate, disconnected subgraphs** (e.g., an MLLP ADT ingest graph and an SFTP ADT reconciliation graph side by side in the same *ADT Flow*).
-- **Three connector kinds** (every connector supports optional `filter`, `transformer` in Lua or rule-list form, and `template`):
-  1. **`input`** (in-degree = 0; 1..N per flow): receives external or cross-flow messages (e.g., `mllp`, `file` reader, `http-listener`, `fhir-listener`, `dicom-scp`, `script-poller`, `flow-reader`). Owns inbound `data_type`, `ack_policy`, `response_from`, and backpressure gate.
-  2. **`internal`** (in-degree ≥ 1, out-degree ≥ 1; 0..N per flow): in-process conversion, routing, enrichment, or validation step (e.g., `hl7-to-xml`, `hl7-to-json`, `xml-to-json`, `hl7-to-fhir`, `script`, `lookup-enricher`, `validator`). Runs **inline** during DAG traversal.
-  3. **`output`** (in-degree ≥ 1, out-degree = 0; 0..N per flow): delivers messages to external systems or another Flow (e.g., `mllp-sender`, `file` writer, `http-sender`, `fhir-sender`, `dicom-sender`, `script-sender`, `flow-writer`). Owns outbound `data_type`, `response_transformer`, and a **durable queue** with retry/backoff and worker pool.
+- **Three connector kinds**:
+  1. **`input`** (in-degree = 0; 1..N per flow): receives external or cross-flow messages (e.g., `mllp`, `file` reader, `db-reader`, `http-listener`, `soap-listener`, `fhir-listener`, `fhir-bulk`, `dicom-scp`, `script-source`, `flow-reader`). Owns `inbound_type`, `inbound_properties`, `ack_policy`, `response_from`, and backpressure gate.
+  2. **`internal`** (in-degree ≥ 1, out-degree ≥ 1; 0..N per flow): in-process conversion, routing, enrichment, or validation step (e.g., `hl7-to-fhir`, `dicom-deidentify`, `script`). Runs **inline** during DAG traversal.
+  3. **`output`** (in-degree ≥ 1, out-degree = 0; 0..N per flow): delivers messages to external systems or another Flow (e.g., `mllp`, `file` writer, `db-writer`, `document-writer`, `http-sender`, `soap-sender`, `smtp-sender`, `fhir-sender`, `dicom-sender`, `dicom-worklist`, `dicom-commit`, `dicom-mpps`, `dicomweb-sender`, `script-dest`, `flow-writer`). Owns `outbound_type`, `outbound_properties`, `template`, `response_transformer`, and a **durable queue** with retry/backoff and worker pool.
+- **Arrow (`edge`) scripts and routing properties:** directed edges between connectors own ordered lists of per-route `filters` and `transformers` steps (`EdgeScriptStep` with optional `id`, `name`, `enabled`, `language`, `script`, `source_hash`, and `operator` `AND` | `OR` on filter steps; evaluated left-to-right with boolean short-circuiting for filters and sequential document chaining for transformers), alongside backwards-compatible single `filter` and `transformer` scripts (and legacy fallback to node-level `filter`/`transformer` when an edge defines none), ensuring multiplexed fan-out branches never collide on shared target scripts. Edges also support optional `name`, `description`, `priority` (ascending fan-out dispatch order; `0` preserves declaration order), `wait_for_previous` (wait for preceding sibling destination before dispatching), and `error_action` (`continue` default | `fail_message`).
 - **Graph invariants** (enforced on save and deploy):
   - **Acyclic:** cycles are rejected with the cycle path.
   - **Valid edge directions:** `input` has no incoming edges; `output` has no outgoing edges; `internal` sits between `input` and `output` (or other `internal` nodes).
@@ -607,7 +608,7 @@ Standard-library only (`net`, `crypto/tls`).
 |---|---|---|
 | `listen_address` | `0.0.0.0` | |
 | `port` | — | required |
-| `tls.enabled` | `false` | see §7.1.1 |
+| `tls.enabled` | `true` (GUI default) | see §7.1.1; disabling in the Designer shows a security warning. Legacy flows omitting `tls` stay plaintext for compatibility. |
 | `max_connections` | 100 | |
 | `idle_timeout` | 0 (none) | |
 | `receive_timeout` | 0 | per-frame read deadline |
@@ -640,7 +641,7 @@ Behaviour:
 | Property | Default | Notes |
 |---|---|---|
 | `host`, `port` | — | |
-| `tls.*` | off | client TLS: `ca_bundle`, `client_cert`/`client_key` (mTLS), `server_name`, `insecure_skip_verify` (**off**, requires explicit `I_UNDERSTAND` flag shown with a warning in GUI) |
+| `tls.*` | `enabled: true` (GUI default) | client TLS: `ca_ref`/`ca_bundle`, optional mTLS (`mtls_enabled`, `client_cert_ref`/`client_key_ref`), `server_name`, `pin_sha256`, `insecure_skip_verify` (**off**, requires explicit `I_UNDERSTAND` flag shown with a warning in GUI). Disabling TLS shows a security warning. |
 | `connect_timeout` | 10 s | |
 | `response_timeout` | 30 s | wait for ACK |
 | `keep_connection` | `true` | persistent connection, reconnect on error |
@@ -648,7 +649,7 @@ Behaviour:
 | `expect_ack` | `true` | |
 | `ack_validation` | `MSA-1 in (AA, CA)` | `AE/AR/CE/CR` → configurable: retry vs. error |
 | `charset`, `framing.*` | as listener | |
-| `template` | `${message.encoded}` | outbound payload |
+| `template` | `${message.toString()}` | outbound payload |
 
 Behaviour: reconnect with backoff; correlate ACK by `MSA-2` = sent `MSH-10` (configurable strict/lenient); store ACK as RESPONSE content.
 
@@ -708,9 +709,9 @@ Idempotency: when `after_processing = none`, the engine records processed file i
 | `temp_suffix` | `.tmp` |
 | `create_dirs` | bool |
 | `charset`, `line_ending` | |
-| `template` | Content template, default `${message.encoded}` |
+| `template` | Content template, default `${message.toString()}` |
 
-Template variables: `${message.id}`, `${message.encoded}`, `${flow.name}`, `${date:<layout>}`, `${uuid}`, `${sourceMap.<k>}`, `${flowMap.<k>}`, `${metadata.<col>}`.
+Template variables: `${message.id}`, `${message.toString()}`, `${flow.name}`, `${date:<layout>}`, `${uuid}`, `${sourceMap.<k>}`, `${flowMap.<k>}`, `${metadata.<col>}`.
 
 #### 7.3.3 SMB (file shares)
 
@@ -768,7 +769,10 @@ Internal connectors run inline inside a Flow DAG between `input` and `output` co
 |---|---|---|
 | `script-poller`, `script-sender` | `input` / `output` (Lua) | `docs/spec/connector-script.md` |
 | `flow-reader`, `flow-writer` | `input` / `output` — cross-flow hand-off (durable, exactly-once ingest, loop-safe) | `docs/spec/connector-flow.md` |
-| `http-listener`, `http-sender`, `http-poller` with profiles REST, SOAP 1.1/1.2, GraphQL, gRPC (unary), webhook | `input` / `output` | `docs/spec/connector-webservice.md` |
+| `http-listener`, `http-sender`, `http-poller`, `soap-listener`, `soap-sender` (REST, SOAP 1.1/1.2, GraphQL, gRPC unary, webhook) | `input` / `output` | `docs/spec/connector-webservice.md` |
+| `db-reader`, `db-writer` (PostgreSQL, MySQL, MSSQL, SQLite) | `input` / `output` | `docs/spec/connector-db-smtp-document.md` |
+| `smtp-sender` (STARTTLS / implicit TLS, PLAIN auth, HTML/text) | `output` | `docs/spec/connector-db-smtp-document.md` |
+| `document-writer` (pure-Go PDF 1.4, RTF, HTML; file / attachment / both) | `output` | `docs/spec/connector-db-smtp-document.md` |
 | `fhir-listener`, `fhir-poller`, `fhir-bulk`, `fhir-sender` | `input` / `output` | `docs/spec/connector-fhir.md` |
 | `dicom-scp`, `dicom-sender`, `dicom-op` (C-ECHO/C-FIND/C-MOVE/C-GET), later `dicom-worklist`, DICOMweb | `input` / `output` | `docs/spec/connector-dicom.md` |
 
@@ -1168,23 +1172,16 @@ Authenticated SSE stream (standard `EventSource`, stdlib only); topics selected 
 ### 10.2 Views
 
 1. **Login** — local credentials (with optional TOTP step), LDAP credentials (same login form when enabled, plus optional TOTP), and OIDC button when configured.
-2. **Dashboard** — flow table (name, state, received/filtered/sent/error/queued counters, last message time), group/tag filter, bulk deploy/start/stop, live sparkline per flow (SSE), system health cards (DB, certs expiring, disk, memory, goroutines, **flush lag**, **catalog size**).
-3. **Flows** — list, create, import/export YAML, clone, enable/disable, revision history with diff and rollback.
-4. **Flow editor** (tabs):
-   - *Summary* — name, data types, storage preset/stage selection, retention, encryption, tags.
-   - *Metadata columns* — typed columns with `indexed`/`case-insensitive` flags; shows schema version history and the evolution rules from §8.5 (adding a column applies to new messages only; type changes require a new column).
-   - *Source* — connector selector + schema-driven form; filter and transformer editors.
-   - *Destinations* — ordered list with add/clone/enable; per-destination connector form, filter, transformer, response transformer, queue settings.
-   - *Scripts* — pre/post/deploy/undeploy.
-   - *Validate* — static checks (Lua syntax, unreachable config, missing secrets, port conflicts, metadata columns referenced by scripts but undeclared).
-5. **Filter/Transformer editor** — rule-list mode (with "convert to script") and interactive CodeMirror 6 Lua editor (highlighting, `msg`/`ctx`/stdlib autocomplete, inline lint, and clickable breakpoint gutter on every script in the DAG). Side panels: *Sample input* (incl. Visual HL7 tree) ↔ *Output* ↔ *Maps*.
-6. **Message browser** — per flow: time range, status, connector, `message_type`, **metadata-column filters (typed inputs per declared column)**, payload "contains" with stage selector, live-tail toggle. Result header shows search stats ("searched 3 of 50,000 files, 1.2 MB read"); `truncated` budgets offer "continue" / "narrow range". Detail pane with tabs per content stage (HL7 rendered as segment/field table plus raw; JSON/XML tree plus raw), maps, errors, attempts. Actions: reprocess, resend, resolve error hold, export, tombstone/erase.
-7. **Script tester & DAG Lua Debugger** — pick any script or inject a sample message into any `input` node to simulate the entire Flow DAG with active breakpoints across every flow/node/library Lua script; control **Continue / Step Over / Step Into / Step Out / Stop**, view the highlighted paused node on the canvas and current line in the editor, and inspect stack frames, locals/upvalues, filter verdicts, output, map changes, extracted metadata values (typed), logs, watch evaluations, timing, and errors (with Lua line numbers).
-8. **Libraries** (modules, snippets, templates, tests, versions, pins; `docs/spec/libraries.md` §12), **Connections** (profiles, grants, test connection; `docs/spec/luastd.md` §2), **Lookup tables**, **Config map** — CRUD with versioning.
-9. **Certificates & secrets** — upload/inspect certs (subject, SANs, expiry), SSH known hosts/keys, secret names (values never shown).
-10. **Storage** — data directory usage per flow, file counts/sizes, flush and compaction status, Bloom coverage per field, reindex / compact / verify actions (admin).
-11. **Alerts** — define rules (flow error, queue depth, cert expiry, no-message-for-N-minutes, flush lag, disk usage) and actions (email via SMTP, webhook, log).
-12. **Users & roles** (bindings, scopes), **Sessions & API tokens**, **Approvals** (four-eyes), **Operations** (async jobs), **Flow graph** (links/lag, `connector-flow.md` §6), **Audit log** (+ verify), **Settings**, **About**.
+2. **Dashboard (Viewer)** — real-time Mirth-style per-flow counters (`Received`, `Filtered`, `Sent`, `Queued`, `Errored`), group/tag filter, live sparkline per flow (SSE), system health cards. Undeployed flows are hidden in Viewer (`GET /flows?deployed=true`), and YAML config snapshots are blocked at the Viewer BFF. Double-clicking a flow opens its canvas or message browser.
+3. **Flows & Workspace Map** — **Workspace Map** appears before **Flows** in navigation; draggable flow nodes with saved layout persistence (including `"all"` workspace), port-to-port flow links gated strictly to `flow-writer` → `flow-reader`, double-click opens flow, New Workspace popup dialog. Flows list supports create, import/export YAML, built-in HL7 MLLP demo flows (`Install Demo Flows` hidden once installed), revision history with full-height colored side-by-side diff (`All lines | Changes only`, hunk navigation, confirm before rollback, no-op save deduplication).
+4. **Flow editor & canvas (Designer)** — full-height drag-and-drop canvas (click-add removed, internal connector IDs hidden, enabled/disabled connector indicators, port-to-port arrow drawing with pointer preview and hover highlight, grid toggle). Double-clicking a connector opens a full-viewport tabbed dialog (5% margin) covering settings, security/TLS/mTLS, outbound template (`${message.toString()}`), ACK template, and configurable data types (`hl7v2`, `xml`, `json`, `fhir`, `dicom`, `raw`). Double-clicking an arrow opens a dialog for multiple ordered **Filters**, **Transformers**, and **Response Transformers** (indicated visually by arrow badges). **Flow Settings** dialog edits name, description, enabled, group, tags, storage preset (with live descriptions for `production`/`development`/`metadata-only`/`disabled`), and **Initial State** (`started`/`stopped`, default `started`). **Hooks** tab provides a full-height CodeMirror 6 Lua editor with drag-and-drop reference snippets; **Config** tab is read-only syntax-highlighted YAML with line numbers. Adaptive Start/Pause/Stop + Deploy/Undeploy + validated-DAG button state + **Discard Changes**.
+5. **Filter/Transformer editor** — rule-list mode (with "convert to script") and interactive CodeMirror 6 Lua editor (highlighting, line numbers, `msg`/`ctx`/stdlib autocomplete, drag-and-drop reference snippets, inline lint, and clickable breakpoint gutter on every script in the DAG). Side panels: *Sample input* (incl. Visual HL7 tree) ↔ *Output* ↔ *Maps*.
+6. **Message browser (Viewer)** — per flow: time range, status, connector, `message_type`, **metadata-column filters (typed inputs per declared column)**, payload "contains" with stage selector, live-tail toggle. Clicking a row updates the bottom detail pane with **Metadata** and **Content** tabs (defaulting to text representation with a **Tree** view toggle), maps, errors, attempts. Actions: reprocess, resend, resolve error hold, export, tombstone/erase.
+7. **Test & Debug & DAG Lua Debugger** — read-only input type matching the selected input connector, Raw / HL7 Tree toggle after the input selector, smart sample payloads, input-matched preselected script, clickable breakpoints across flow/node/edge/library Lua scripts, VS Code-style debug controls (**Continue / Step Over / Step Into / Step Out / Stop**), paused node highlight on the canvas and current line in the editor, and inspection of stack frames, locals/upvalues, filter verdicts, output, maps, metadata, logs, watch evaluations, timing, and errors.
+8. **Libraries & Packs** — two-column **Custom Libraries** sidebar (add/edit/publish/delete with confirmations, `Edit as New Version` for immutable published versions, collapsible read-only `std.*` packs) and four full-height tabs: **Module Code** (breakpoint gutter), **Unit Tests**, **Simulate & Debug** (exported function picker, live Lua call harness + module debugger via `POST /api/v1/debug/library-sessions`), and **Versions** (colored side-by-side diff). Deployed flows, dry-runs, and debuggers load published `library_versions` alongside `std.*` packs (`docs/spec/libraries.md` §11.2, §12). **Connections** (profiles, grants, test connection; `docs/spec/luastd.md` §2), **Lookup tables**, **Config map** — CRUD with versioning.
+9. **Administration** — Secrets (write-only), Storage, Approvals, Alerts, and **DICOM Conformance** summary (moved out of Workspace Map).
+10. **Split Account & Security** — **Account** (`/account`) is accessed behind the top-right user icon (Profile summary, TOTP MFA, Change Password, Personal API Tokens); **Security** (`/security`) sits in the left sidebar across Designer and Viewer (**Active Sessions** for own/all users, **Session History**, and **Users** with identity provider status and Local DB user add/disable/unlock/revoke/delete in Designer when `local_auth_enabled` is true). Uniform page framing (`<h1>` outside `.panel`) across Designer and Viewer.
+11. **Audit log** (+ verify), **Operations** (async jobs), **Settings**, **About**.
 
 ### 10.3 Visual HL7 viewer
 
@@ -1416,11 +1413,13 @@ spec:
         require_signing: true
 
   edges:
-    - { from: adt-mllp-in,  to: to-ehr,       enabled: true }
-    - { from: adt-mllp-in,  to: hl7-to-xml,   enabled: true }
+    - { from: adt-mllp-in,  to: to-ehr,       name: EHR,     priority: 1, enabled: true }
+    - { from: adt-mllp-in,  to: hl7-to-xml,   name: Archive, priority: 2, wait_for_previous: true, error_action: continue, enabled: true }
     - { from: hl7-to-xml,   to: archive-sftp, enabled: true }
     - { from: adt-batch-in, to: archive-smb,  enabled: true }
 ```
+
+Each node also supports optional `inbound_properties` / `outbound_properties` JSON objects (mirroring Mirth Connect's per-connector Data Type properties, exposed via `GET /api/v1/datatypes`), and each edge supports optional `filters`, `transformers`, legacy `filter`, `transformer`, `name`, `description`, `priority`, `wait_for_previous`, and `error_action`.
 
 `file://` script references are resolved at import; the engine stores the resolved script text and its source hash. Changing `metadata_columns` on import goes through the same schema-evolution rules as the GUI (§8.5) and is rejected if it violates them (e.g. type change).
 
@@ -1624,7 +1623,7 @@ This section expands every item listed in the **Later** milestone row above so p
 | R2 | Sandboxing/timeouts in in-process `gopher-lua` rely on hook/context cancellation | **Mitigated (§16.1.3):** Keep all Go-bound functions bounded; deploy `engine.script_sandbox = "wasm"` (`wazero` linear memory + context preemption) or `"subprocess"` (`script-worker`) for hard sandboxing |
 | R3 | ~~`go-smb2` supports NTLM only; no Kerberos~~ **Mitigated (§16.1.2):** Swapped to `github.com/cloudsoda/go-smb2` + `github.com/jcmturner/gokrb5/v8` (SPNEGO/Kerberos AES-256-CTS, fail-closed SPN, no NTLM fallback) | Integration tests against Samba/KDC (`-tags interop`); document server dialect/encryption constraints |
 | R4 | SQLite single-writer ceiling at very high rates; WAL growth under long readers | Group commit, bounded reader transactions, WAL checkpoint monitoring; revisit sharding the live store per flow if M3 benchmarks fall short |
-| R5 | HL7 real-world messages violate the spec (bad delimiters, missing `MSH` fields, mixed encodings) | Lenient parser with warnings; strict mode optional |
+| R5 | HL7 real-world messages violate the spec (bad delimiters, missing `MSH` fields, mixed encodings) | Lenient parser with warnings |
 | R6 | Terms: "MLP" and "SFT" in the original request are interpreted as **MLLP** and **SFTP** | **Confirm** — if "SFT" means something else (e.g. a vendor protocol), §7.3.4 changes |
 | R7 | Scope of "SMB file sharing": assumed client-side access to a remote SMB share (read/write files). Hosting an SMB server is **not** in scope | Confirm |
 | R8 | Name/branding and licence (e.g. Apache-2.0 / MPL-2.0) not yet chosen | Decide before first public commit |

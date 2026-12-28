@@ -74,10 +74,18 @@ export class JcRuleBuilder extends LitElement {
       background: var(--jc-surface, #ffffff);
     }
     .rule-row {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-      gap: 0.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
       align-items: end;
+    }
+    .rule-row > jc-input,
+    .rule-row > jc-select {
+      flex: 1 1 150px;
+      min-inline-size: 0;
+    }
+    .rule-row > jc-button {
+      flex: 0 0 auto;
     }
     .errors {
       color: var(--jc-err, #cf222e);
@@ -317,7 +325,7 @@ export class JcRuleBuilder extends LitElement {
         <div class="toolbar">
           ${this.mode === "filter"
             ? html`<jc-select
-                label="Combinator"
+                aria-label="Rule combinator"
                 .value=${this.combinator}
                 .options=${[
                   { value: "all", label: "Match ALL (AND)" },
@@ -328,7 +336,7 @@ export class JcRuleBuilder extends LitElement {
               ></jc-select>`
             : nothing}
           <jc-button
-            variant="ghost"
+            variant="secondary"
             size="sm"
             @click=${() => (this.mode === "filter" ? this.addFilterRule() : this.addTransformRule())}
           >

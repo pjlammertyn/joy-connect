@@ -229,10 +229,20 @@ func Parse(raw []byte, opts datatype.ParseOptions) (*Document, error) {
 			el := &Element{
 				Local: t.Name.Local,
 				Space: t.Name.Space,
-				Attrs: make([]Attr, len(t.Attr)),
+				Attrs: make([]Attr, 0, len(t.Attr)),
 			}
-			for i, a := range t.Attr {
-				el.Attrs[i] = Attr{Local: a.Name.Local, Space: a.Name.Space, Value: a.Value}
+			if opts.StripNamespaces {
+				el.Space = ""
+			}
+			for _, a := range t.Attr {
+				if opts.StripNamespaces && (a.Name.Space == "xmlns" || a.Name.Local == "xmlns") {
+					continue
+				}
+				space := a.Name.Space
+				if opts.StripNamespaces {
+					space = ""
+				}
+				el.Attrs = append(el.Attrs, Attr{Local: a.Name.Local, Space: space, Value: a.Value})
 			}
 			if len(stack) == 0 {
 				if doc.Root != nil {
@@ -270,6 +280,35 @@ func Parse(raw []byte, opts datatype.ParseOptions) (*Document, error) {
 
 // Type implements datatype.Document.
 func (d *Document) Type() string { return datatype.TypeXML }
+
+// StripNamespaces removes element/attribute namespace URIs and xmlns declarations recursively.
+func (d *Document) StripNamespaces() {
+	if d == nil || d.Root == nil {
+		return
+	}
+	stripElementNamespaces(d.Root)
+}
+
+func stripElementNamespaces(el *Element) {
+	if el == nil {
+		return
+	}
+	el.Space = ""
+	kept := el.Attrs[:0]
+	for _, a := range el.Attrs {
+		if a.Space == "xmlns" || a.Local == "xmlns" {
+			continue
+		}
+		a.Space = ""
+		kept = append(kept, a)
+	}
+	el.Attrs = kept
+	for _, child := range el.Children {
+		if child.Kind == NodeElement {
+			stripElementNamespaces(child.Elem)
+		}
+	}
+}
 
 // Clone returns a deep copy of d.
 func (d *Document) Clone() datatype.Document {

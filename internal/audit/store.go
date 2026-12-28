@@ -432,7 +432,7 @@ func (s *Store) appendInTx(ctx context.Context, tx *sql.Tx, tsNs int64, ev Event
 	return rec, nil
 }
 
-// Query returns matching audit records ordered by id ASC.
+// Query returns matching audit records ordered by id ASC (or DESC when NewestFirst is true).
 func (s *Store) Query(ctx context.Context, f QueryFilter) ([]Record, error) {
 	var where []string
 	var args []any
@@ -444,9 +444,21 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) ([]Record, error) {
 		where = append(where, "ts_ns < ?")
 		args = append(args, f.ToNs)
 	}
+	if f.ActorID != "" {
+		where = append(where, "actor_id = ?")
+		args = append(args, f.ActorID)
+	}
 	if f.Action != "" {
 		where = append(where, "action = ?")
 		args = append(args, f.Action)
+	}
+	if len(f.Actions) > 0 {
+		ph := make([]string, len(f.Actions))
+		for i, act := range f.Actions {
+			ph[i] = "?"
+			args = append(args, act)
+		}
+		where = append(where, "action IN ("+strings.Join(ph, ", ")+")")
 	}
 	if f.FlowID != "" {
 		where = append(where, "flow_id = ?")
@@ -459,7 +471,11 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) ([]Record, error) {
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	q += " ORDER BY id ASC"
+	if f.NewestFirst {
+		q += " ORDER BY id DESC"
+	} else {
+		q += " ORDER BY id ASC"
+	}
 	if f.Limit > 0 {
 		q += " LIMIT ?"
 		args = append(args, f.Limit)

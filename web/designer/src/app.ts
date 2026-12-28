@@ -13,13 +13,12 @@ import {
 } from "../../packages/core/src/index.js";
 
 const DESIGNER_NAV: NavItem[] = [
-  { id: "flows", path: "/flows", icon: "flow", labelKey: "nav.flows" },
   { id: "workspaces", path: "/workspaces", icon: "map", labelKey: "nav.workspaces" },
+  { id: "flows", path: "/flows", icon: "flow", labelKey: "nav.flows" },
   { id: "libraries", path: "/libraries", icon: "library", labelKey: "nav.libraries", permission: "library:read" },
   { id: "connections", path: "/connections", icon: "connection", labelKey: "nav.connections", permission: "connection:read" },
   { id: "admin", path: "/admin", icon: "settings", labelKey: "nav.admin", permission: "user:read" },
-  { id: "account", path: "/account", icon: "shield", labelKey: "nav.account" },
-  { id: "gallery", path: "/dev/gallery", icon: "dashboard", labelKey: "nav.gallery" },
+  { id: "security", path: "/security", icon: "shield", labelKey: "nav.security" },
 ];
 
 const PUBLIC_ROUTES = new Set(["login", "setup"]);
@@ -31,6 +30,7 @@ export class JcDesignerApp extends SignalWatcher(LitElement) {
   static styles = css`
     :host {
       display: block;
+      block-size: 100%;
     }
     section.stub {
       display: grid;
@@ -101,9 +101,16 @@ export class JcDesignerApp extends SignalWatcher(LitElement) {
         load: () => import("./views/admin-view.js"),
       },
       {
+        id: "security",
+        path: "/security",
+        title: "Security",
+        guard: authGuard,
+        load: () => import("../../packages/core/src/views/auth/jc-security-view.js"),
+      },
+      {
         id: "account",
         path: "/account",
-        title: "Account & Security",
+        title: "Account",
         guard: authGuard,
         load: () => import("../../packages/core/src/views/auth/jc-account-view.js"),
       },
@@ -187,6 +194,8 @@ export class JcDesignerApp extends SignalWatcher(LitElement) {
         return html`<jc-setup-view></jc-setup-view>`;
       case "account":
         return html`<jc-account-view></jc-account-view>`;
+      case "security":
+        return html`<jc-security-view></jc-security-view>`;
       case "flows":
         return html`<jc-flow-list-view></jc-flow-list-view>`;
       case "flowDetail":

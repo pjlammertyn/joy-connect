@@ -34,7 +34,8 @@ export class JcConnectionsView extends SignalWatcher(LitElement) {
   declare newConfigText: string;
 
   static styles = css`
-    :host { display: grid; gap: 16px; }
+    :host { display: grid; gap: var(--jc-space-4, 16px); }
+    h1, h2 { margin: 0; }
     .panel {
       border: 1px solid var(--jc-border);
       border-radius: var(--jc-radius-md, 6px);
@@ -136,8 +137,9 @@ export class JcConnectionsView extends SignalWatcher(LitElement) {
   render() {
     const t = (k: Parameters<AppServices["i18n"]["t"]>[0]) => this.services?.i18n.t(k) ?? k;
     return html`
+      <h1>${t("connections.title")}</h1>
       <div class="panel">
-        <h2>${t("connections.title")}</h2>
+        <h2>Connection Profiles</h2>
         ${this.errorMsg ? html`<div class="err">${this.errorMsg}</div>` : null}
         ${this.testOutput
           ? html`<div class=${this.testOutput.ok ? "ok" : "err"}>
@@ -198,7 +200,7 @@ export class JcConnectionsView extends SignalWatcher(LitElement) {
       </div>
 
       <div class="panel">
-        <h3>Flow Grants</h3>
+        <h2>Flow Grants</h2>
         <table>
           <thead>
             <tr><th>Flow</th><th>Profile</th><th>Capabilities</th><th>Approved By</th><th>Action</th></tr>

@@ -31,6 +31,20 @@ func TestSecurityHardeningPolicyAndProxy(t *testing.T) {
 		}
 	}
 
+	// Viewer must never expose raw flow YAML/config snapshots.
+	if IsRouteAllowed("viewer", http.MethodGet, "/api/v1/flows/f1/export/yaml") {
+		t.Fatal("viewer must block GET /api/v1/flows/f1/export/yaml")
+	}
+	if IsRouteAllowed("viewer", http.MethodGet, "/api/v1/flows/f1/export") {
+		t.Fatal("viewer must block GET /api/v1/flows/f1/export")
+	}
+	if !IsRouteAllowed("designer", http.MethodGet, "/api/v1/flows/f1/export/yaml") {
+		t.Fatal("designer should allow GET /api/v1/flows/f1/export/yaml")
+	}
+	if !IsRouteAllowed("viewer", http.MethodGet, "/api/v1/flows/f1/status") {
+		t.Fatal("viewer should allow GET /api/v1/flows/f1/status")
+	}
+
 	// M-8: hasUnsafePath rejects encoded traversal variants.
 	for _, bad := range []string{
 		"/api/v1/.%2e/secrets",

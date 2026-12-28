@@ -11,6 +11,7 @@ export interface MinimapNode {
   height: number;
   kind?: string;
   selected?: boolean;
+  disabled?: boolean;
 }
 
 export class JcFlowMinimap extends LitElement {
@@ -45,6 +46,7 @@ export class JcFlowMinimap extends LitElement {
     rect.n-internal { fill: var(--jc-accent, #2563eb); opacity: 0.85; }
     rect.n-output { fill: var(--jc-warn, #d97706); opacity: 0.85; }
     rect.n-flow { fill: var(--jc-accent, #2563eb); opacity: 0.85; }
+    rect.disabled { fill: var(--jc-text-muted, #94a3b8); opacity: 0.4; }
     rect.selected { stroke: var(--jc-text, #0f172a); stroke-width: 14; }
   `;
 
@@ -77,6 +79,7 @@ export class JcFlowMinimap extends LitElement {
         ${this.nodes.map((n) => {
           const cls = [
             n.kind === "input" ? "n-input" : n.kind === "output" ? "n-output" : n.kind === "flow" ? "n-flow" : "n-internal",
+            n.disabled ? "disabled" : "",
             n.selected ? "selected" : "",
           ]
             .filter(Boolean)

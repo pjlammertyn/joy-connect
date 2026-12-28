@@ -127,7 +127,7 @@ func TestStartDebugSessionValidationAndErrorPaths(t *testing.T) {
 		{
 			ID: "out1", Name: "Out", Kind: flows.NodeOutput, Type: "script-dest",
 			InboundType: "hl7v2", OutboundType: "hl7v2",
-			Template:   "WRAP:${message.encoded}",
+			Template:   "WRAP:${message.toString()}",
 			Properties: json.RawMessage(`{"code":"function send(msg, ctx) error('boom') end"}`),
 		},
 	}
@@ -172,7 +172,7 @@ func TestStartDebugSessionValidationAndErrorPaths(t *testing.T) {
 	draft.Nodes[2] = flows.Node{
 		ID: "out1", Name: "Out", Kind: flows.NodeOutput, Type: "noop",
 		InboundType: "hl7v2", OutboundType: "hl7v2",
-		Template: "WRAP:${message.encoded}",
+		Template: "WRAP:${message.toString()}",
 	}
 	v2, err := mgr.StartDebugSession(ctx, StartDebugSessionRequest{
 		FlowID:      fl.ID,

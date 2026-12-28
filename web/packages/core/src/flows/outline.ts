@@ -7,14 +7,72 @@ export interface DiffLine {
   text: string;
 }
 
+/** Canonical message data types supported by the engine (internal/datatype/document.go). */
+export const DATA_TYPE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "hl7v2", label: "HL7 v2" },
+  { value: "json", label: "JSON" },
+  { value: "xml", label: "XML" },
+  { value: "fhir", label: "FHIR" },
+  { value: "dicom", label: "DICOM" },
+  { value: "raw", label: "Raw / Unparsed" },
+];
+
+function fallbackInputDataType(type: string): string {
+  const t = type.toLowerCase();
+  if (t === "mllp") return "hl7v2";
+  if (t.startsWith("fhir-")) return "fhir";
+  if (t.startsWith("dicom-") || t.startsWith("dicomweb-")) return "dicom";
+  if (t.startsWith("http-") || t === "db-reader") return "json";
+  if (t === "soap-listener") return "xml";
+  return "raw";
+}
+
+function fallbackOutputDataType(type: string): string {
+  const t = type.toLowerCase();
+  if (t === "mllp") return "hl7v2";
+  if (t === "fhir-sender" || t === "hl7-to-fhir") return "fhir";
+  if (t.startsWith("dicom-") || t.startsWith("dicomweb-")) return "dicom";
+  if (t === "db-writer") return "json";
+  if (t === "soap-sender") return "xml";
+  if (t === "smtp-sender" || t === "document-writer") return "raw";
+  return "";
+}
+
+/** Returns default top-level inbound_type / outbound_type values for a connector node. */
+export function defaultNodeDataTypes(
+  kind: string,
+  type: string,
+  descriptor?: { default_inbound_type?: string; default_outbound_type?: string },
+): { inbound_type?: string; outbound_type?: string } {
+  if (kind === "input") {
+    return { inbound_type: descriptor?.default_inbound_type || fallbackInputDataType(type) };
+  }
+  const out = descriptor?.default_outbound_type || fallbackOutputDataType(type);
+  return out ? { outbound_type: out } : {};
+}
+
 export function createDefaultDefinition(): Definition {
   return {
+    initial_state: "started",
     storage: {
       preset: "production",
       retention_days: 30,
     },
     nodes: [
-      { id: "in-1", name: "Ingress", kind: "input", type: "mllp", enabled: true },
+      {
+        id: "in-1",
+        name: "Ingress",
+        kind: "input",
+        type: "mllp",
+        inbound_type: "hl7v2",
+        enabled: true,
+        properties: {
+          listen_address: "127.0.0.1",
+          port: 6661,
+          ack_policy: "ON_RECEIPT_STORED",
+          tls: { enabled: true, min_version: "1.2", client_auth: "none" },
+        },
+      },
       { id: "out-1", name: "Destination", kind: "output", type: "file", enabled: true },
     ],
     edges: [{ from: "in-1", to: "out-1", enabled: true }],

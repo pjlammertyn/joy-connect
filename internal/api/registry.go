@@ -79,6 +79,7 @@ var authenticatedOnlyAllowList = map[string]struct{}{
 	"GET /api/v1/auth/me":                         {},
 	"POST /api/v1/me/password":                    {},
 	"GET /api/v1/me/sessions":                     {},
+	"GET /api/v1/me/session-history":              {},
 	"DELETE /api/v1/me/sessions/{id}":             {},
 	"POST /api/v1/me/mfa/totp":                    {},
 	"POST /api/v1/me/mfa/totp/confirm":            {},

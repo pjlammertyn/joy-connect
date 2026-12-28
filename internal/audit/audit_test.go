@@ -127,6 +127,14 @@ func TestAuditChainSyncAsyncRecoveryExportAndCanaries(t *testing.T) {
 	if err != nil || len(filtered) != 3 {
 		t.Fatalf("Query(flow-1) = (%d, %v)", len(filtered), err)
 	}
+	byActorDesc, err := st.Query(ctx, QueryFilter{
+		ActorID:     "u1",
+		Actions:     []string{"flow.deploy", "secret.put"},
+		NewestFirst: true,
+	})
+	if err != nil || len(byActorDesc) != 2 || byActorDesc[0].ID < byActorDesc[1].ID {
+		t.Fatalf("Query(actor+actions+desc) = (%+v, %v)", byActorDesc, err)
+	}
 	var ndjsonBuf, csvBuf bytes.Buffer
 	if n, err := st.Export(ctx, QueryFilter{}, FormatNDJSON, &ndjsonBuf); err != nil || n != 7 {
 		t.Fatalf("Export NDJSON = (%d, %v)", n, err)

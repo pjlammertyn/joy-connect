@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	lua "github.com/yuin/gopher-lua"
 
@@ -13,6 +14,17 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/script"
 	"github.com/pjlammertyn/joy-connect/internal/script/modules"
 )
+
+const (
+	minPollIntervalMs = 10
+	maxPollIntervalMs = 3600000
+)
+
+// PollResult reports emitted message count and optional Lua-requested next poll interval.
+type PollResult struct {
+	Emitted      int
+	NextInterval time.Duration
+}
 
 // EmittedMessage represents a single payload emitted by a script source poll(ctx) call.
 type EmittedMessage struct {
@@ -53,18 +65,26 @@ func (s *Source) SetSandboxOptions(mode string, maxMemoryMB int, limits script.L
 
 // PollOnce runs code's `poll(ctx)` entry point, delivers emitted messages, and saves committed cursor.
 func (s *Source) PollOnce(ctx context.Context, code string, emit EmitFunc) (int, error) {
+	res, err := s.PollOnceWithMeta(ctx, code, emit)
+	return res.Emitted, err
+}
+
+// PollOnceWithMeta runs code's `poll(ctx)` entry point, delivers emitted messages, saves committed cursor,
+// and returns any Lua-requested next poll interval from `ctx.set_interval_ms(ms)` or `{ interval_ms = ms }`.
+func (s *Source) PollOnceWithMeta(ctx context.Context, code string, emit EmitFunc) (PollResult, error) {
 	if s.checkpoints == nil {
-		return 0, errs.New(errs.KindValidation, "scriptconn.nil_checkpoints", "checkpoint store required")
+		return PollResult{}, errs.New(errs.KindValidation, "scriptconn.nil_checkpoints", "checkpoint store required")
 	}
 	cursor, err := s.checkpoints.Load(ctx, s.flowID, s.nodeID)
 	if err != nil {
-		return 0, err
+		return PollResult{}, err
 	}
 
 	var (
-		emitted   []EmittedMessage
-		committed map[string]any
-		hasCommit bool
+		emitted      []EmittedMessage
+		committed    map[string]any
+		hasCommit    bool
+		nextInterval time.Duration
 	)
 
 	eng := script.NewEngine(script.EngineOptions{
@@ -106,12 +126,25 @@ func (s *Source) PollOnce(ctx context.Context, code string, emit EmitFunc) (int,
 				hasCommit = true
 				return 0
 			}))
+			pctx.RawSetString("set_interval_ms", L.NewFunction(func(L *lua.LState) int {
+				ms := L.CheckNumber(1)
+				if ms > 0 {
+					clamped := int64(ms)
+					if clamped < minPollIntervalMs {
+						clamped = minPollIntervalMs
+					} else if clamped > maxPollIntervalMs {
+						clamped = maxPollIntervalMs
+					}
+					nextInterval = time.Duration(clamped) * time.Millisecond
+				}
+				return 0
+			}))
 			env.RawSetString("_poll_ctx", pctx)
 		},
 	})
 	defer func() { _ = eng.Close() }()
 
-	wrapped := code + "\nfunction transform(msg, ctx)\n  if type(poll) ~= 'function' then error('poll(ctx) function not defined') end\n  poll(_poll_ctx)\n  return msg\nend\n"
+	wrapped := code + "\nfunction transform(msg, ctx)\n  if type(poll) ~= 'function' then error('poll(ctx) function not defined') end\n  local res = poll(_poll_ctx)\n  if type(res) == 'table' and type(res.interval_ms) == 'number' then\n    _poll_ctx.set_interval_ms(res.interval_ms)\n  end\n  return msg\nend\n"
 	comp, err := eng.Compile(ctx, script.Source{
 		ID:   "script-src:" + s.flowID + ":" + s.nodeID,
 		Name: "script_source",
@@ -119,7 +152,7 @@ func (s *Source) PollOnce(ctx context.Context, code string, emit EmitFunc) (int,
 		Code: wrapped,
 	})
 	if err != nil {
-		return 0, err
+		return PollResult{}, err
 	}
 	defer comp.Close()
 
@@ -133,22 +166,22 @@ func (s *Source) PollOnce(ctx context.Context, code string, emit EmitFunc) (int,
 		},
 	})
 	if runErr != nil {
-		return 0, runErr
+		return PollResult{NextInterval: nextInterval}, runErr
 	}
 
 	if emit != nil {
 		for _, m := range emitted {
 			if err := emit(ctx, m); err != nil {
-				return 0, err
+				return PollResult{NextInterval: nextInterval}, err
 			}
 		}
 	}
 	if hasCommit {
 		if err := s.checkpoints.Save(ctx, s.flowID, s.nodeID, committed); err != nil {
-			return len(emitted), err
+			return PollResult{Emitted: len(emitted), NextInterval: nextInterval}, err
 		}
 	}
-	return len(emitted), nil
+	return PollResult{Emitted: len(emitted), NextInterval: nextInterval}, nil
 }
 
 func goMapToLua(L *lua.LState, m map[string]any) *lua.LTable {

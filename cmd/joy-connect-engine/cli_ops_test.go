@@ -82,7 +82,17 @@ spec:
 		t.Fatalf("flow import failed: code=%d out=%q err=%q", code, outStr, errStr)
 	}
 
-	// Re-importing with --update increments revision to 2.
+	// Re-importing identical YAML with --update is a no-op and keeps revision=1.
+	code, outStr, errStr = runCLI("flow", "import", "--config", cfgPath, "--file", flowFile, "--update")
+	if code != 0 || !strings.Contains(outStr, "revision=1") {
+		t.Fatalf("flow import identical --update failed: code=%d out=%q err=%q", code, outStr, errStr)
+	}
+
+	// Re-importing modified YAML with --update increments revision to 2.
+	updatedYAML := strings.Replace(yamlBody, "type: mllp", "type: mllp\n      name: MLLP In", 1)
+	if err := os.WriteFile(flowFile, []byte(updatedYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	code, outStr, errStr = runCLI("flow", "import", "--config", cfgPath, "--file", flowFile, "--update")
 	if code != 0 || !strings.Contains(outStr, "revision=2") {
 		t.Fatalf("flow import --update failed: code=%d out=%q err=%q", code, outStr, errStr)

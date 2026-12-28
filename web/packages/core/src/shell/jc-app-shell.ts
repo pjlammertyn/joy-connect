@@ -18,15 +18,9 @@ export interface NavItem {
 export class JcAppShell extends SignalWatcher(LitElement) {
   static properties = {
     navItems: { attribute: false },
-    shortcutsOpen: { type: Boolean, state: true },
-    paletteOpen: { type: Boolean, state: true },
-    paletteQuery: { type: String, state: true },
   };
 
   declare navItems: NavItem[];
-  declare shortcutsOpen: boolean;
-  declare paletteOpen: boolean;
-  declare paletteQuery: string;
 
   private readonly svc = new ContextConsumer(this, {
     context: appServicesContext,
@@ -35,13 +29,17 @@ export class JcAppShell extends SignalWatcher(LitElement) {
 
   static styles = css`
     :host {
-      display: grid;
-      grid-template-rows: auto auto 1fr;
-      min-block-size: 100dvh;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      block-size: 100%;
+      overflow: hidden;
+      overflow: clip;
       background: var(--jc-bg);
       color: var(--jc-text);
     }
     header {
+      flex-shrink: 0;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -64,7 +62,12 @@ export class JcAppShell extends SignalWatcher(LitElement) {
       align-items: center;
       gap: 8px;
     }
+    .account-btn[aria-current="page"] {
+      border-radius: var(--jc-radius-md, 6px);
+      background: color-mix(in srgb, var(--jc-accent) 14%, transparent);
+    }
     .offline-banner {
+      flex-shrink: 0;
       padding: 6px 16px;
       background: var(--jc-warn);
       color: #111111;
@@ -72,9 +75,14 @@ export class JcAppShell extends SignalWatcher(LitElement) {
       font-weight: 600;
     }
     .body {
+      position: relative;
+      flex: 1 1 auto;
       display: grid;
-      grid-template-columns: 220px 1fr;
+      grid-template-columns: 220px minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
       min-block-size: 0;
+      overflow: hidden;
+      overflow: clip;
     }
     nav {
       display: flex;
@@ -83,6 +91,9 @@ export class JcAppShell extends SignalWatcher(LitElement) {
       padding: var(--jc-space-3, 12px);
       border-inline-end: 1px solid var(--jc-border);
       background: var(--jc-surface);
+      min-block-size: 0;
+      overflow: auto;
+      overscroll-behavior: contain;
     }
     nav a {
       display: flex;
@@ -103,39 +114,18 @@ export class JcAppShell extends SignalWatcher(LitElement) {
       color: var(--jc-accent-text);
     }
     main {
-      padding: var(--jc-space-5, 20px);
-      overflow: auto;
-    }
-    .palette-list {
-      display: grid;
-      gap: 6px;
-      margin-block-start: 10px;
-      max-block-size: 260px;
-      overflow: auto;
-    }
-    .palette-item {
+      position: relative;
       display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 8px 10px;
-      border: 1px solid var(--jc-border);
-      border-radius: var(--jc-radius-md, 6px);
-      background: var(--jc-surface-2);
-      color: var(--jc-text);
-      cursor: pointer;
-      font: inherit;
-      text-align: left;
-    }
-    .palette-item:hover {
-      border-color: var(--jc-accent);
-    }
-    .palette-hint {
-      font-size: var(--jc-text-xs, 12px);
-      color: var(--jc-text-muted);
+      flex-direction: column;
+      min-block-size: 0;
+      padding: 10px 16px;
+      overflow: auto;
+      overscroll-behavior: contain;
     }
     @media (max-width: 760px) {
       .body {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr);
       }
       nav {
         flex-direction: row;
@@ -149,28 +139,7 @@ export class JcAppShell extends SignalWatcher(LitElement) {
   constructor() {
     super();
     this.navItems = [];
-    this.shortcutsOpen = false;
-    this.paletteOpen = false;
-    this.paletteQuery = "";
   }
-
-  connectedCallback() {
-    super.connectedCallback();
-    window.addEventListener("keydown", this.onGlobalPaletteKey);
-  }
-
-  disconnectedCallback() {
-    super.disconnectedCallback();
-    window.removeEventListener("keydown", this.onGlobalPaletteKey);
-  }
-
-  private readonly onGlobalPaletteKey = (e: KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      this.paletteOpen = !this.paletteOpen;
-      this.paletteQuery = "";
-    }
-  };
 
   private get services(): AppServices | undefined {
     return this.svc.value;
@@ -236,29 +205,13 @@ export class JcAppShell extends SignalWatcher(LitElement) {
           <jc-button size="sm" variant="ghost" @click=${this.toggleLocale}>
             ${loc.toUpperCase()}
           </jc-button>
-          <jc-button
-            size="sm"
-            variant="ghost"
-            label=${`Ctrl+K — ${s.i18n.t("palette.title")}`}
-            @click=${() => {
-              this.paletteOpen = true;
-              this.paletteQuery = "";
-            }}
-          >
-            Ctrl+K
-          </jc-button>
-          <jc-button
-            size="sm"
-            variant="ghost"
-            label="? Keyboard shortcuts"
-            @click=${() => (this.shortcutsOpen = true)}
-          >
-            ?
-          </jc-button>
           ${me
             ? html`<jc-button
+                  class="account-btn"
                   size="sm"
                   variant="ghost"
+                  title=${s.i18n.t("nav.account")}
+                  aria-current=${curPath === "/account" ? "page" : "false"}
                   @click=${() => void s.router.navigate("/account")}
                 >
                   <jc-icon name="user" .size=${14}></jc-icon>
@@ -318,75 +271,6 @@ export class JcAppShell extends SignalWatcher(LitElement) {
         </main>
       </div>
 
-      <jc-dialog
-        heading=${s.i18n.t("palette.title")}
-        .open=${this.paletteOpen}
-        @jc-close=${() => (this.paletteOpen = false)}
-      >
-        <jc-input
-          label=${s.i18n.t("palette.open")}
-          placeholder=${s.i18n.t("palette.placeholder")}
-          .value=${this.paletteQuery}
-          @jc-input=${(e: CustomEvent<{ value: string }>) => (this.paletteQuery = e.detail.value)}
-        ></jc-input>
-        <div class="palette-list">
-          ${[
-            ...visibleNav.map((item) => ({
-              label: s.i18n.t(item.labelKey),
-              hint: item.path,
-              run: () => void s.router.navigate(item.path),
-            })),
-            {
-              label: `Cycle Theme (${theme})`,
-              hint: "theme",
-              run: () => s.theme.cycleTheme(),
-            },
-            {
-              label: `Switch Language (${loc.toUpperCase()} -> ${loc === "en" ? "NL" : "EN"})`,
-              hint: "locale",
-              run: () => this.toggleLocale(),
-            },
-            {
-              label: s.i18n.t("shortcuts.title"),
-              hint: "?",
-              run: () => {
-                this.shortcutsOpen = true;
-              },
-            },
-          ]
-            .filter((cmd) => {
-              const q = this.paletteQuery.trim().toLowerCase();
-              return !q || cmd.label.toLowerCase().includes(q) || cmd.hint.toLowerCase().includes(q);
-            })
-            .map(
-              (cmd) => html`
-                <button
-                  type="button"
-                  class="palette-item"
-                  @click=${() => {
-                    this.paletteOpen = false;
-                    cmd.run();
-                  }}
-                >
-                  <span>${cmd.label}</span>
-                  <span class="palette-hint">${cmd.hint}</span>
-                </button>
-              `,
-            )}
-        </div>
-      </jc-dialog>
-
-      <jc-dialog
-        heading=${s.i18n.t("shortcuts.title")}
-        .open=${this.shortcutsOpen}
-        @jc-close=${() => (this.shortcutsOpen = false)}
-      >
-        <ul>
-          ${s.shortcuts
-            .list()
-            .map((sc) => html`<li><strong>${sc.chord}</strong> — ${sc.description}</li>`)}
-        </ul>
-      </jc-dialog>
       <jc-toast-host></jc-toast-host>
     `;
   }

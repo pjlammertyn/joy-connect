@@ -366,6 +366,33 @@ func (s *Store) Delete(ctx context.Context, name, version string) error {
 	return nil
 }
 
+// DeleteAll removes all stored versions of a user library from SQLite (forbids deleting std.*).
+func (s *Store) DeleteAll(ctx context.Context, name string) error {
+	if err := ValidateName(name, true); err != nil {
+		return err
+	}
+	var affected int64
+	err := s.db.Submit(ctx, sqlite.Unit{
+		Flow: "_library",
+		Prio: sqlite.PrioNormal,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, `DELETE FROM library_versions WHERE name = ?`, name)
+			if err != nil {
+				return err
+			}
+			affected, _ = res.RowsAffected()
+			return nil
+		},
+	})
+	if err != nil {
+		return errs.Wrap(errs.KindInternal, "lib.delete_failed", "delete library", err)
+	}
+	if affected == 0 {
+		return errs.New(errs.KindNotFound, "lib.not_found", fmt.Sprintf("library %s not found", name))
+	}
+	return nil
+}
+
 // WhereUsed locates flows and peer libraries referencing name.
 func (s *Store) WhereUsed(ctx context.Context, name string) ([]WhereUsedRef, error) {
 	if strings.TrimSpace(name) == "" {

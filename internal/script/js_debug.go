@@ -522,6 +522,8 @@ func captureJSDebugStack(vm *goja.Runtime) []DebugStackFrame {
 			Source:   src,
 			Scope:    parsed.Scope,
 			NodeID:   parsed.NodeID,
+			EdgeFrom: parsed.EdgeFrom,
+			EdgeTo:   parsed.EdgeTo,
 			Role:     parsed.Role,
 			Line:     rf.Position().Line,
 		})
