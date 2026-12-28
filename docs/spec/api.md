@@ -234,7 +234,7 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 | `POST /flows/{id}/start|stop|pause|resume` | `flow:operate` | `stop?mode=drain|force` |
 | `GET /flows/status`, `GET /flows/{id}/status`, `GET /flows/{id}/stats` | `flow:read` | per-flow and per-node counters |
 | `GET/PUT /flows/{id}/schema`, `POST /flows/{id}/reindex` | `flow:read` / `flow:write`; reindex `storage:admin` | async (metadata field or payload trigram stage) |
-| `GET/PUT /flows/{id}/grants`, `POST /flows/{id}/grants/{profile}/approve` | `flow:read` / `flow:write` / `grant:approve` | |
+| `GET/POST /grants` (`?flow_id=&profile_name=`), `POST /grants/{id}/approve`, `DELETE /grants/{id}` | `connection:read` / `connection:write` / `grant:approve` | flow connection grants with four-eyes approval (`approver != requested_by`); see §5.5 |
 | `GET /flows/{id}/links`, `GET /flow-graph` | `flow:read` | cross-flow links filtered by scope |
 | `GET/PUT /flows/{id}/nodes/{node_id}/checkpoint`, `POST /flows/{id}/nodes/{node_id}/poll` | `flow:read` / `flow:operate` | for `input` pollers; `dry_run` |
 | `POST /flows/{id}/queues/{node_id}/pause|resume|retry` | `flow:operate` | for `output` connector queues |
@@ -262,10 +262,11 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 | `POST /flows/{id}/debug/sessions`, `POST /debug/library-sessions`, `GET/DELETE /debug/sessions/{sid}` | `script:test` (Designer BFF only; blocked in Viewer) |
 | `POST /debug/sessions/{sid}/command`, `PUT /debug/sessions/{sid}/breakpoints`, `POST /debug/sessions/{sid}/eval` | `script:test` (Designer BFF only) |
 | `/libraries…`, `GET /snippets`, `GET /library-index` | `library:*` (`libraries.md` §11.2) |
-| `GET/POST /library-versions`, `POST /library-versions/{name}/{version}/publish\|test`, `GET /library-versions/{name}/where-used`, `DELETE /library-versions/{name}/{version}`, `DELETE /library-versions/{name}` | `library:*` / `script:test` (`libraries.md` §11.2) |
+| `GET/POST /library-versions`, `POST /library-versions/{name}/{version}/publish\|test`, `GET /library-versions/{name}/where-used`, `DELETE /library-versions/{name}/{version}`, `DELETE /library-versions/{name}` | `library:*` / `script:test` (`libraries.md` §11.2; `DELETE /library-versions/{name}` uses operationId `deleteLibraryAllVersions`, distinct from legacy `deleteLibrary` on `/libraries/{id}`) |
 | `GET /connections[/{name}]`, `GET /connections/{name}/used-by` | `connection:read` |
 | `POST/PUT/DELETE /connections[/{name}]` | `connection:write` (+ `four_eyes`) |
 | `POST /connections/{name}/test` | `connection:test` |
+| `GET/POST /grants` (`?flow_id=&profile_name=`), `POST /grants/{id}/approve`, `DELETE /grants/{id}` | `connection:read` / `connection:write` / `grant:approve` (four-eyes approval: `approver != requested_by`) |
 | `GET/PUT /lookup-tables[/{name}]`, `GET/PUT /config-map` | `config:read` / `config:write` |
 | `GET/POST/PUT/DELETE /secrets[/{name}]` | `secret:write` (values write-only; `GET` returns names and metadata) |
 | `GET/POST/PUT/DELETE /certificates[/{id}]` | `cert:write` (read metadata: `system:read`) |

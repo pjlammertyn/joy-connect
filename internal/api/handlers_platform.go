@@ -528,7 +528,7 @@ func RegisterPlatformRoutes(reg *Registry, deps PlatformRouteDeps) error {
 		{
 			Method:       http.MethodDelete,
 			Pattern:      "/api/v1/library-versions/{name}",
-			ID:           "deleteLibrary",
+			ID:           "deleteLibraryAllVersions",
 			Summary:      "Delete all versions of a user library",
 			Tags:         []string{"libraries"},
 			Permission:   authz.PermLibraryDelete,

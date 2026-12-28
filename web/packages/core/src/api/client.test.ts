@@ -231,11 +231,17 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
       if (url.endsWith("/api/v1/connections/hisdb/test")) {
         return jsonResp(200, { profile: "hisdb", kind: "db", ok: true, latency_ms: 2, message: "ok" });
       }
-      if (url.endsWith("/api/v1/grants")) {
-        return jsonResp(200, { items: [{ id: "g1", flow_id: "f1", profile_name: "hisdb", capabilities: ["read"], approved_by: "", created_at_ns: 1 }] });
+      if (url.endsWith("/api/v1/grants") && method === "GET") {
+        return jsonResp(200, { items: [{ id: "g1", flow_id: "f1", profile_name: "hisdb", capabilities: ["read"], requested_by: "dev1", approved_by: "", created_at_ns: 1 }] });
+      }
+      if (url.endsWith("/api/v1/grants") && method === "POST") {
+        return jsonResp(201, { id: "g2", flow_id: "f1", profile_name: "hisdb", capabilities: ["read"], requested_by: "dev1", approved_by: "", created_at_ns: 2 });
       }
       if (url.endsWith("/api/v1/grants/g1/approve")) {
-        return jsonResp(200, { id: "g1", flow_id: "f1", profile_name: "hisdb", capabilities: ["read"], approved_by: "admin", created_at_ns: 1 });
+        return jsonResp(200, { id: "g1", flow_id: "f1", profile_name: "hisdb", capabilities: ["read"], requested_by: "dev1", approved_by: "admin", created_at_ns: 1 });
+      }
+      if (url.endsWith("/api/v1/grants/g1") && method === "DELETE") {
+        return new Response(null, { status: 204 });
       }
       if (url.endsWith("/api/v1/library-versions") && method === "GET") {
         return jsonResp(200, { items: [{ id: "std:std.v2tofhir", library_id: "std.v2tofhir", name: "std.v2tofhir", kind: "module", version: "1.0.0", code: "return {}", published: true, sha256: "a", created_at_ns: 1, read_only: true }] });
@@ -283,7 +289,9 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
   expect((await client.upsertConnection({ name: "hisdb", kind: "db", enabled: true, config: {} })).name).toBe("hisdb");
   expect((await client.testConnection("hisdb")).ok).toBe(true);
   expect((await client.listGrants()).items?.[0]?.id).toBe("g1");
+  expect((await client.requestGrant({ flow_id: "f1", profile_name: "hisdb", capabilities: ["read"] })).id).toBe("g2");
   expect((await client.approveGrant("g1")).approved_by).toBe("admin");
+  await client.deleteGrant("g1");
   expect((await client.listLibraryVersions()).items?.[0]?.name).toBe("std.v2tofhir");
   expect((await client.testLibraryVersion("std.v2tofhir", "1.0.0")).passed).toBe(true);
   expect((await client.getDicomConformance()).product_name).toBe("Joy Connect DICOM");

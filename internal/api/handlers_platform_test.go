@@ -268,7 +268,7 @@ func TestPlatformRoutesConnectionsGrantsLibrariesBlobsDICOM(t *testing.T) {
 		t.Fatalf("saveLibraryDraft delall = %d %s", dRec.Code, dRec.Body.String())
 	}
 	if delAll := doReq(http.MethodDelete, "/api/v1/library-versions/team.delall", nil, nil); delAll.Code != http.StatusNoContent {
-		t.Fatalf("deleteLibrary = %d %s", delAll.Code, delAll.Body.String())
+		t.Fatalf("deleteLibraryAllVersions = %d %s", delAll.Code, delAll.Body.String())
 	}
 	_ = doReq(http.MethodDelete, "/api/v1/grants/"+gObj.ID, nil, nil)
 	_ = doReq(http.MethodDelete, "/api/v1/connections/pacs_lab", nil, nil)

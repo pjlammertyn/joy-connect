@@ -839,9 +839,19 @@ export class ApiClient {
     });
   }
 
-  listGrants(flowId?: string): Promise<{ items?: ConnectionGrantRecord[] }> {
-    const qs = flowId ? `?flow_id=${encodeURIComponent(flowId)}` : "";
-    return this.request<{ items?: ConnectionGrantRecord[] }>(`/api/v1/grants${qs}`);
+  listGrants(flowId?: string, profileName?: string): Promise<{ items?: ConnectionGrantRecord[] }> {
+    const qs = new URLSearchParams();
+    if (flowId) qs.set("flow_id", flowId);
+    if (profileName) qs.set("profile_name", profileName);
+    const q = qs.toString();
+    return this.request<{ items?: ConnectionGrantRecord[] }>(`/api/v1/grants${q ? `?${q}` : ""}`);
+  }
+
+  requestGrant(req: CreateGrantRequest): Promise<ConnectionGrantRecord> {
+    return this.request<ConnectionGrantRecord>("/api/v1/grants", {
+      method: "POST",
+      body: req,
+    });
   }
 
   approveGrant(id: string): Promise<ConnectionGrantRecord> {
@@ -849,6 +859,10 @@ export class ApiClient {
       method: "POST",
       body: {},
     });
+  }
+
+  deleteGrant(id: string): Promise<void> {
+    return this.request<void>(`/api/v1/grants/${encodeURIComponent(id)}`, { method: "DELETE" });
   }
 
   listLibraryVersions(prefix?: string): Promise<{ items?: LibraryVersionRecord[] }> {
@@ -1333,8 +1347,15 @@ export interface ConnectionGrantRecord {
   flow_id: string;
   profile_name: string;
   capabilities: string[];
+  requested_by?: string;
   approved_by: string;
   created_at_ns: number;
+}
+
+export interface CreateGrantRequest {
+  flow_id: string;
+  profile_name: string;
+  capabilities: string[];
 }
 
 export interface LibraryVersionRecord {
