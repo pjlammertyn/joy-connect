@@ -135,6 +135,43 @@ func TestAuditChainSyncAsyncRecoveryExportAndCanaries(t *testing.T) {
 	if err != nil || len(byActorDesc) != 2 || byActorDesc[0].ID < byActorDesc[1].ID {
 		t.Fatalf("Query(actor+actions+desc) = (%+v, %v)", byActorDesc, err)
 	}
+
+	// Count, Offset, SortBy/SortDir, invalid sort params, and Search escaping
+	totalAll, err := st.Count(ctx, QueryFilter{})
+	if err != nil || totalAll != 7 {
+		t.Fatalf("Count(all) = (%d, %v), want 7", totalAll, err)
+	}
+	paged, err := st.Query(ctx, QueryFilter{SortBy: "ts_ns", SortDir: "desc", Limit: 2, Offset: 1})
+	if err != nil || len(paged) != 2 || paged[0].ID != 6 || paged[1].ID != 5 {
+		t.Fatalf("Query(ts_ns desc offset=1 limit=2) = (%+v, %v)", paged, err)
+	}
+	byActorAsc, err := st.Query(ctx, QueryFilter{SortBy: "actor_name", SortDir: "asc", Limit: 2})
+	if err != nil || len(byActorAsc) != 2 || byActorAsc[0].ActorName != "alice" {
+		t.Fatalf("Query(actor_name asc) = (%+v, %v)", byActorAsc, err)
+	}
+	byActionAsc, err := st.Query(ctx, QueryFilter{SortBy: "action", SortDir: "asc", Limit: 1})
+	if err != nil || len(byActionAsc) != 1 || byActionAsc[0].Action != "audit.export" {
+		t.Fatalf("Query(action asc) = (%+v, %v)", byActionAsc, err)
+	}
+	byOutcome, err := st.Query(ctx, QueryFilter{SortBy: "outcome", SortDir: "asc", Limit: 1})
+	if err != nil || len(byOutcome) != 1 || byOutcome[0].Outcome != OutcomeDenied {
+		t.Fatalf("Query(outcome asc) = (%+v, %v)", byOutcome, err)
+	}
+	searchHit, err := st.Query(ctx, QueryFilter{Search: "smb_pw"})
+	if err != nil || len(searchHit) != 1 || searchHit[0].Action != "secret.put" {
+		t.Fatalf("Query(search smb_pw) = (%+v, %v)", searchHit, err)
+	}
+	// Literal '%' and '_' must not act as SQL wildcards.
+	searchWild, err := st.Query(ctx, QueryFilter{Search: "smb%pw"})
+	if err != nil || len(searchWild) != 0 {
+		t.Fatalf("Query(search literal %%) = (%+v, %v), want 0", searchWild, err)
+	}
+	if _, err := st.Query(ctx, QueryFilter{SortBy: "drop table"}); !errs.HasKind(err, errs.KindBadRequest) {
+		t.Fatalf("expected invalid_sort_by 400, got %v", err)
+	}
+	if _, err := st.Query(ctx, QueryFilter{SortDir: "sideways"}); !errs.HasKind(err, errs.KindBadRequest) {
+		t.Fatalf("expected invalid_sort_dir 400, got %v", err)
+	}
 	var ndjsonBuf, csvBuf bytes.Buffer
 	if n, err := st.Export(ctx, QueryFilter{}, FormatNDJSON, &ndjsonBuf); err != nil || n != 7 {
 		t.Fatalf("Export NDJSON = (%d, %v)", n, err)

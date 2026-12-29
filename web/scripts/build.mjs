@@ -40,8 +40,10 @@ function checkBundleIsolation(appName, inputs) {
           "jc-code-editor",
           "cm6-lua-loader",
           "jc-rule-builder",
+          "audit-view",
+          "jc-security-view",
         ]
-      : ["viewer/src/", "viewer-dashboard-view", "viewer-flows-view", "message-browser", "audit-view"];
+      : ["viewer/src/", "viewer-dashboard-view", "viewer-flows-view", "message-browser"];
 
   for (const rawInput of inputs) {
     const norm = normalizeSlash(rawInput);

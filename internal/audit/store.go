@@ -432,8 +432,12 @@ func (s *Store) appendInTx(ctx context.Context, tx *sql.Tx, tsNs int64, ev Event
 	return rec, nil
 }
 
-// Query returns matching audit records ordered by id ASC (or DESC when NewestFirst is true).
-func (s *Store) Query(ctx context.Context, f QueryFilter) ([]Record, error) {
+func escapeLikePattern(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(raw)
+}
+
+func buildQueryWhere(f QueryFilter) (string, []any) {
 	var where []string
 	var args []any
 	if f.FromNs > 0 {
@@ -464,21 +468,89 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) ([]Record, error) {
 		where = append(where, "flow_id = ?")
 		args = append(args, f.FlowID)
 	}
+	if q := strings.TrimSpace(f.Search); q != "" {
+		pat := "%" + escapeLikePattern(strings.ToLower(q)) + "%"
+		where = append(where, `(LOWER(actor_name) LIKE ? ESCAPE '\' OR LOWER(action) LIKE ? ESCAPE '\' OR LOWER(outcome) LIKE ? ESCAPE '\' OR LOWER(ip) LIKE ? ESCAPE '\' OR LOWER(user_agent_class) LIKE ? ESCAPE '\' OR LOWER(target_type) LIKE ? ESCAPE '\' OR LOWER(target_id) LIKE ? ESCAPE '\' OR LOWER(detail_json) LIKE ? ESCAPE '\')`)
+		for i := 0; i < 8; i++ {
+			args = append(args, pat)
+		}
+	}
+	if len(where) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(where, " AND "), args
+}
+
+func resolveOrderBy(f QueryFilter) (string, error) {
+	dir := "ASC"
+	switch strings.ToLower(strings.TrimSpace(f.SortDir)) {
+	case "":
+		if f.NewestFirst {
+			dir = "DESC"
+		}
+	case "asc":
+		dir = "ASC"
+	case "desc":
+		dir = "DESC"
+	default:
+		return "", errs.New(errs.KindBadRequest, "invalid_sort_dir", "sort_dir must be asc or desc")
+	}
+
+	switch strings.ToLower(strings.TrimSpace(f.SortBy)) {
+	case "", "id":
+		return "id " + dir, nil
+	case "ts_ns", "timestamp", "time":
+		return "ts_ns " + dir + ", id " + dir, nil
+	case "actor_name", "actor", "user":
+		return "LOWER(actor_name) " + dir + ", id " + dir, nil
+	case "action", "event":
+		return "LOWER(action) " + dir + ", id " + dir, nil
+	case "target":
+		return "LOWER(target_type) " + dir + ", LOWER(target_id) " + dir + ", id " + dir, nil
+	case "outcome":
+		return "LOWER(outcome) " + dir + ", id " + dir, nil
+	case "ip":
+		return "LOWER(ip) " + dir + ", id " + dir, nil
+	case "user_agent_class", "client":
+		return "LOWER(user_agent_class) " + dir + ", id " + dir, nil
+	case "hash":
+		return "hash " + dir + ", id " + dir, nil
+	case "detail", "details":
+		return "LOWER(detail_json) " + dir + ", id " + dir, nil
+	default:
+		return "", errs.New(errs.KindBadRequest, "invalid_sort_by", "unsupported sort_by field")
+	}
+}
+
+// Count returns the total number of audit records matching f (ignoring limit, offset, and sort).
+func (s *Store) Count(ctx context.Context, f QueryFilter) (int64, error) {
+	whereClause, args := buildQueryWhere(f)
+	q := "SELECT COUNT(*) FROM audit_events" + whereClause
+	var total int64
+	if err := s.db.Reader().QueryRowContext(ctx, q, args...).Scan(&total); err != nil {
+		return 0, errs.Wrap(errs.KindInternal, "audit_count_failed", "count audit events", err)
+	}
+	return total, nil
+}
+
+// Query returns matching audit records ordered according to SortBy/SortDir (or id ASC/DESC by default).
+func (s *Store) Query(ctx context.Context, f QueryFilter) ([]Record, error) {
+	orderBy, err := resolveOrderBy(f)
+	if err != nil {
+		return nil, err
+	}
+	whereClause, args := buildQueryWhere(f)
 
 	q := `SELECT id, ts_ns, actor_type, actor_id, actor_name, ip, user_agent_class, request_id,
 	             action, target_type, target_id, flow_id, outcome, reason, detail_json, prev_hash, hash
-	      FROM audit_events`
-	if len(where) > 0 {
-		q += " WHERE " + strings.Join(where, " AND ")
-	}
-	if f.NewestFirst {
-		q += " ORDER BY id DESC"
-	} else {
-		q += " ORDER BY id ASC"
-	}
+	      FROM audit_events` + whereClause + " ORDER BY " + orderBy
 	if f.Limit > 0 {
 		q += " LIMIT ?"
 		args = append(args, f.Limit)
+		if f.Offset > 0 {
+			q += " OFFSET ?"
+			args = append(args, f.Offset)
+		}
 	}
 
 	rows, err := s.db.Reader().QueryContext(ctx, q, args...)

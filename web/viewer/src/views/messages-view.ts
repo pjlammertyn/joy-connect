@@ -40,7 +40,6 @@ import {
   reorderColumn,
   resetFlowTablePrefs,
   saveFlowTablePrefs,
-  sortGroupedRows,
   type GroupedMessageRow,
   type MessageColumnDef,
   type MessageConnectorSubRow,
@@ -169,6 +168,9 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
     relatedCorrelationId: { type: String, state: true },
     accessReason: { type: String, state: true },
     tombstoneReason: { type: String, state: true },
+    reprocessReason: { type: String, state: true },
+    confirmDialogKind: { type: String, state: true },
+    confirmActionBusy: { type: Boolean, state: true },
     contentLoaded: { type: Boolean, state: true },
     contentError: { type: String, state: true },
     contentViewMode: { type: String, state: true },
@@ -225,6 +227,9 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
   declare relatedCorrelationId: string;
   declare accessReason: string;
   declare tombstoneReason: string;
+  declare reprocessReason: string;
+  declare confirmDialogKind: "" | "reprocess" | "erase";
+  declare confirmActionBusy: boolean;
   declare contentLoaded: boolean;
   declare contentError: string;
   declare contentViewMode: ContentViewMode;
@@ -256,7 +261,10 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
 
   static styles = css`
     :host {
-      display: grid;
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-block-size: 0;
       gap: var(--jc-space-4, 16px);
     }
     h1 {
@@ -270,6 +278,27 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
       border-radius: var(--jc-radius-md, 6px);
       background: var(--jc-surface);
       min-inline-size: 0;
+    }
+    section.messages-panel {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 0%;
+      min-block-size: 0;
+    }
+    section.messages-panel.has-detail {
+      flex: 1 1 54%;
+      min-block-size: 260px;
+    }
+    section.messages-panel > :not(.table-wrap) {
+      flex-shrink: 0;
+    }
+    section.detail-panel {
+      display: flex;
+      flex-direction: column;
+      flex: 0 1 46%;
+      min-block-size: 220px;
+      max-block-size: 48vh;
+      overflow: auto;
     }
     .row {
       display: flex;
@@ -380,9 +409,10 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
       gap: 8px;
     }
     .table-wrap {
+      flex: 1 1 0%;
+      min-block-size: 180px;
       overflow: auto;
       max-inline-size: 100%;
-      max-block-size: min(540px, 68vh);
       border: 1px solid var(--jc-border);
       border-radius: var(--jc-radius-md, 6px);
       background: var(--jc-surface);
@@ -1220,6 +1250,21 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
       font-weight: 600;
       color: var(--jc-accent);
     }
+    .confirm-body {
+      display: grid;
+      gap: 12px;
+    }
+    .confirm-desc {
+      margin: 0;
+      font-size: var(--jc-text-sm, 13px);
+      color: var(--jc-text);
+      line-height: 1.5;
+    }
+    .confirm-warn {
+      margin: 0;
+      font-size: var(--jc-text-xs, 12px);
+      color: var(--jc-err);
+    }
   `;
 
   constructor() {
@@ -1271,6 +1316,9 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
     this.relatedCorrelationId = "";
     this.accessReason = "";
     this.tombstoneReason = "";
+    this.reprocessReason = "";
+    this.confirmDialogKind = "";
+    this.confirmActionBusy = false;
     this.contentLoaded = false;
     this.contentError = "";
     this.contentViewMode = "text";
@@ -1347,7 +1395,10 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
       this.detailCache = nextCache;
       void this.fetchDetailMetaIntoCache(msgId);
     }
-    if (!this.liveStream || this.pageIndex > 0) {
+    const isNewestFirst =
+      (this.tablePrefs.sortKey === "ts_ns" || this.tablePrefs.sortKey === "message_id") &&
+      this.tablePrefs.sortDir === "desc";
+    if (!this.liveStream || this.pageIndex > 0 || !isNewestFirst) {
       this.pendingLiveCount += 1;
       return;
     }
@@ -1455,6 +1506,7 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
     this.selectedMessageId = null;
     this.selectedNodeId = null;
     this.selectedDetail = null;
+    this.confirmDialogKind = "";
     this.contentLoaded = false;
     this.contentError = "";
     this.pageIndex = 0;
@@ -1623,7 +1675,8 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
       pred_logic: preds.length > 0 ? this.metaLogic : undefined,
       payload,
       payloads,
-      direction: "desc",
+      sort_by: this.tablePrefs.sortKey || "ts_ns",
+      direction: this.tablePrefs.sortDir || "desc",
       limit: opts.limit ?? this.tablePrefs.pageSize,
       cursor: opts.cursor,
       group_by_message: true,
@@ -1729,8 +1782,7 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
   }
 
   private getGroupedRows(): GroupedMessageRow[] {
-    const grouped = groupSearchRowsByMessage(this.messages, this.currentFlow());
-    return sortGroupedRows(grouped, this.tablePrefs.sortKey, this.tablePrefs.sortDir);
+    return groupSearchRowsByMessage(this.messages, this.currentFlow());
   }
 
   private getSubRowsForMessage(row: GroupedMessageRow): MessageConnectorSubRow[] {
@@ -2711,6 +2763,7 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
           : "asc";
     this.updatePrefs({ ...this.tablePrefs, sortKey: col.id, sortDir: dir });
     this.sortAnnouncement = `Sorted by ${col.label}, ${dir === "asc" ? "ascending" : "descending"}`;
+    void this.loadMessages({ resetPage: true });
   }
 
   private onResizerPointerDown(e: PointerEvent, col: MessageColumnDef) {
@@ -2825,7 +2878,13 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
   }
 
   private removeMetaCol(key: string) {
-    this.updatePrefs(removeMetadataColumn(this.tablePrefs, key));
+    const prevKey = this.tablePrefs.sortKey;
+    const prevDir = this.tablePrefs.sortDir;
+    const next = removeMetadataColumn(this.tablePrefs, key);
+    this.updatePrefs(next);
+    if (next.sortKey !== prevKey || next.sortDir !== prevDir) {
+      void this.loadMessages({ resetPage: true });
+    }
   }
 
   private goToPage(action: "first" | "prev" | "next") {
@@ -2864,6 +2923,7 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
     const seq = ++this.inspectSeq;
     this.relatedMessages = [];
     this.relatedCorrelationId = "";
+    this.confirmDialogKind = "";
     this.contentError = "";
     void s.api
       .getRelatedMessages(this.selectedFlowId, messageId)
@@ -2939,10 +2999,20 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
     }
   }
 
+  private openConfirmDialog(kind: "reprocess" | "erase") {
+    this.confirmDialogKind = kind;
+  }
+
+  private closeConfirmDialog() {
+    if (this.confirmActionBusy) return;
+    this.confirmDialogKind = "";
+  }
+
   private async tombstoneSelected() {
     const s = this.services;
-    if (!s || !this.selectedDetail) return;
+    if (!s || !this.selectedDetail || this.confirmActionBusy) return;
     const reason = this.tombstoneReason.trim() || "manual erasure";
+    this.confirmActionBusy = true;
     try {
       const res = await s.api.tombstoneMessage(
         this.selectedDetail.envelope.flow_id,
@@ -2950,27 +3020,38 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
         { reason },
       );
       s.toasts.push(`Tombstoned message #${res.message_id}.`, "ok");
+      this.confirmDialogKind = "";
+      this.tombstoneReason = "";
       this.selectedDetail = null;
       this.selectedMessageId = null;
       this.selectedNodeId = null;
       await this.loadMessages({ resetPage: true });
     } catch (err) {
       s.toasts.push(err instanceof Error ? err.message : "Tombstone failed", "err");
+    } finally {
+      this.confirmActionBusy = false;
     }
   }
 
   private async reprocessSelected() {
     const s = this.services;
-    if (!s || !this.selectedDetail) return;
+    if (!s || !this.selectedDetail || this.confirmActionBusy) return;
+    const reason = this.reprocessReason.trim() || undefined;
+    this.confirmActionBusy = true;
     try {
       const res = await s.api.reprocessFlowMessage(
         this.selectedDetail.envelope.flow_id,
         this.selectedDetail.envelope.message_id,
+        reason,
       );
       s.toasts.push(`Reprocessed as message #${res.message_id} (${res.status}).`, "ok");
+      this.confirmDialogKind = "";
+      this.reprocessReason = "";
       await this.loadMessages({ resetPage: true });
     } catch (err) {
       s.toasts.push(err instanceof Error ? err.message : "Reprocess failed", "err");
+    } finally {
+      this.confirmActionBusy = false;
     }
   }
 
@@ -3265,7 +3346,13 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
             size="sm"
             variant="ghost"
             @click=${() => {
-              this.tablePrefs = resetFlowTablePrefs(this.selectedFlowId);
+              const prevKey = this.tablePrefs.sortKey;
+              const prevDir = this.tablePrefs.sortDir;
+              const next = resetFlowTablePrefs(this.selectedFlowId);
+              this.tablePrefs = next;
+              if (next.sortKey !== prevKey || next.sortDir !== prevDir) {
+                void this.loadMessages({ resetPage: true });
+              }
             }}
           >
             Reset Layout
@@ -3657,7 +3744,7 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
         : null;
 
     return html`
-      <section>
+      <section class=${det ? "messages-panel has-detail" : "messages-panel"}>
         ${this.embedded
           ? nothing
           : html`<h1>${s?.i18n.t("messages.title") ?? "Live Message Browser"}</h1>`}
@@ -3668,7 +3755,7 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
                 <jc-select
                   label="Flow"
                   .value=${this.selectedFlowId}
-                  .options=${flows.map((f) => ({ value: f.id, label: `${f.name} (${f.id.slice(0, 8)})` }))}
+                  .options=${flows.map((f) => ({ value: f.id, label: f.name || f.id }))}
                   @jc-change=${(e: CustomEvent<{ value: string }>) => {
                     this.switchFlow(e.detail.value);
                   }}
@@ -4082,7 +4169,7 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
 
       ${det
         ? html`
-            <section>
+            <section class="detail-panel">
               <div class="detail-header">
                 <h2>
                   Message #${det.envelope.message_id}
@@ -4107,18 +4194,12 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
                 </h2>
                 <div class="row">
                   <jc-can permission="message:reprocess">
-                    <jc-button size="sm" variant="secondary" @click=${() => void this.reprocessSelected()}>
+                    <jc-button size="sm" variant="secondary" @click=${() => this.openConfirmDialog("reprocess")}>
                       ${s?.i18n.t("messages.reprocess") ?? "Reprocess"}
                     </jc-button>
                   </jc-can>
                   <jc-can permission="message:erase">
-                    <jc-input
-                      label=${s?.i18n.t("messages.tombstoneReason") ?? "Erasure reason"}
-                      placeholder="GDPR / erasure"
-                      .value=${this.tombstoneReason}
-                      @jc-input=${(e: CustomEvent<{ value: string }>) => (this.tombstoneReason = e.detail.value)}
-                    ></jc-input>
-                    <jc-button size="sm" variant="danger" @click=${() => void this.tombstoneSelected()}>
+                    <jc-button size="sm" variant="danger" @click=${() => this.openConfirmDialog("erase")}>
                       ${s?.i18n.t("messages.tombstone") ?? "Erase (Tombstone)"}
                     </jc-button>
                   </jc-can>
@@ -4138,6 +4219,94 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
 
               ${this.renderRelatedMessages()}
             </section>
+
+            <jc-dialog
+              data-dialog="reprocess-confirm"
+              heading="Confirm Reprocess"
+              .open=${this.confirmDialogKind === "reprocess"}
+              @jc-close=${() => {
+                if (!this.confirmActionBusy && this.confirmDialogKind === "reprocess") {
+                  this.confirmDialogKind = "";
+                }
+              }}
+            >
+              <div class="confirm-body">
+                <p class="confirm-desc">
+                  Reprocess <strong>Message #${det.envelope.message_id}</strong>${det.envelope.message_type
+                    ? html` (<code>${det.envelope.message_type}</code>)`
+                    : nothing}
+                  from its stored RAW payload through the current deployed flow DAG as a new message ID?
+                </p>
+                <jc-input
+                  label="Reprocess reason"
+                  placeholder="e.g. Downstream recovered / Ticket INC-1234"
+                  autofocus
+                  .value=${this.reprocessReason}
+                  @jc-input=${(e: CustomEvent<{ value: string }>) => (this.reprocessReason = e.detail.value)}
+                ></jc-input>
+              </div>
+              <div slot="footer" class="row">
+                <jc-button
+                  variant="ghost"
+                  ?disabled=${this.confirmActionBusy}
+                  @click=${() => this.closeConfirmDialog()}
+                >
+                  Cancel
+                </jc-button>
+                <jc-button
+                  variant="primary"
+                  ?disabled=${this.confirmActionBusy}
+                  @click=${() => void this.reprocessSelected()}
+                >
+                  ${this.confirmActionBusy ? "Reprocessing…" : "Confirm Reprocess"}
+                </jc-button>
+              </div>
+            </jc-dialog>
+
+            <jc-dialog
+              data-dialog="erase-confirm"
+              heading="Confirm Erasure (Tombstone)"
+              .open=${this.confirmDialogKind === "erase"}
+              @jc-close=${() => {
+                if (!this.confirmActionBusy && this.confirmDialogKind === "erase") {
+                  this.confirmDialogKind = "";
+                }
+              }}
+            >
+              <div class="confirm-body">
+                <p class="confirm-desc">
+                  Are you sure you want to erase <strong>Message #${det.envelope.message_id}</strong>${det.envelope.message_type
+                    ? html` (<code>${det.envelope.message_type}</code>)`
+                    : nothing}?
+                </p>
+                <p class="confirm-warn">
+                  This immediately hides the message from searches and permanently purges it from Parquet archives on the next compaction.
+                </p>
+                <jc-input
+                  label=${s?.i18n.t("messages.tombstoneReason") ?? "Erasure reason"}
+                  placeholder="GDPR / erasure"
+                  .value=${this.tombstoneReason}
+                  @jc-input=${(e: CustomEvent<{ value: string }>) => (this.tombstoneReason = e.detail.value)}
+                ></jc-input>
+              </div>
+              <div slot="footer" class="row">
+                <jc-button
+                  variant="ghost"
+                  autofocus
+                  ?disabled=${this.confirmActionBusy}
+                  @click=${() => this.closeConfirmDialog()}
+                >
+                  Cancel
+                </jc-button>
+                <jc-button
+                  variant="danger"
+                  ?disabled=${this.confirmActionBusy}
+                  @click=${() => void this.tombstoneSelected()}
+                >
+                  ${this.confirmActionBusy ? "Erasing…" : "Confirm Erase"}
+                </jc-button>
+              </div>
+            </jc-dialog>
           `
         : nothing}
     `;

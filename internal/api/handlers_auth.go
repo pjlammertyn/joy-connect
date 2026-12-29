@@ -21,6 +21,7 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/config"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
+	"github.com/pjlammertyn/joy-connect/internal/logging"
 	"github.com/pjlammertyn/joy-connect/internal/ops"
 	"github.com/pjlammertyn/joy-connect/internal/secrets"
 )
@@ -121,7 +122,48 @@ type SessionHistoryEntry struct {
 
 // SessionHistoryResponse wraps session lifecycle history entries.
 type SessionHistoryResponse struct {
-	Items []SessionHistoryEntry `json:"items"`
+	Items  []SessionHistoryEntry `json:"items"`
+	Total  int64                 `json:"total"`
+	Limit  int                   `json:"limit"`
+	Offset int                   `json:"offset"`
+}
+
+func parseSessionHistoryFilter(r *http.Request, defaultLimit int, actorID string) (audit.QueryFilter, error) {
+	q := r.URL.Query()
+	limit := defaultLimit
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 || n > 500 {
+			return audit.QueryFilter{}, errs.New(errs.KindBadRequest, "invalid_limit", "limit must be between 1 and 500")
+		}
+		limit = n
+	}
+	offset := 0
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return audit.QueryFilter{}, errs.New(errs.KindBadRequest, "invalid_offset", "offset must be a non-negative integer")
+		}
+		offset = n
+	}
+	sortBy := strings.TrimSpace(q.Get("sort_by"))
+	if sortBy == "" {
+		sortBy = "ts_ns"
+	}
+	sortDir := strings.TrimSpace(q.Get("sort_dir"))
+	if sortDir == "" {
+		sortDir = "desc"
+	}
+	return audit.QueryFilter{
+		ActorID:     actorID,
+		Actions:     sessionHistoryActions,
+		Search:      strings.TrimSpace(q.Get("q")),
+		SortBy:      sortBy,
+		SortDir:     sortDir,
+		NewestFirst: true,
+		Limit:       limit,
+		Offset:      offset,
+	}, nil
 }
 
 func sessionHistoryFromAudit(recs []audit.Record) []SessionHistoryEntry {
@@ -239,8 +281,7 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Summary:     "Complete initial admin setup using one-time bootstrap token",
 			Tags:        []string{"auth"},
 			Public:      true,
-			Audit:       AuditSyncFailClosed,
-			AuditAction: "auth.bootstrap",
+			Audit:       AuditNone, // Recorded synchronously fail-closed by auth.Service.CompleteBootstrap (and below on failure).
 			RateClass:   RateLogin,
 			Request:     reflect.TypeOf(BootstrapRequest{}),
 			Responses:   map[int]reflect.Type{http.StatusCreated: reflect.TypeOf(auth.User{})},
@@ -256,6 +297,22 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 				}
 				user, err := deps.Auth.CompleteBootstrap(r.Context(), req.SetupToken, req.Username, req.Password)
 				if err != nil {
+					if deps.Audit != nil {
+						actorName := strings.TrimSpace(req.Username)
+						if actorName == "" {
+							actorName = "bootstrap"
+						}
+						_, _ = deps.Audit.RecordSync(r.Context(), audit.NewAuthEvent(
+							"system",
+							"bootstrap",
+							actorName,
+							extractClientIP(r, trustedPrefixes),
+							logging.RequestID(r.Context()),
+							"auth.bootstrap",
+							audit.OutcomeDenied,
+							map[string]any{"path": r.URL.Path},
+						))
+					}
 					WriteProblem(w, r, err)
 					return
 				}
@@ -269,8 +326,7 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Summary:     "Authenticate local user and issue cookie session",
 			Tags:        []string{"auth"},
 			Public:      true,
-			Audit:       AuditSync,
-			AuditAction: "auth.login",
+			Audit:       AuditNone, // Recorded synchronously by auth.Service.Login with real user attribution.
 			RateClass:   RateLogin,
 			Request:     reflect.TypeOf(LoginRequest{}),
 			Responses:   map[int]reflect.Type{http.StatusOK: reflect.TypeOf(LoginResponse{})},
@@ -385,30 +441,31 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Responses:         map[int]reflect.Type{http.StatusOK: reflect.TypeOf(SessionHistoryResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ac, _ := AuthFromContext(r.Context())
-				if deps.Audit == nil {
-					WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: []SessionHistoryEntry{}})
-					return
-				}
-				limit := 100
-				if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-					n, err := strconv.Atoi(raw)
-					if err != nil || n <= 0 || n > 500 {
-						WriteProblem(w, r, errs.New(errs.KindBadRequest, "invalid_limit", "limit must be between 1 and 500"))
-						return
-					}
-					limit = n
-				}
-				recs, err := deps.Audit.Query(r.Context(), audit.QueryFilter{
-					ActorID:     ac.Principal.ID,
-					Actions:     sessionHistoryActions,
-					NewestFirst: true,
-					Limit:       limit,
-				})
+				filter, err := parseSessionHistoryFilter(r, 100, ac.Principal.ID)
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
 				}
-				WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: sessionHistoryFromAudit(recs)})
+				if deps.Audit == nil {
+					WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: []SessionHistoryEntry{}, Total: 0, Limit: filter.Limit, Offset: filter.Offset})
+					return
+				}
+				recs, err := deps.Audit.Query(r.Context(), filter)
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				total, err := deps.Audit.Count(r.Context(), filter)
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				WriteJSON(w, http.StatusOK, SessionHistoryResponse{
+					Items:  sessionHistoryFromAudit(recs),
+					Total:  total,
+					Limit:  filter.Limit,
+					Offset: filter.Offset,
+				})
 			}),
 		},
 		{
@@ -817,6 +874,7 @@ func makeLoginHandler(deps AuthRouteDeps, trusted []netip.Prefix) http.Handler {
 			UserAgent:    r.UserAgent(),
 			TOTPCode:     req.TOTPCode,
 			RecoveryCode: req.RecoveryCode,
+			RequestID:    logging.RequestID(r.Context()),
 		})
 		if err != nil {
 			WriteProblem(w, r, err)

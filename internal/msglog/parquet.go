@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -116,8 +117,61 @@ type FileSchema struct {
 
 // RowGroupInfo summarizes a row group within an opened Parquet file.
 type RowGroupInfo struct {
-	Index   int
-	NumRows int64
+	Index        int
+	NumRows      int64
+	HasTsBounds  bool
+	MinTs        int64
+	MaxTs        int64
+	HasMsgBounds bool
+	MinMessageID int64
+	MaxMessageID int64
+}
+
+// ColumnData holds decoded values for a single Parquet column in a row group using flat typed slices.
+type ColumnData struct {
+	Kind    parquet.Kind
+	HasNull bool
+	Null    []bool
+	I       []int64
+	F       []float64
+	Bool    []bool
+	S       []string
+}
+
+// ValueAt converts row idx of this column into a typed msglog.Value using fType.
+func (c *ColumnData) ValueAt(idx int, fType FieldType) Value {
+	if c == nil || idx < 0 {
+		return Value{Type: fType, Null: true}
+	}
+	if c.HasNull && idx < len(c.Null) && c.Null[idx] {
+		return Value{Type: fType, Null: true}
+	}
+	switch fType {
+	case FieldInt, FieldTimestamp:
+		if idx < len(c.I) {
+			return Value{Type: fType, I: c.I[idx]}
+		}
+		return Value{Type: fType, Null: true}
+	case FieldDouble:
+		if idx < len(c.F) {
+			return Value{Type: FieldDouble, F: c.F[idx]}
+		}
+		return Value{Type: FieldDouble, Null: true}
+	case FieldBool:
+		if idx < len(c.Bool) {
+			var bi int64
+			if c.Bool[idx] {
+				bi = 1
+			}
+			return Value{Type: FieldBool, I: bi}
+		}
+		return Value{Type: FieldBool, Null: true}
+	default:
+		if idx < len(c.S) {
+			return Value{Type: FieldString, S: c.S[idx]}
+		}
+		return Value{Type: FieldString, Null: true}
+	}
 }
 
 // File represents an opened immutable Parquet file supporting column projection and late materialization.
@@ -126,6 +180,11 @@ type File interface {
 	RowGroups() []RowGroupInfo
 	// ReadColumns reads only the specified columns in rowGroupIdx into parallel row records (length NumRows).
 	ReadColumns(ctx context.Context, rowGroupIdx int, cols []string) ([]map[string]parquetValueCell, error)
+	// ReadColumnar reads the specified columns into flat typed slices with minimal allocations.
+	ReadColumnar(ctx context.Context, rowGroupIdx int, cols []string) (map[string]*ColumnData, int, error)
+	// ReadColumnarAt reads only the specified row indices from the requested columns into flat typed slices.
+	// Returned slices are aligned with rowIndices (length len(rowIndices)).
+	ReadColumnarAt(ctx context.Context, rowGroupIdx int, cols []string, rowIndices []int) (map[string]*ColumnData, error)
 	// ReadPayload reads a single payload column ONLY at specific row indices inside rowGroupIdx (late materialization).
 	ReadPayload(ctx context.Context, rowGroupIdx int, col string, rowIndices []int) ([][]byte, error)
 	// ReadAllRows decodes complete msglog.Row entries from rowGroupIdx (reconstructing payloads & metadata).
@@ -290,7 +349,7 @@ func (c *ParquetCodec) WriteFile(ctx context.Context, s Schema, rows []Row, o Wr
 
 	rgRows := o.RowGroupRows
 	if rgRows <= 0 {
-		rgRows = 16384
+		rgRows = 4096
 	}
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- internal msglog parquet archive path
 	if err != nil {
@@ -922,11 +981,85 @@ func (c *ParquetCodec) Open(path string) (File, error) {
 
 func (h *parquetFileHandle) Schema() FileSchema { return h.schema }
 
+func extractInt64ColBounds(pf *parquet.File, rgIdx int, colName string) (minVal, maxVal int64, ok bool) {
+	pqSchema := pf.Schema()
+	lc, found := pqSchema.Lookup(colName)
+	if !found || lc.ColumnIndex < 0 {
+		return 0, 0, false
+	}
+	meta := pf.Metadata()
+	if meta != nil && rgIdx >= 0 && rgIdx < len(meta.RowGroups) {
+		cols := meta.RowGroups[rgIdx].Columns
+		if lc.ColumnIndex < len(cols) {
+			st := cols[lc.ColumnIndex].MetaData.Statistics
+			rawMin := st.MinValue
+			if len(rawMin) != 8 {
+				rawMin = st.Min
+			}
+			rawMax := st.MaxValue
+			if len(rawMax) != 8 {
+				rawMax = st.Max
+			}
+			if len(rawMin) == 8 && len(rawMax) == 8 {
+				return int64(binary.LittleEndian.Uint64(rawMin)), int64(binary.LittleEndian.Uint64(rawMax)), true
+			}
+		}
+	}
+	// Fall back to ColumnIndex page bounds if footer Statistics are absent.
+	rgs := pf.RowGroups()
+	if rgIdx >= 0 && rgIdx < len(rgs) {
+		chunks := rgs[rgIdx].ColumnChunks()
+		if lc.ColumnIndex < len(chunks) {
+			if ci, err := chunks[lc.ColumnIndex].ColumnIndex(); err == nil && ci != nil {
+				nPages := ci.NumPages()
+				has := false
+				for p := 0; p < nPages; p++ {
+					if ci.NullPage(p) {
+						continue
+					}
+					pMin := ci.MinValue(p)
+					pMax := ci.MaxValue(p)
+					if pMin.IsNull() || pMax.IsNull() {
+						continue
+					}
+					mn := pMin.Int64()
+					mx := pMax.Int64()
+					if !has {
+						minVal, maxVal, has = mn, mx, true
+					} else {
+						if mn < minVal {
+							minVal = mn
+						}
+						if mx > maxVal {
+							maxVal = mx
+						}
+					}
+				}
+				if has {
+					return minVal, maxVal, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
 func (h *parquetFileHandle) RowGroups() []RowGroupInfo {
 	rgs := h.pf.RowGroups()
 	out := make([]RowGroupInfo, len(rgs))
 	for i, rg := range rgs {
-		out[i] = RowGroupInfo{Index: i, NumRows: rg.NumRows()}
+		info := RowGroupInfo{Index: i, NumRows: rg.NumRows()}
+		if mn, mx, ok := extractInt64ColBounds(h.pf, i, "ts_ns"); ok {
+			info.HasTsBounds = true
+			info.MinTs = mn
+			info.MaxTs = mx
+		}
+		if mn, mx, ok := extractInt64ColBounds(h.pf, i, "message_id"); ok {
+			info.HasMsgBounds = true
+			info.MinMessageID = mn
+			info.MaxMessageID = mx
+		}
+		out[i] = info
 	}
 	return out
 }
@@ -972,6 +1105,227 @@ func (h *parquetFileHandle) ReadColumns(ctx context.Context, rowGroupIdx int, co
 		for i, v := range vals {
 			out[i][colName] = parquetValToCell(v)
 		}
+	}
+	return out, nil
+}
+
+func allocColumnData(kind parquet.Kind, n int) *ColumnData {
+	cd := &ColumnData{Kind: kind}
+	switch kind {
+	case parquet.Boolean:
+		cd.Bool = make([]bool, n)
+	case parquet.Int32, parquet.Int64:
+		cd.I = make([]int64, n)
+	case parquet.Float, parquet.Double:
+		cd.F = make([]float64, n)
+	default:
+		cd.S = make([]string, n)
+	}
+	return cd
+}
+
+func storeParquetValue(cd *ColumnData, idx int, v parquet.Value) {
+	if v.IsNull() {
+		if !cd.HasNull {
+			cd.Null = make([]bool, lenColumnData(cd))
+			cd.HasNull = true
+		}
+		cd.Null[idx] = true
+		return
+	}
+	switch cd.Kind {
+	case parquet.Boolean:
+		cd.Bool[idx] = v.Boolean()
+	case parquet.Int32:
+		cd.I[idx] = int64(v.Int32())
+	case parquet.Int64:
+		cd.I[idx] = v.Int64()
+	case parquet.Float:
+		cd.F[idx] = float64(v.Float())
+	case parquet.Double:
+		cd.F[idx] = v.Double()
+	default:
+		cd.S[idx] = string(v.ByteArray())
+	}
+}
+
+func lenColumnData(cd *ColumnData) int {
+	switch cd.Kind {
+	case parquet.Boolean:
+		return len(cd.Bool)
+	case parquet.Int32, parquet.Int64:
+		return len(cd.I)
+	case parquet.Float, parquet.Double:
+		return len(cd.F)
+	default:
+		return len(cd.S)
+	}
+}
+
+func (h *parquetFileHandle) ReadColumnar(ctx context.Context, rowGroupIdx int, cols []string) (map[string]*ColumnData, int, error) {
+	rgs := h.pf.RowGroups()
+	if rowGroupIdx < 0 || rowGroupIdx >= len(rgs) {
+		return nil, 0, errs.New(errs.KindValidation, "invalid_row_group", "row group index out of bounds")
+	}
+	rg := rgs[rowGroupIdx]
+	nRows := int(rg.NumRows())
+	out := make(map[string]*ColumnData, len(cols))
+	if nRows == 0 || len(cols) == 0 {
+		return out, nRows, nil
+	}
+
+	pqSchema := h.pf.Schema()
+	chunks := rg.ColumnChunks()
+	buf := make([]parquet.Value, 1024)
+	for _, colName := range cols {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		lc, ok := pqSchema.Lookup(colName)
+		if !ok || lc.ColumnIndex < 0 || lc.ColumnIndex >= len(chunks) {
+			continue
+		}
+		chunk := chunks[lc.ColumnIndex]
+		cd := allocColumnData(chunk.Type().Kind(), nRows)
+		vr := parquet.NewColumnChunkValueReader(chunk)
+		idx := 0
+		for idx < nRows {
+			n, err := vr.ReadValues(buf)
+			for i := 0; i < n && idx < nRows; i++ {
+				storeParquetValue(cd, idx, buf[i])
+				idx++
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				_ = vr.Close()
+				return nil, 0, err
+			}
+			if n == 0 {
+				break
+			}
+		}
+		_ = vr.Close()
+		out[colName] = cd
+	}
+	return out, nRows, nil
+}
+
+func (h *parquetFileHandle) ReadColumnarAt(ctx context.Context, rowGroupIdx int, cols []string, rowIndices []int) (map[string]*ColumnData, error) {
+	rgs := h.pf.RowGroups()
+	if rowGroupIdx < 0 || rowGroupIdx >= len(rgs) {
+		return nil, errs.New(errs.KindValidation, "invalid_row_group", "row group index out of bounds")
+	}
+	out := make(map[string]*ColumnData, len(cols))
+	if len(rowIndices) == 0 || len(cols) == 0 {
+		return out, nil
+	}
+	rg := rgs[rowGroupIdx]
+	nRows := int(rg.NumRows())
+
+	// Ensure ascending order for sequential seeks/streaming; remap back if caller passed unsorted indices.
+	sortedIdx := rowIndices
+	var origPos []int
+	isSorted := true
+	for i := 1; i < len(rowIndices); i++ {
+		if rowIndices[i] < rowIndices[i-1] {
+			isSorted = false
+			break
+		}
+	}
+	if !isSorted {
+		order := make([]int, len(rowIndices))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			return cmp.Compare(rowIndices[a], rowIndices[b])
+		})
+		sortedIdx = make([]int, len(rowIndices))
+		origPos = make([]int, len(rowIndices))
+		for i, o := range order {
+			sortedIdx[i] = rowIndices[o]
+			origPos[i] = o
+		}
+	}
+
+	pqSchema := h.pf.Schema()
+	chunks := rg.ColumnChunks()
+	useSeek := len(sortedIdx)*8 <= nRows
+	var buf []parquet.Value
+	if useSeek {
+		buf = make([]parquet.Value, 1)
+	} else {
+		buf = make([]parquet.Value, 1024)
+	}
+
+	for _, colName := range cols {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lc, ok := pqSchema.Lookup(colName)
+		if !ok || lc.ColumnIndex < 0 || lc.ColumnIndex >= len(chunks) {
+			continue
+		}
+		chunk := chunks[lc.ColumnIndex]
+		cd := allocColumnData(chunk.Type().Kind(), len(rowIndices))
+		vr := parquet.NewColumnChunkValueReader(chunk)
+		if useSeek {
+			for i, rowIdx := range sortedIdx {
+				if ctx.Err() != nil {
+					_ = vr.Close()
+					return nil, ctx.Err()
+				}
+				dest := i
+				if origPos != nil {
+					dest = origPos[i]
+				}
+				if err := vr.SeekToRow(int64(rowIdx)); err != nil {
+					_ = vr.Close()
+					return nil, err
+				}
+				n, err := vr.ReadValues(buf)
+				if err != nil && !errors.Is(err, io.EOF) {
+					_ = vr.Close()
+					return nil, err
+				}
+				if n > 0 {
+					storeParquetValue(cd, dest, buf[0])
+				} else {
+					storeParquetValue(cd, dest, parquet.NullValue())
+				}
+			}
+		} else {
+			cursor := 0
+			rowPos := 0
+			for rowPos < nRows && cursor < len(sortedIdx) {
+				n, err := vr.ReadValues(buf)
+				for i := 0; i < n && rowPos < nRows && cursor < len(sortedIdx); i++ {
+					for cursor < len(sortedIdx) && sortedIdx[cursor] == rowPos {
+						dest := cursor
+						if origPos != nil {
+							dest = origPos[cursor]
+						}
+						storeParquetValue(cd, dest, buf[i])
+						cursor++
+					}
+					rowPos++
+				}
+				if err != nil {
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					_ = vr.Close()
+					return nil, err
+				}
+				if n == 0 {
+					break
+				}
+			}
+		}
+		_ = vr.Close()
+		out[colName] = cd
 	}
 	return out, nil
 }
@@ -1109,7 +1463,7 @@ func readChunkAllValues(chunk parquet.ColumnChunk, nRows int) ([]parquet.Value, 
 	vr := parquet.NewColumnChunkValueReader(chunk)
 	defer vr.Close()
 	out := make([]parquet.Value, 0, nRows)
-	buf := make([]parquet.Value, 128)
+	buf := make([]parquet.Value, 1024)
 	for len(out) < nRows {
 		n, err := vr.ReadValues(buf)
 		for i := 0; i < n; i++ {

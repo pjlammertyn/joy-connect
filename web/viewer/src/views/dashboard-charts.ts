@@ -415,8 +415,39 @@ export function renderOutcomeDonutSVG(
   `;
 }
 
+function downsampleMiniSeries(series: ThroughputSample[], targetBuckets = 20): ThroughputSample[] {
+  if (series.length <= 24) return series;
+  const out: ThroughputSample[] = [];
+  for (let i = 0; i < targetBuckets; i++) {
+    const start = Math.floor((i * series.length) / targetBuckets);
+    const end = Math.floor(((i + 1) * series.length) / targetBuckets);
+    if (end <= start) continue;
+    let received = 0;
+    let filtered = 0;
+    let sent = 0;
+    let errored = 0;
+    for (let j = start; j < end; j++) {
+      const s = series[j];
+      received += s.received;
+      filtered += s.filtered;
+      sent += s.sent;
+      errored += s.errored;
+    }
+    out.push({
+      tsSec: series[end - 1].tsSec,
+      received,
+      filtered,
+      sent,
+      errored,
+    });
+  }
+  return out;
+}
+
 /**
  * Renders a compact 96×26 inline SVG activity sparkline for table rows.
+ * Uses explicit SVG presentation attributes so it styles cleanly inside
+ * Shadow-DOM-encapsulated hosts such as <jc-table> without inline style=.
  */
 export function renderMiniActivitySVG(
   series: ThroughputSample[],
@@ -431,23 +462,72 @@ export function renderMiniActivitySVG(
   const { peak, totalReceived, totalErrored } = summarizeSeries(series);
   const hasErr = Boolean(opts.hasErrors || totalErrored > 0);
   const isIdle = peak === 0;
-  const yMax = Math.max(1, peak);
-  const recvValues = series.length > 0 ? series.map((s) => s.received) : [0, 0];
-  const errValues = series.length > 0 ? series.map((s) => s.errored) : [0, 0];
+  const plotSeries = downsampleMiniSeries(series);
+  const plotPeak = plotSeries.reduce((m, s) => Math.max(m, s.received, s.errored), 0);
+  const yMax = Math.max(1, plotPeak);
+  const recvValues = plotSeries.length > 0 ? plotSeries.map((s) => s.received) : [0, 0];
+  const errValues = plotSeries.length > 0 ? plotSeries.map((s) => s.errored) : [0, 0];
   const recvPath = buildLineAndAreaPaths(recvValues, padX, padY, plotW, plotH, yMax);
   const errPath = buildLineAndAreaPaths(errValues, padX, padY, plotW, plotH, yMax);
   const stateCls = isIdle ? "is-idle" : hasErr ? "is-err" : "is-ok";
+  const areaFill = isIdle ? "none" : hasErr ? "var(--jc-err, #dc2626)" : "var(--jc-ok, #16a34a)";
+  const areaOpacity = isIdle ? "0" : hasErr ? "0.14" : "0.16";
+  const lineStroke = isIdle
+    ? "var(--jc-border, #d3dbe7)"
+    : hasErr
+      ? "var(--jc-accent, #2563eb)"
+      : "var(--jc-ok, #16a34a)";
   const tip = isIdle
     ? `${opts.label}: no traffic in last ${series.length || HISTORY_WINDOW_SEC}s`
     : `${opts.label}: ${totalReceived} recv, ${totalErrored} err (peak ${peak}/s)`;
 
   return html`
-    <svg class="mini-spark-svg ${stateCls}" viewBox="0 0 ${w} ${h}" role="img" aria-label=${tip}>
+    <svg
+      class="mini-spark-svg ${stateCls}"
+      width=${w}
+      height=${h}
+      viewBox="0 0 ${w} ${h}"
+      role="img"
+      aria-label=${tip}
+    >
       <title>${tip}</title>
-      <path class="mini-area" d=${recvPath.areaD}></path>
-      <polyline class="mini-line" points=${recvPath.points}></polyline>
+      <line
+        class="mini-baseline"
+        x1=${padX}
+        y1=${h - padY}
+        x2=${w - padX}
+        y2=${h - padY}
+        stroke="var(--jc-border, #d3dbe7)"
+        stroke-width="1"
+        stroke-opacity="0.7"
+        fill="none"
+      ></line>
+      <path
+        class="mini-area"
+        d=${recvPath.areaD}
+        fill=${areaFill}
+        fill-opacity=${areaOpacity}
+        stroke="none"
+      ></path>
+      <polyline
+        class="mini-line"
+        points=${recvPath.points}
+        fill="none"
+        stroke=${lineStroke}
+        stroke-width="1.75"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      ></polyline>
       ${totalErrored > 0
-        ? svg`<polyline class="mini-err-line" points=${errPath.points}></polyline>`
+        ? svg`<polyline
+            class="mini-err-line"
+            points=${errPath.points}
+            fill="none"
+            stroke="var(--jc-err, #dc2626)"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          ></polyline>`
         : nothing}
     </svg>
   `;

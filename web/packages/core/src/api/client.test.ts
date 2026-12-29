@@ -177,8 +177,13 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
       if (url.endsWith("/flows/f1/messages/9/tombstone")) {
         return jsonResp(200, { tombstoned: true, message_id: 9 });
       }
+      if (url.endsWith("/flows/f1/messages/9/reprocess")) {
+        const hdrs = new Headers(init?.headers);
+        expect(hdrs.get("X-Access-Reason")).toBe("downstream recovered");
+        return jsonResp(200, { message_id: 10, status: "SENT" });
+      }
       if (url.includes("/storage/files")) {
-        return jsonResp(200, { items: [{ file_id: "pq1", flow_id: "f1", path: "a.parquet", row_count: 1, file_bytes: 128, min_ts: 1, max_ts: 2 }] });
+        return jsonResp(200, { items: [{ file_id: "pq1", flow_id: "f1", path: "a.parquet", rows: 1, messages: 1, size_bytes: 128, min_ts: 1, max_ts: 2 }] });
       }
       if (url.endsWith("/storage/flush")) {
         return jsonResp(200, { results: [{ messages_flushed: 1, rows_written: 2 }] });
@@ -270,6 +275,8 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
   expect(sres.rows[0]?.source).toBe("archive");
   const tomb = await client.tombstoneMessage("f1", 9, { reason: "gdpr" });
   expect(tomb.tombstoned).toBe(true);
+  const reproc = await client.reprocessFlowMessage("f1", 9, "downstream recovered");
+  expect(reproc.message_id).toBe(10);
   expect((await client.listStorageFiles("f1")).items?.length).toBe(1);
   expect((await client.triggerStorageFlush({ flow_id: "f1" })).results[0]?.messages_flushed).toBe(1);
   expect((await client.triggerStorageCompact({ flow_id: "f1" })).compacted_files).toBe(1);

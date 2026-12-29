@@ -930,4 +930,192 @@ describe("jc-messages-view", () => {
     expect(subRows.length).toBeGreaterThan(0);
     expect(subRows[0].textContent).toContain("input");
   });
+
+  it("gates Reprocess and Erase (Tombstone) behind confirmation dialogs with reason inputs", async () => {
+    const requestedUrls: string[] = [];
+    const actions: Array<{ url: string; reasonHeader: string | null; body: string | null }> = [];
+    const baseServices = makeMessageServices(requestedUrls);
+    const baseApi = baseServices.api;
+    const wrappedApi = new ApiClient({
+      baseUrl: "http://localhost:8445",
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const hdrs = new Headers(init?.headers);
+        if (url.endsWith("/reprocess")) {
+          actions.push({ url, reasonHeader: hdrs.get("X-Access-Reason"), body: init?.body ? String(init.body) : null });
+          return new Response(JSON.stringify({ message_id: 999, status: "SENT" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.endsWith("/tombstone")) {
+          actions.push({ url, reasonHeader: hdrs.get("X-Access-Reason"), body: init?.body ? String(init.body) : null });
+          return new Response(JSON.stringify({ tombstoned: true, message_id: 102 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return (baseApi as unknown as { fetchFn: typeof fetch }).fetchFn(input, init);
+      },
+    });
+    wrappedApi.setCSRF("csrf");
+    const services: AppServices = { ...baseServices, api: wrappedApi };
+    services.session.permissions.set([
+      "flow:read",
+      "message:read_meta",
+      "message:read_content",
+      "message:reprocess",
+      "message:erase",
+    ]);
+    services.session.me.set({
+      ...services.session.me.get()!,
+      permissions: ["flow:read", "message:read_meta", "message:read_content", "message:reprocess", "message:erase"],
+    });
+
+    const host = document.createElement("jc-messages-view-test-host") as MessagesViewTestHost;
+    host.services = services;
+    document.body.appendChild(host);
+    await host.updateComplete;
+    const view = host.shadowRoot!.querySelector("jc-messages-view")! as LitElement & {
+      updateComplete: Promise<boolean>;
+    };
+    await flush();
+    await view.updateComplete;
+
+    // Select first message row (#102)
+    const firstRow = view.shadowRoot!.querySelector<HTMLElement>("tbody tr.parent-row")!;
+    firstRow.click();
+    await flush();
+    await view.updateComplete;
+
+    // Inline erasure reason input must be removed from the detail header
+    const header = view.shadowRoot!.querySelector(".detail-header")!;
+    expect(header.querySelector("jc-input")).toBeNull();
+
+    // 1. Reprocess opens confirmation popup without firing API call
+    const reprocBtn = Array.from(header.querySelectorAll<HTMLElement>("jc-button")).find((b) =>
+      b.textContent?.includes("Reprocess"),
+    )!;
+    reprocBtn.click();
+    await view.updateComplete;
+    expect(actions.length).toBe(0);
+    const reprocDlg = view.shadowRoot!.querySelector<HTMLElement & { open: boolean; updateComplete: Promise<boolean> }>(
+      'jc-dialog[data-dialog="reprocess-confirm"]',
+    )!;
+    expect(reprocDlg.open).toBe(true);
+    const reprocReasonInput = reprocDlg.querySelector("jc-input")!;
+    reprocReasonInput.dispatchEvent(new CustomEvent("jc-input", { detail: { value: "Ticket INC-42" }, bubbles: true, composed: true }));
+    await view.updateComplete;
+    const confirmReprocBtn = Array.from(reprocDlg.querySelectorAll<HTMLElement>("jc-button")).find((b) =>
+      b.textContent?.includes("Confirm Reprocess"),
+    )!;
+    confirmReprocBtn.click();
+    await flush();
+    await view.updateComplete;
+    expect(actions.length).toBe(1);
+    expect(actions[0].url).toContain("/messages/102/reprocess");
+    expect(actions[0].reasonHeader).toBe("Ticket INC-42");
+    expect(reprocDlg.open).toBe(false);
+
+    // 2. Erase opens confirmation popup; Cancel aborts; Confirm Erase sends { reason }
+    const eraseBtn = Array.from(header.querySelectorAll<HTMLElement>("jc-button")).find((b) =>
+      b.textContent?.includes("Erase (Tombstone)"),
+    )!;
+    eraseBtn.click();
+    await view.updateComplete;
+    const eraseDlg = view.shadowRoot!.querySelector<HTMLElement & { open: boolean; updateComplete: Promise<boolean> }>(
+      'jc-dialog[data-dialog="erase-confirm"]',
+    )!;
+    expect(eraseDlg.open).toBe(true);
+    const cancelEraseBtn = Array.from(eraseDlg.querySelectorAll<HTMLElement>("jc-button")).find((b) =>
+      b.textContent?.includes("Cancel"),
+    )!;
+    cancelEraseBtn.click();
+    await view.updateComplete;
+    expect(eraseDlg.open).toBe(false);
+    expect(actions.length).toBe(1);
+
+    eraseBtn.click();
+    await view.updateComplete;
+    const eraseReasonInput = eraseDlg.querySelector("jc-input")!;
+    eraseReasonInput.dispatchEvent(new CustomEvent("jc-input", { detail: { value: "GDPR req 7" }, bubbles: true, composed: true }));
+    await view.updateComplete;
+    const confirmEraseBtn = Array.from(eraseDlg.querySelectorAll<HTMLElement>("jc-button")).find((b) =>
+      b.textContent?.includes("Confirm Erase"),
+    )!;
+    confirmEraseBtn.click();
+    await flush();
+    await view.updateComplete;
+    expect(actions.length).toBe(2);
+    expect(actions[1].url).toContain("/messages/102/tombstone");
+    expect(JSON.parse(actions[1].body!)).toEqual({ reason: "GDPR req 7" });
+  });
+
+  it("re-queries the server with sort_by and direction when column headers are clicked", async () => {
+    const requestedUrls: string[] = [];
+    const searchBodies: SearchQueryRequest[] = [];
+    const services = makeMessageServices(requestedUrls, searchBodies);
+    const host = document.createElement("jc-messages-view-test-host") as MessagesViewTestHost;
+    host.services = services;
+    document.body.appendChild(host);
+    await host.updateComplete;
+    const view = host.shadowRoot!.querySelector("jc-messages-view")! as LitElement & {
+      updateComplete: Promise<boolean>;
+    };
+    await flush();
+    await view.updateComplete;
+
+    const initialCount = searchBodies.length;
+    expect(searchBodies[initialCount - 1].sort_by).toBe("ts_ns");
+    expect(searchBodies[initialCount - 1].direction).toBe("desc");
+
+    const idHeaderBtn = Array.from(view.shadowRoot!.querySelectorAll<HTMLButtonElement>("thead th button.sort-btn")).find(
+      (b) => b.textContent?.trim().startsWith("ID"),
+    )!;
+    idHeaderBtn.click();
+    await flush();
+    await view.updateComplete;
+    expect(searchBodies.length).toBe(initialCount + 1);
+    expect(searchBodies[searchBodies.length - 1].sort_by).toBe("message_id");
+    expect(searchBodies[searchBodies.length - 1].direction).toBe("desc");
+
+    // Clicking ID again toggles direction to asc and re-queries from page 1.
+    idHeaderBtn.click();
+    await flush();
+    await view.updateComplete;
+    expect(searchBodies.length).toBe(initialCount + 2);
+    expect(searchBodies[searchBodies.length - 1].sort_by).toBe("message_id");
+    expect(searchBodies[searchBodies.length - 1].direction).toBe("asc");
+    expect(searchBodies[searchBodies.length - 1].cursor).toBeUndefined();
+  });
+
+  it("renders full-height messages-panel without 540px cap and splits with detail-panel on selection", async () => {
+    const requestedUrls: string[] = [];
+    const services = makeMessageServices(requestedUrls);
+    const host = document.createElement("jc-messages-view-test-host") as MessagesViewTestHost;
+    host.services = services;
+    document.body.appendChild(host);
+    await host.updateComplete;
+    const view = host.shadowRoot!.querySelector("jc-messages-view")! as LitElement & {
+      updateComplete: Promise<boolean>;
+    };
+    await flush();
+    await view.updateComplete;
+
+    const panel = view.shadowRoot!.querySelector("section.messages-panel");
+    expect(panel).toBeTruthy();
+    expect(panel!.classList.contains("has-detail")).toBe(false);
+    expect(view.shadowRoot!.querySelector("section.detail-panel")).toBeNull();
+
+    const stylesText = (view.constructor as unknown as { styles: { cssText?: string } }).styles.cssText ?? "";
+    expect(stylesText).not.toContain("540px");
+
+    const firstRow = view.shadowRoot!.querySelector<HTMLTableRowElement>("tbody tr.parent-row")!;
+    firstRow.click();
+    await flush();
+    await view.updateComplete;
+
+    expect(view.shadowRoot!.querySelector("section.messages-panel")!.classList.contains("has-detail")).toBe(true);
+    expect(view.shadowRoot!.querySelector("section.detail-panel")).toBeTruthy();
+  });
 });

@@ -12,14 +12,12 @@ import {
   type RouteMatch,
 } from "../../packages/core/src/index.js";
 
-const VIEWER_NAV: NavItem[] = [
+export const VIEWER_NAV: NavItem[] = [
   { id: "dashboard", path: "/", icon: "dashboard", labelKey: "nav.dashboard" },
   { id: "workspaces", path: "/workspaces", icon: "map", labelKey: "nav.workspaces" },
   { id: "flows", path: "/flows", icon: "flow", labelKey: "nav.flows" },
   { id: "messages", path: "/messages", icon: "message", labelKey: "nav.messages", permission: "message:read_meta" },
   { id: "operations", path: "/operations", icon: "warn", labelKey: "nav.operations" },
-  { id: "audit", path: "/audit", icon: "audit", labelKey: "nav.audit", permission: "audit:read" },
-  { id: "security", path: "/security", icon: "shield", labelKey: "nav.security" },
 ];
 
 const PUBLIC_ROUTES = new Set(["login"]);
@@ -100,20 +98,6 @@ export class JcViewerApp extends SignalWatcher(LitElement) {
         load: () => import("./views/viewer-flows-view.js"),
       },
       {
-        id: "audit",
-        path: "/audit",
-        title: "Audit Trail",
-        guard: authGuard,
-        load: () => import("./views/audit-view.js"),
-      },
-      {
-        id: "security",
-        path: "/security",
-        title: "Security",
-        guard: authGuard,
-        load: () => import("../../packages/core/src/views/auth/jc-security-view.js"),
-      },
-      {
         id: "account",
         path: "/account",
         title: "Account",
@@ -192,8 +176,6 @@ export class JcViewerApp extends SignalWatcher(LitElement) {
         return html`<jc-login-view></jc-login-view>`;
       case "account":
         return html`<jc-account-view></jc-account-view>`;
-      case "security":
-        return html`<jc-security-view></jc-security-view>`;
       case "flows":
         return html`<jc-viewer-flows-view></jc-viewer-flows-view>`;
       case "flowDetail":
@@ -206,8 +188,6 @@ export class JcViewerApp extends SignalWatcher(LitElement) {
         return html`<jc-messages-view></jc-messages-view>`;
       case "flowMessages":
         return html`<jc-viewer-flows-view .flowId=${match?.params.id ?? ""} .initialTab=${"messages"}></jc-viewer-flows-view>`;
-      case "audit":
-        return html`<jc-audit-view></jc-audit-view>`;
       case "gallery":
         return html`<jc-dev-gallery></jc-dev-gallery>`;
       default:

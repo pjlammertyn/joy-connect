@@ -42,6 +42,9 @@ export interface AuditExportRequest {
 
 export interface AuditListResponse {
   items?: AuditRecord[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface AuditRecord {
@@ -402,6 +405,9 @@ export interface SessionHistoryEntry {
 
 export interface SessionHistoryResponse {
   items?: SessionHistoryEntry[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface SessionView {

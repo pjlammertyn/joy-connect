@@ -437,6 +437,36 @@ func TestBootstrapLoginSelfServiceMFATokensAndAudit(t *testing.T) {
 	if err != nil || !ver.Valid {
 		t.Fatalf("audit.Verify = (%+v, %v)", ver, err)
 	}
+
+	// Ensure no duplicate middleware-emitted "anonymous" events for bootstrap or login.
+	bootEvents, err := h.audit.Query(ctx, audit.QueryFilter{Action: "auth.bootstrap", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bootEvents) != 1 || bootEvents[0].ActorName != "sysadmin" || bootEvents[0].Outcome != audit.OutcomeSuccess {
+		t.Fatalf("auth.bootstrap events = %+v, want 1 success event for sysadmin", bootEvents)
+	}
+	loginEvents, err := h.audit.Query(ctx, audit.QueryFilter{Action: "auth.login", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loginEvents) != 2 {
+		t.Fatalf("auth.login events = %d (%+v), want 2 (1 success, 1 denied)", len(loginEvents), loginEvents)
+	}
+	var loginSuccess, loginDenied int
+	for _, ev := range loginEvents {
+		if ev.ActorName != "sysadmin" || ev.ActorID == "" || ev.ActorID == "anonymous" || ev.ActorName == "anonymous" {
+			t.Fatalf("unexpected auth.login actor attribution: %+v", ev)
+		}
+		if ev.Outcome == audit.OutcomeSuccess {
+			loginSuccess++
+		} else if ev.Outcome == audit.OutcomeDenied {
+			loginDenied++
+		}
+	}
+	if loginSuccess != 1 || loginDenied != 1 {
+		t.Fatalf("auth.login outcomes = (success=%d, denied=%d), want (1, 1)", loginSuccess, loginDenied)
+	}
 }
 
 func TestAdminUsersRolesBindingsTokensAndApprovalsStub(t *testing.T) {
@@ -581,8 +611,16 @@ func TestAdminUsersRolesBindingsTokensAndApprovalsStub(t *testing.T) {
 			t.Fatalf("expected local_auth_enabled=true on /auth/me, got %+v", me)
 		}
 	}
-	if r := h.doJSON(t, http.MethodGet, "/api/v1/me/session-history?limit=10", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusOK {
+	if r := h.doJSON(t, http.MethodGet, "/api/v1/me/session-history?limit=10&offset=0&sort_by=ts_ns&sort_dir=desc", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusOK {
 		t.Fatalf("GET /me/session-history = %d (%s)", r.Code, r.Body.String())
+	} else {
+		var sr SessionHistoryResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &sr); err != nil || sr.Limit != 10 || sr.Offset != 0 {
+			t.Fatalf("unexpected /me/session-history response: err=%v resp=%+v", err, sr)
+		}
+	}
+	if r := h.doJSON(t, http.MethodGet, "/api/v1/me/session-history?offset=-1", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusBadRequest {
+		t.Fatalf("GET /me/session-history?offset=-1 = %d, want 400", r.Code)
 	}
 	if r := h.doJSON(t, http.MethodGet, "/api/v1/sessions", nil, nil, "", admTok.Plaintext, nil); r.Code != http.StatusOK {
 		t.Fatalf("GET /sessions = %d (%s)", r.Code, r.Body.String())
@@ -1191,19 +1229,54 @@ func TestAuditAndSystemInfoEndpoints(t *testing.T) {
 		t.Fatalf("POST /flows = %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	// GET /api/v1/audit (default + filtered + invalid limit)
+	// GET /api/v1/audit (default ts_ns desc + filtered + paginated + sorted + invalid params)
 	if r := h.doJSON(t, http.MethodGet, "/api/v1/audit", nil, nil, "", tok.Plaintext, nil); r.Code != http.StatusOK {
 		t.Fatalf("GET /audit = %d (%s)", r.Code, r.Body.String())
+	} else {
+		var resp AuditListResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil || len(resp.Items) < 2 {
+			t.Fatalf("unexpected default audit list: err=%v len=%d", err, len(resp.Items))
+		}
+		if resp.Total < int64(len(resp.Items)) || resp.Limit != 100 || resp.Offset != 0 {
+			t.Fatalf("unexpected audit pagination meta: total=%d limit=%d offset=%d", resp.Total, resp.Limit, resp.Offset)
+		}
+		if resp.Items[0].TsNs < resp.Items[1].TsNs || (resp.Items[0].TsNs == resp.Items[1].TsNs && resp.Items[0].ID < resp.Items[1].ID) {
+			t.Fatalf("expected default audit order ts_ns DESC, got first=%+v second=%+v", resp.Items[0].ID, resp.Items[1].ID)
+		}
+	}
+	if r := h.doJSON(t, http.MethodGet, "/api/v1/audit?limit=1&offset=1&sort_by=id&sort_dir=asc", nil, nil, "", tok.Plaintext, nil); r.Code != http.StatusOK {
+		t.Fatalf("GET /audit paged asc = %d (%s)", r.Code, r.Body.String())
+	} else {
+		var resp AuditListResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil || len(resp.Items) != 1 || resp.Offset != 1 || resp.Limit != 1 || resp.Total < 2 {
+			t.Fatalf("unexpected paged audit list: err=%v resp=%+v", err, resp)
+		}
 	}
 	if r := h.doJSON(t, http.MethodGet, "/api/v1/audit?limit=10&action=flow.create", nil, nil, "", tok.Plaintext, nil); r.Code != http.StatusOK {
 		t.Fatalf("GET /audit?limit=10 = %d (%s)", r.Code, r.Body.String())
 	} else {
 		var resp AuditListResponse
-		if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil || len(resp.Items) == 0 {
+		if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil || len(resp.Items) == 0 || resp.Total != int64(len(resp.Items)) {
 			t.Fatalf("unexpected audit list: err=%v body=%s", err, r.Body.String())
 		}
 	}
-	for _, bad := range []string{"/api/v1/audit?limit=0", "/api/v1/audit?limit=1001", "/api/v1/audit?limit=abc"} {
+	if r := h.doJSON(t, http.MethodGet, "/api/v1/audit?q=flow.create", nil, nil, "", tok.Plaintext, nil); r.Code != http.StatusOK {
+		t.Fatalf("GET /audit?q= = %d (%s)", r.Code, r.Body.String())
+	} else {
+		var resp AuditListResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil || len(resp.Items) == 0 {
+			t.Fatalf("unexpected search audit list: err=%v body=%s", err, r.Body.String())
+		}
+	}
+	for _, bad := range []string{
+		"/api/v1/audit?limit=0",
+		"/api/v1/audit?limit=1001",
+		"/api/v1/audit?limit=abc",
+		"/api/v1/audit?offset=-1",
+		"/api/v1/audit?offset=abc",
+		"/api/v1/audit?sort_by=nope",
+		"/api/v1/audit?sort_dir=up",
+	} {
 		if r := h.doJSON(t, http.MethodGet, bad, nil, nil, "", tok.Plaintext, nil); r.Code != http.StatusBadRequest {
 			t.Fatalf("GET %s = %d, want 400", bad, r.Code)
 		}
@@ -1391,5 +1464,182 @@ func TestCommittedOpenAPISpecUpToDate(t *testing.T) {
 	}
 	if string(committedTS) != tsRaw {
 		t.Fatalf("%s is out of date relative to registered M0 routes; run UPDATE_OPENAPI=1 go test ./internal/api -run TestCommittedOpenAPISpecUpToDate", tsPath)
+	}
+}
+
+func TestAuditMiddlewareCapturesAndRedactsAPIParams(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 12, 29, 11, 0, 0, 0, time.UTC))
+
+	aud, err := audit.Open(ctx, audit.Options{
+		DBPath:     filepath.Join(tmp, "audit.db"),
+		Durability: sqlite.DurabilityNormal,
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = aud.Close() }()
+
+	var lastBody []byte
+	echoHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		lastBody = buf.Bytes()
+		WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	routes := []Route{
+		{
+			Method:       http.MethodPost,
+			Pattern:      "/api/v1/flows/{id}/search",
+			ID:           "auditTestSearch",
+			ResourceKind: authz.ResourceMessage,
+			Audit:        AuditSync,
+			AuditAction:  "message.search",
+		},
+		{
+			Method:       http.MethodPost,
+			Pattern:      "/api/v1/me/password",
+			ID:           "auditTestPassword",
+			ResourceKind: authz.ResourceUser,
+			Audit:        AuditSync,
+			AuditAction:  "auth.password_change",
+		},
+		{
+			Method:       http.MethodPost,
+			Pattern:      "/api/v1/users",
+			ID:           "auditTestCreateUser",
+			ResourceKind: authz.ResourceUser,
+			Audit:        AuditSync,
+			AuditAction:  "user.create",
+		},
+		{
+			Method:       http.MethodPost,
+			Pattern:      "/api/v1/secrets",
+			ID:           "auditTestSecret",
+			ResourceKind: authz.ResourceConfig,
+			Audit:        AuditSync,
+			AuditAction:  "secret.put",
+		},
+		{
+			Method:       http.MethodPost,
+			Pattern:      "/api/v1/me/mfa/totp/confirm",
+			ID:           "auditTestTOTP",
+			ResourceKind: authz.ResourceUser,
+			Audit:        AuditSync,
+			AuditAction:  "auth.totp_enroll_confirm",
+		},
+	}
+
+	mux := http.NewServeMux()
+	deps := Dependencies{Audit: aud, Clock: clk}
+	for _, rt := range routes {
+		mux.Handle(rt.Method+" "+rt.Pattern, wrapAudit(rt, deps, nil, echoHandler))
+	}
+	handler := mux
+
+	sendJSON := func(target, body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s = %d (%s)", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 1. Search body + query params + FlowID + redacted payload/token/password query.
+	searchBody := `{"limit":50,"sort_by":"ts_ns","direction":"desc","preds":[{"field":"patient_id","op":"eq","values":[{"s":"MRN1"}]}],"payload":{"stage":"raw","contains":"PID"}}`
+	sendJSON("/api/v1/flows/fl-42/search?limit=25&status=ERROR&token=CANARY_Q_TOK&password=CANARY_Q_PW", searchBody)
+	if string(lastBody) != searchBody {
+		t.Fatalf("handler received altered search body: %q", string(lastBody))
+	}
+
+	// 2. Password change & user create redact password fields completely.
+	sendJSON("/api/v1/me/password", `{"current_password":"CANARY_CUR_PW","new_password":"CANARY_NEW_PW"}`)
+	sendJSON("/api/v1/users", `{"username":"alice","password":"CANARY_USR_PW","principal_type":"user"}`)
+
+	// 3. Secrets store keeps name/description, redacts value.
+	sendJSON("/api/v1/secrets", `{"name":"sftp_key","value":"CANARY_SEC_VAL","description":"Prod SFTP"}`)
+
+	// 4. TOTP confirm redacts code.
+	sendJSON("/api/v1/me/mfa/totp/confirm", `{"code":"123456"}`)
+
+	// 5. Large body (>64 KiB) sets params_truncated while delivering full body to handler.
+	largePad := strings.Repeat("a", 70<<10)
+	largeBody := `{"sort_by":"ts_ns","note":"` + largePad + `"}`
+	sendJSON("/api/v1/flows/fl-42/search", largeBody)
+	if len(lastBody) != len(largeBody) {
+		t.Fatalf("large body len = %d, want %d", len(lastBody), len(largeBody))
+	}
+
+	recs, err := aud.Query(ctx, audit.QueryFilter{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 6 {
+		t.Fatalf("audit record count = %d, want 6", len(recs))
+	}
+
+	for _, canary := range []string{"CANARY_Q_TOK", "CANARY_Q_PW", "CANARY_CUR_PW", "CANARY_NEW_PW", "CANARY_USR_PW", "CANARY_SEC_VAL", "123456"} {
+		for _, rec := range recs {
+			if strings.Contains(rec.DetailJSON, canary) {
+				t.Fatalf("audit record %d (%s) leaked sensitive canary %q: %s", rec.ID, rec.Action, canary, rec.DetailJSON)
+			}
+		}
+	}
+
+	decodeDetail := func(rec audit.Record) map[string]any {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal([]byte(rec.DetailJSON), &m); err != nil {
+			t.Fatalf("unmarshal detail_json: %v (%s)", err, rec.DetailJSON)
+		}
+		return m
+	}
+
+	// Verify search event details + FlowID/TargetID.
+	d0 := decodeDetail(recs[0])
+	if recs[0].FlowID != "fl-42" || recs[0].TargetID != "fl-42" {
+		t.Fatalf("search flow/target = (%q, %q), want (fl-42, fl-42)", recs[0].FlowID, recs[0].TargetID)
+	}
+	q0 := d0["query"].(map[string]any)
+	if q0["limit"] != "25" || q0["status"] != "ERROR" || q0["token"] != "[REDACTED]" || q0["password"] != "[REDACTED]" {
+		t.Fatalf("unexpected search query params: %+v", q0)
+	}
+	p0 := d0["params"].(map[string]any)
+	if p0["sort_by"] != "ts_ns" || p0["direction"] != "desc" || p0["payload"] != "[REDACTED]" {
+		t.Fatalf("unexpected search body params: %+v", p0)
+	}
+
+	// Verify password change & user create redactions.
+	p1 := decodeDetail(recs[1])["params"].(map[string]any)
+	if p1["current_password"] != "[REDACTED]" || p1["new_password"] != "[REDACTED]" {
+		t.Fatalf("unexpected password change params: %+v", p1)
+	}
+	p2 := decodeDetail(recs[2])["params"].(map[string]any)
+	if p2["username"] != "alice" || p2["password"] != "[REDACTED]" {
+		t.Fatalf("unexpected create user params: %+v", p2)
+	}
+
+	// Verify secret.put preserves name/description and redacts value.
+	p3 := decodeDetail(recs[3])["params"].(map[string]any)
+	if p3["name"] != "sftp_key" || p3["description"] != "Prod SFTP" || p3["value"] != "[REDACTED]" {
+		t.Fatalf("unexpected secret.put params: %+v", p3)
+	}
+
+	// Verify TOTP confirm redacts code.
+	p4 := decodeDetail(recs[4])["params"].(map[string]any)
+	if p4["code"] != "[REDACTED]" {
+		t.Fatalf("unexpected TOTP confirm params: %+v", p4)
+	}
+
+	// Verify large body sets params_truncated.
+	d5 := decodeDetail(recs[5])
+	if d5["params_truncated"] != true {
+		t.Fatalf("expected params_truncated=true for >64KiB body, got: %+v", d5)
 	}
 }

@@ -363,6 +363,33 @@ export class JcConnectionsView extends SignalWatcher(LitElement) {
       border-color: color-mix(in srgb, var(--jc-ok, #15803d) 45%, var(--jc-border));
       background: color-mix(in srgb, var(--jc-ok, #15803d) 10%, var(--jc-surface));
     }
+    .info-banner {
+      flex-shrink: 0;
+      padding: 10px 14px;
+      border: 1px solid var(--jc-border);
+      border-radius: var(--jc-radius-sm, 5px);
+      background: var(--jc-surface-2);
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--jc-text-muted);
+    }
+    .info-banner p {
+      margin: 0;
+    }
+    .info-banner p + p {
+      margin-block-start: 4px;
+    }
+    .info-banner strong {
+      color: var(--jc-text);
+    }
+    .info-banner code {
+      font-family: var(--jc-font-mono, monospace);
+      font-size: 12px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: var(--jc-surface);
+      border: 1px solid var(--jc-border);
+    }
     .detail-chips {
       display: flex;
       flex-wrap: wrap;
@@ -1020,6 +1047,14 @@ export class JcConnectionsView extends SignalWatcher(LitElement) {
     const currentId = this.currentUserId();
     return html`
       <div class="tab-body">
+        <div class="info-banner" role="note">
+          <p>
+            <strong>Flow Grants (Standing Runtime Permissions):</strong> Authorize a specific <strong>Flow</strong> (and its Lua scripts or connectors) to access a named <strong>Connection Profile</strong> with scoped capabilities (for example <code>read</code>, <code>write</code>, <code>send</code>, or <code>c_echo</code>). Once approved by a second user (<code>approved_by ≠ requested_by</code>), a grant remains active at runtime until explicitly revoked.
+          </p>
+          <p>
+            <strong>Not the same as Administration → Approvals:</strong> Flow Grants control <em>which external systems a running flow may reach</em>. One-time four-eyes sign-off tickets for administrative or operational API actions (configured under <code>security.four_eyes</code>) are managed under <strong>Administration → Approvals</strong>.
+          </p>
+        </div>
         <div class="toolbar">
           <div class="row">
             <jc-input
@@ -1537,7 +1572,7 @@ export class JcConnectionsView extends SignalWatcher(LitElement) {
     return html`
       <div class="page-head">
         <h1>${t("connections.title")}</h1>
-        <p class="subtitle">Reusable external endpoints and four-eyes flow access grants (no inline secrets).</p>
+        <p class="subtitle">Reusable external endpoints and standing runtime Flow → Connection access grants (no inline secrets).</p>
       </div>
 
       <div class="panel">

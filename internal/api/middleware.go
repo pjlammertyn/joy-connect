@@ -5,12 +5,14 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 	"time"
 
@@ -780,12 +782,205 @@ func wrapIdempotency(rt Route, deps Dependencies, next http.Handler) http.Handle
 	})
 }
 
+const (
+	maxAuditBodyBytes     = 64 << 10
+	maxAuditParamDepth    = 6
+	maxAuditParamKeys     = 32
+	maxAuditParamSlice    = 25
+	maxAuditParamStrRunes = 256
+)
+
+type restoredReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func isSensitiveAuditParamKey(key string, rt Route) bool {
+	lk := strings.ToLower(key)
+	for _, needle := range []string{
+		"password", "passwd", "passphrase", "secret", "token", "payload", "raw",
+		"content", "authorization", "cookie", "private_key", "privatekey",
+		"master_key", "api_key", "apikey", "access_key", "signing_key",
+		"credential", "csrf", "session_id", "recovery_code", "totp",
+		"dsn", "keytab", "pin_sha256", "cert_pem", "key_pem", "setup_token",
+	} {
+		if strings.Contains(lk, needle) {
+			return true
+		}
+	}
+	if lk == "value" && (rt.AuditAction == "secret.put" || strings.HasPrefix(rt.Pattern, "/api/v1/secrets")) {
+		return true
+	}
+	if lk == "code" && (strings.Contains(rt.AuditAction, "totp") || strings.HasPrefix(rt.Pattern, "/api/v1/me/mfa")) {
+		return true
+	}
+	if lk == "headers" && strings.HasPrefix(rt.Pattern, "/api/v1/connections") {
+		return true
+	}
+	if lk == "message" && strings.HasPrefix(rt.AuditAction, "debug.") {
+		return true
+	}
+	return false
+}
+
+func sanitizeAuditString(s string) string {
+	scrubbed := logging.ScrubText(s)
+	runes := []rune(scrubbed)
+	if len(runes) > maxAuditParamStrRunes {
+		return string(runes[:maxAuditParamStrRunes]) + "… [truncated]"
+	}
+	return scrubbed
+}
+
+func sanitizeAuditParamValue(v any, rt Route, depth int) any {
+	if depth >= maxAuditParamDepth {
+		return "[truncated]"
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		truncated := len(keys) > maxAuditParamKeys
+		if truncated {
+			keys = keys[:maxAuditParamKeys]
+		}
+		out := make(map[string]any, len(keys)+1)
+		for _, k := range keys {
+			if isSensitiveAuditParamKey(k, rt) {
+				out[k] = logging.RedactedValue
+				continue
+			}
+			out[k] = sanitizeAuditParamValue(tv[k], rt, depth+1)
+		}
+		if truncated {
+			out["_truncated_keys"] = len(tv) - maxAuditParamKeys
+		}
+		return out
+	case []any:
+		limit := len(tv)
+		truncated := limit > maxAuditParamSlice
+		if truncated {
+			limit = maxAuditParamSlice
+		}
+		out := make([]any, 0, limit+1)
+		for i := 0; i < limit; i++ {
+			out = append(out, sanitizeAuditParamValue(tv[i], rt, depth+1))
+		}
+		if truncated {
+			out = append(out, fmt.Sprintf("… [%d more items]", len(tv)-limit))
+		}
+		return out
+	case string:
+		return sanitizeAuditString(tv)
+	default:
+		return v
+	}
+}
+
+func extractAuditQueryParams(r *http.Request, rt Route) map[string]any {
+	q := r.URL.Query()
+	if len(q) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	truncated := len(keys) > maxAuditParamKeys
+	if truncated {
+		keys = keys[:maxAuditParamKeys]
+	}
+	out := make(map[string]any, len(keys)+1)
+	for _, k := range keys {
+		if isSensitiveAuditParamKey(k, rt) {
+			out[k] = logging.RedactedValue
+			continue
+		}
+		vals := q[k]
+		if len(vals) == 1 {
+			out[k] = sanitizeAuditString(vals[0])
+			continue
+		}
+		limit := len(vals)
+		if limit > maxAuditParamSlice {
+			limit = maxAuditParamSlice
+		}
+		cleanVals := make([]string, 0, limit)
+		for i := 0; i < limit; i++ {
+			cleanVals = append(cleanVals, sanitizeAuditString(vals[i]))
+		}
+		out[k] = cleanVals
+	}
+	if truncated {
+		out["_truncated_keys"] = len(q) - maxAuditParamKeys
+	}
+	return out
+}
+
+func peekAuditBodyParams(r *http.Request, rt Route) (any, bool) {
+	if r.Body == nil {
+		return nil, false
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodPatch {
+		return nil, false
+	}
+	if checkJSONContentType(r.Header.Get("Content-Type")) != nil {
+		return nil, false
+	}
+	origBody := r.Body
+	peeked, _ := io.ReadAll(io.LimitReader(origBody, maxAuditBodyBytes+1))
+	r.Body = restoredReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(peeked), origBody),
+		Closer: origBody,
+	}
+	if len(peeked) == 0 {
+		return nil, false
+	}
+	if len(peeked) > maxAuditBodyBytes {
+		return nil, true
+	}
+	dec := json.NewDecoder(bytes.NewReader(peeked))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, false
+	}
+	return sanitizeAuditParamValue(parsed, rt, 0), false
+}
+
+func extractAuditTargetAndFlow(r *http.Request, rt Route) (targetID, flowID string) {
+	if strings.HasPrefix(rt.Pattern, "/api/v1/flows/{id}") {
+		flowID = strings.TrimSpace(r.PathValue("id"))
+	}
+	if flowID == "" {
+		flowID = strings.TrimSpace(r.PathValue("flow_id"))
+	}
+	if flowID == "" {
+		flowID = strings.TrimSpace(r.URL.Query().Get("flow_id"))
+	}
+	for _, key := range []string{"mid", "name", "id"} {
+		if v := strings.TrimSpace(r.PathValue(key)); v != "" {
+			targetID = v
+			break
+		}
+	}
+	return targetID, flowID
+}
+
 func wrapAudit(rt Route, deps Dependencies, trusted []netip.Prefix, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rt.Audit == AuditNone || rt.Audit == AuditUnset || deps.Audit == nil {
 			next.ServeHTTP(w, r)
 			return
 		}
+
+		queryParams := extractAuditQueryParams(r, rt)
+		bodyParams, bodyTruncated := peekAuditBodyParams(r, rt)
+		targetID, flowID := extractAuditTargetAndFlow(r, rt)
 
 		buildEvent := func(status int) audit.Event {
 			ac, _ := AuthFromContext(r.Context())
@@ -811,6 +1006,19 @@ func wrapAudit(rt Route, deps Dependencies, trusted []netip.Prefix, next http.Ha
 			} else if status >= http.StatusBadRequest {
 				outcome = audit.OutcomeError
 			}
+			detail := map[string]any{
+				"method": r.Method,
+				"path":   r.URL.Path,
+				"status": status,
+			}
+			if len(queryParams) > 0 {
+				detail["query"] = queryParams
+			}
+			if bodyParams != nil {
+				detail["params"] = bodyParams
+			} else if bodyTruncated {
+				detail["params_truncated"] = true
+			}
 			return audit.Event{
 				ActorType:  actorType,
 				ActorID:    actorID,
@@ -819,9 +1027,11 @@ func wrapAudit(rt Route, deps Dependencies, trusted []netip.Prefix, next http.Ha
 				RequestID:  logging.RequestID(r.Context()),
 				Action:     action,
 				TargetType: targetType,
+				TargetID:   targetID,
+				FlowID:     flowID,
 				Outcome:    outcome,
 				Reason:     strings.TrimSpace(r.Header.Get("X-Access-Reason")),
-				Detail:     map[string]any{"method": r.Method, "path": r.URL.Path, "status": status},
+				Detail:     detail,
 			}
 		}
 

@@ -384,6 +384,14 @@ func TestWebAuthnRoutesAndStepUpEnforcement(t *testing.T) {
 	if waFinishRec.Code != http.StatusOK {
 		t.Fatalf("webauthn/login/finish = %d %s", waFinishRec.Code, waFinishRec.Body.String())
 	}
+
+	waEvents, err := aud.Query(ctx, audit.QueryFilter{Action: "auth.webauthn.login", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(waEvents) != 1 || waEvents[0].ActorID != u1.ID || waEvents[0].ActorName != "alice" || waEvents[0].Outcome != audit.OutcomeSuccess {
+		t.Fatalf("auth.webauthn.login events = %+v, want 1 success event for alice (%s)", waEvents, u1.ID)
+	}
 }
 
 func strconvFormat(v int64) string {

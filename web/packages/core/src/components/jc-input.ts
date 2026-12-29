@@ -59,7 +59,7 @@ export class JcInput extends LitElement {
     :host {
       display: block;
     }
-    :host([compact]) {
+    .compact-container {
       container-type: inline-size;
     }
     .ctrl {
@@ -141,17 +141,17 @@ export class JcInput extends LitElement {
       color: var(--jc-err);
     }
     @container (inline-size >= 300px) {
-      :host([compact]) .ctrl.has-label {
+      .compact-container .ctrl.has-label {
         grid-template-columns: minmax(110px, 165px) minmax(0, 1fr);
         align-items: center;
         column-gap: 10px;
         row-gap: 2px;
       }
-      :host([compact]) .ctrl.has-label label {
+      .compact-container .ctrl.has-label label {
         text-align: end;
       }
-      :host([compact]) .ctrl.has-label .hint,
-      :host([compact]) .ctrl.has-label .err {
+      .compact-container .ctrl.has-label .hint,
+      .compact-container .ctrl.has-label .err {
         grid-column: 2;
       }
     }
@@ -234,7 +234,7 @@ export class JcInput extends LitElement {
     if (this.hint) describedBy.push(this.hintID);
     if (this.error) describedBy.push(this.errID);
 
-    return html`<div class=${this.label ? "ctrl has-label" : "ctrl"}>
+    const inner = html`<div class=${this.label ? "ctrl has-label" : "ctrl"}>
       ${this.label ? html`<label for=${this.inputID}>${this.label}</label>` : nothing}
       ${this.hint ? html`<span id=${this.hintID} class="hint">${this.hint}</span>` : nothing}
       <div class="input-row">
@@ -273,6 +273,10 @@ export class JcInput extends LitElement {
       </div>
       ${this.error ? html`<span id=${this.errID} class="err">${this.error}</span>` : nothing}
     </div>`;
+
+    return this.compact && this.label
+      ? html`<div class="compact-container">${inner}</div>`
+      : inner;
   }
 }
 

@@ -6,11 +6,9 @@ import (
 	"context"
 	"net/http"
 	"reflect"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/pjlammertyn/joy-connect/internal/audit"
 	"github.com/pjlammertyn/joy-connect/internal/auth"
 	"github.com/pjlammertyn/joy-connect/internal/authz"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
@@ -160,29 +158,31 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			RateClass:    RateDefault,
 			Responses:    map[int]reflect.Type{http.StatusOK: reflect.TypeOf(SessionHistoryResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if deps.Audit == nil {
-					WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: []SessionHistoryEntry{}})
-					return
-				}
-				limit := 200
-				if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-					n, err := strconv.Atoi(raw)
-					if err != nil || n <= 0 || n > 500 {
-						WriteProblem(w, r, errs.New(errs.KindBadRequest, "invalid_limit", "limit must be between 1 and 500"))
-						return
-					}
-					limit = n
-				}
-				recs, err := deps.Audit.Query(r.Context(), audit.QueryFilter{
-					Actions:     sessionHistoryActions,
-					NewestFirst: true,
-					Limit:       limit,
-				})
+				filter, err := parseSessionHistoryFilter(r, 200, "")
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
 				}
-				WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: sessionHistoryFromAudit(recs)})
+				if deps.Audit == nil {
+					WriteJSON(w, http.StatusOK, SessionHistoryResponse{Items: []SessionHistoryEntry{}, Total: 0, Limit: filter.Limit, Offset: filter.Offset})
+					return
+				}
+				recs, err := deps.Audit.Query(r.Context(), filter)
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				total, err := deps.Audit.Count(r.Context(), filter)
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				WriteJSON(w, http.StatusOK, SessionHistoryResponse{
+					Items:  sessionHistoryFromAudit(recs),
+					Total:  total,
+					Limit:  filter.Limit,
+					Offset: filter.Offset,
+				})
 			}),
 		},
 		{

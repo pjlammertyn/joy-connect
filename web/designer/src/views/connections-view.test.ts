@@ -275,4 +275,23 @@ describe("jc-connections-view", () => {
 
     el.remove();
   });
+
+  it("shows explanatory banner distinguishing Flow Grants from Administration → Approvals", async () => {
+    const services = makeMockServices();
+    const el = document.createElement("jc-connections-view") as JcConnectionsView;
+    el.services = services as unknown as JcConnectionsView["services"];
+    document.body.appendChild(el);
+    await flushMicrotasks();
+    await el.updateComplete;
+
+    el.activeTab = "grants";
+    await el.updateComplete;
+
+    const banner = el.shadowRoot?.querySelector(".info-banner")?.textContent ?? "";
+    expect(banner).toContain("Flow Grants (Standing Runtime Permissions)");
+    expect(banner).toContain("revoked");
+    expect(banner).toContain("Administration → Approvals");
+
+    el.remove();
+  });
 });

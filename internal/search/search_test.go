@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1442,5 +1443,265 @@ func TestGetMessageDetailArchivedPlainAndEncrypted(t *testing.T) {
 		if strings.Contains(h.ErrorText, "JCEMSG02:") {
 			t.Fatalf("leaked raw JCEMSG02 ciphertext in Hit.ErrorText: %q", h.ErrorText)
 		}
+	}
+}
+
+func TestSearchGlobalSortAndCursorPagination(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "sort.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ls, err := livestore.New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := msglog.NewCatalog(db, clk, filepath.Join(tmp, "parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := msglog.NewParquetCodec()
+	flusher, err := msglog.NewFlusher(db, cat, codec, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searcher, err := NewSearcher(db, cat, codec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const flowID = "f-global-sort"
+	if _, err := cat.UpsertSchemaFields(ctx, flowID, []msglog.FieldDef{
+		{Name: "patient_id", Type: msglog.FieldString, Indexed: true, Active: true},
+		{Name: "seq_num", Type: msglog.FieldInt, Indexed: true, Active: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeMsg := func(mid int64, srcNode, status, mType, mrn string, seqNum int) {
+		clk.Advance(time.Second)
+		if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+			FlowID: flowID, MessageID: mid, SourceNodeID: srcNode, ReceivedAtNs: clk.Now().UnixNano(),
+			InboundType: "hl7v2", MessageType: mType, RawPayload: []byte("MSH|" + mrn), Preset: flows.PresetDevelopment,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+			FlowID: flowID, MessageID: mid, Preset: flows.PresetDevelopment,
+			Source: livestore.NodeOutcome{
+				NodeID: srcNode, NodeKind: "input", Status: status,
+				Metadata: map[string]string{"patient_id": mrn, "seq_num": strconv.Itoa(seqNum)},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Archive batch 1 (IDs 1..2) and batch 2 (IDs 3..4) in separate Parquet files.
+	writeMsg(1, "in_b", livestore.StatusSent, "ORU^R01", "MRN_D", 20)
+	writeMsg(2, "in_a", livestore.StatusError, "ADT^A08", "MRN_B", 5)
+	if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{Preset: flows.PresetDevelopment, ErrorHold: 0}); err != nil {
+		t.Fatal(err)
+	}
+	writeMsg(3, "in_c", livestore.StatusFiltered, "ADT^A01", "MRN_E", 100)
+	writeMsg(4, "in_a", livestore.StatusSent, "ORU^R01", "MRN_A", 2)
+	if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{Preset: flows.PresetDevelopment, ErrorHold: 0}); err != nil {
+		t.Fatal(err)
+	}
+	// Live messages (IDs 5..6).
+	writeMsg(5, "in_b", livestore.StatusError, "ADT^A04", "MRN_C", 11)
+	writeMsg(6, "in_c", livestore.StatusSent, "ADT^A01", "MRN_F", 1)
+
+	collectAllIDs := func(sortBy string, dir Dir, pageSize int) []int64 {
+		t.Helper()
+		var ids []int64
+		cursor := ""
+		for {
+			res, sErr := searcher.Search(ctx, Query{
+				FlowID: flowID, SortBy: sortBy, Direction: dir, Limit: pageSize,
+				Cursor: cursor, GroupByMessage: true, SkipCount: true,
+			})
+			if sErr != nil {
+				t.Fatalf("Search(sortBy=%s dir=%s cursor=%q): %v", sortBy, dir, cursor, sErr)
+			}
+			for _, h := range res.Rows {
+				ids = append(ids, h.MessageID)
+			}
+			if res.NextCursor == "" {
+				break
+			}
+			cursor = res.NextCursor
+		}
+		return ids
+	}
+
+	// 1. Unknown sort_by is rejected with KindValidation.
+	if _, err := searcher.Search(ctx, Query{FlowID: flowID, SortBy: "bogus"}); !errs.HasKind(err, errs.KindValidation) {
+		t.Fatalf("expected KindValidation for bogus sort_by, got %v", err)
+	}
+
+	// 2. message_id ASC paginates 1..6 seamlessly across archive -> live, and watermark early-stop limits opened files.
+	if got := collectAllIDs("message_id", DirAsc, 2); !reflect.DeepEqual(got, []int64{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("message_id ASC = %v, want [1 2 3 4 5 6]", got)
+	}
+	descPage, err := searcher.Search(ctx, Query{
+		FlowID: flowID, SortBy: "message_id", Direction: DirDesc, Limit: 1, GroupByMessage: true, SkipCount: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(descPage.Rows) != 1 || descPage.Rows[0].MessageID != 6 || descPage.Stats.FilesOpened != 0 {
+		t.Fatalf("message_id DESC watermark expected msg 6 with 0 files opened, got rows=%+v files=%d", descPage.Rows, descPage.Stats.FilesOpened)
+	}
+
+	// 3. String metadata sort across live + Parquet (patient_id ASC: A,B,C,D,E,F => 4,2,5,1,3,6).
+	if got := collectAllIDs("meta:patient_id", DirAsc, 2); !reflect.DeepEqual(got, []int64{4, 2, 5, 1, 3, 6}) {
+		t.Fatalf("meta:patient_id ASC = %v, want [4 2 5 1 3 6]", got)
+	}
+
+	// 4. Numeric metadata sort across live + Parquet (seq_num ASC: 1,2,5,11,20,100 => 6,4,2,5,1,3).
+	if got := collectAllIDs("meta:seq_num", DirAsc, 2); !reflect.DeepEqual(got, []int64{6, 4, 2, 5, 1, 3}) {
+		t.Fatalf("meta:seq_num ASC = %v, want [6 4 2 5 1 3]", got)
+	}
+
+	// 5. status, message_type, and connector sort globally across live + Parquet.
+	if got := collectAllIDs("status", DirAsc, 2); !reflect.DeepEqual(got, []int64{2, 5, 3, 1, 4, 6}) {
+		t.Fatalf("status ASC = %v, want [2 5 3 1 4 6]", got)
+	}
+	if got := collectAllIDs("message_type", DirAsc, 3); !reflect.DeepEqual(got, []int64{3, 6, 5, 2, 1, 4}) {
+		t.Fatalf("message_type ASC = %v, want [3 6 5 2 1 4]", got)
+	}
+	if got := collectAllIDs("connector", DirAsc, 2); !reflect.DeepEqual(got, []int64{2, 4, 1, 5, 3, 6}) {
+		t.Fatalf("connector ASC = %v, want [2 4 1 5 3 6]", got)
+	}
+}
+
+func TestSearchMultiRowGroupPruningAndTopKEarlyStop(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	dataDir := filepath.Join(tmp, "parquet")
+
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "rg.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cat, err := msglog.NewCatalog(db, clk, dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := msglog.NewParquetCodec()
+	searcher, err := NewSearcher(db, cat, codec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const flowID = "f-rg-prune"
+	schema, err := cat.UpsertSchemaFields(ctx, flowID, []msglog.FieldDef{
+		{Name: "patient_id", Type: msglog.FieldString, Indexed: true, Active: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write 300 messages (2 nodes each = 600 rows) across 3 row groups of 200 rows.
+	const totalMsgs = 300
+	rows := make([]msglog.Row, 0, totalMsgs*2)
+	baseTs := clk.Now().UnixNano()
+	for i := 0; i < totalMsgs; i++ {
+		mid := int64(i + 1)
+		ts := baseTs + int64(i)*10_000_000
+		mrn := fmt.Sprintf("MRN%04d", i)
+		rows = append(rows,
+			msglog.Row{
+				MessageID: mid, NodeSeq: 0, NodeID: "in", NodeKind: "input", NodeName: "In",
+				TsNs: ts, CompletedTsNs: ts + 1000, Status: "TRANSFORMED", ServerID: "s1",
+				Meta: map[string]msglog.Value{"patient_id": {Type: msglog.FieldString, S: mrn}},
+			},
+			msglog.Row{
+				MessageID: mid, NodeSeq: 1, NodeID: "out", NodeKind: "output", NodeName: "Out",
+				TsNs: ts, CompletedTsNs: ts + 2000, Status: "SENT", ServerID: "s1",
+				Meta: map[string]msglog.Value{"patient_id": {Type: msglog.FieldString, S: mrn}},
+			},
+		)
+	}
+	pend, err := codec.WriteFile(ctx, schema, rows, msglog.WriteOptions{
+		DataDir:      dataDir,
+		Clock:        clk,
+		RowGroupRows: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.RegisterFileAndDeleteLive(ctx, pend.Info, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := pend.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify each sort/direction reads ONLY 1 row group for top-25 with SkipCount: true.
+	for _, tc := range []struct {
+		sortBy  string
+		dir     Dir
+		firstID int64
+		lastID  int64
+	}{
+		{"message_id", DirAsc, 1, 25},
+		{"message_id", DirDesc, 300, 276},
+		{"ts_ns", DirAsc, 1, 25},
+		{"ts_ns", DirDesc, 300, 276},
+	} {
+		res, sErr := searcher.Search(ctx, Query{
+			FlowID: flowID, SortBy: tc.sortBy, Direction: tc.dir,
+			Limit: 25, GroupByMessage: true, SkipCount: true,
+		})
+		if sErr != nil {
+			t.Fatalf("%s/%s: %v", tc.sortBy, tc.dir, sErr)
+		}
+		if res.Stats.RowGroupsRead != 1 {
+			t.Fatalf("%s/%s: RowGroupsRead=%d, want 1", tc.sortBy, tc.dir, res.Stats.RowGroupsRead)
+		}
+		if len(res.Rows) != 50 {
+			t.Fatalf("%s/%s: got %d rows, want 50 (25 messages × 2 nodes)", tc.sortBy, tc.dir, len(res.Rows))
+		}
+		if res.Rows[0].MessageID != tc.firstID || res.Rows[len(res.Rows)-1].MessageID != tc.lastID {
+			t.Fatalf("%s/%s: range=[%d..%d], want [%d..%d]", tc.sortBy, tc.dir, res.Rows[0].MessageID, res.Rows[len(res.Rows)-1].MessageID, tc.firstID, tc.lastID)
+		}
+	}
+
+	// Cursor pagination across all 3 row groups produces every message 1..300 exactly once.
+	cursor := ""
+	var seen []int64
+	for {
+		res, sErr := searcher.Search(ctx, Query{
+			FlowID: flowID, SortBy: "message_id", Direction: DirAsc,
+			Limit: 40, Cursor: cursor, GroupByMessage: true, SkipCount: true,
+		})
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		var last int64
+		for _, h := range res.Rows {
+			if h.MessageID != last {
+				seen = append(seen, h.MessageID)
+				last = h.MessageID
+			}
+		}
+		if res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	if len(seen) != totalMsgs || seen[0] != 1 || seen[len(seen)-1] != totalMsgs {
+		t.Fatalf("cursor pagination across row groups: len=%d first=%d last=%d", len(seen), seen[0], seen[len(seen)-1])
 	}
 }

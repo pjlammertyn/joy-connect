@@ -5,12 +5,73 @@ import { SignalWatcher } from "@lit-labs/signals";
 import { LitElement, css, html, nothing } from "lit";
 import type {
   AdminSessionView,
+  Binding,
   Role,
   SessionHistoryEntry,
   SessionView,
   User,
 } from "../../api/generated.js";
+import {
+  DEFAULT_DATA_TABLE_PAGE_SIZE,
+  formatTableTimestamp,
+  loadDataTablePrefs,
+  type DataTableColumn,
+  type DataTableSortDir,
+} from "../../components/jc-data-table-helper.js";
 import { appServicesContext, type AppServices } from "../../context/app-context.js";
+
+const HISTORY_STORAGE_KEY = "jc:core:session-history-table:v1";
+
+interface HistoryTableRow extends Record<string, unknown> {
+  id: number;
+  ts_ns: string;
+  actor_name: string;
+  action: string;
+  action_label: string;
+  outcome: string;
+  ip: string;
+  user_agent_class: string;
+  detail: string;
+}
+
+const HISTORY_COLUMNS: readonly DataTableColumn<HistoryTableRow>[] = [
+  {
+    id: "ts_ns",
+    label: "Time",
+    defaultWidth: 175,
+    sortable: true,
+    render: (row) => formatTableTimestamp(row.ts_ns),
+    title: (row) => row.ts_ns || "—",
+  },
+  {
+    id: "actor_name",
+    label: "User",
+    defaultWidth: 150,
+    sortable: true,
+    render: (row) => html`<strong>${row.actor_name}</strong>`,
+  },
+  {
+    id: "action",
+    label: "Event",
+    defaultWidth: 190,
+    sortable: true,
+    render: (row) => row.action_label,
+    title: (row) => row.action,
+  },
+  {
+    id: "outcome",
+    label: "Outcome",
+    defaultWidth: 110,
+    sortable: true,
+    render: (row) => {
+      const tone = row.outcome === "success" ? "ok" : row.outcome === "denied" ? "warn" : "err";
+      return html`<jc-badge tone=${tone}>${row.outcome}</jc-badge>`;
+    },
+  },
+  { id: "ip", label: "IP", defaultWidth: 130, sortable: true },
+  { id: "user_agent_class", label: "Client", defaultWidth: 120, sortable: true },
+  { id: "detail", label: "Details", defaultWidth: 240, sortable: true },
+];
 
 type SecurityTab = "sessions" | "history" | "users";
 type ScopeMode = "all" | "mine";
@@ -62,18 +123,27 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
     sessionScope: { type: String, state: true },
     historyScope: { type: String, state: true },
     historyQuery: { type: String, state: true },
+    historyPage: { type: Number, state: true },
+    historyPageSize: { type: Number, state: true },
+    historyTotal: { type: Number, state: true },
+    historySortKey: { type: String, state: true },
+    historySortDir: { type: String, state: true },
     loading: { type: Boolean, state: true },
     mySessions: { attribute: false },
     allSessions: { attribute: false },
     history: { attribute: false },
     users: { attribute: false },
     roles: { attribute: false },
+    userBindings: { attribute: false },
     addUserOpen: { type: Boolean, state: true },
     newUsername: { type: String, state: true },
     newPassword: { type: String, state: true },
-    newRole: { type: String, state: true },
+    newRoles: { attribute: false },
     newMustChange: { type: Boolean, state: true },
     addUserError: { type: String, state: true },
+    editRolesUser: { attribute: false },
+    editRolesSelection: { attribute: false },
+    editRolesError: { type: String, state: true },
     busy: { type: Boolean, state: true },
     confirmState: { attribute: false },
   };
@@ -82,20 +152,31 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
   declare sessionScope: ScopeMode;
   declare historyScope: ScopeMode;
   declare historyQuery: string;
+  declare historyPage: number;
+  declare historyPageSize: number;
+  declare historyTotal: number;
+  declare historySortKey: string;
+  declare historySortDir: DataTableSortDir;
   declare loading: boolean;
   declare mySessions: SessionView[];
   declare allSessions: AdminSessionView[];
   declare history: SessionHistoryEntry[];
   declare users: User[];
   declare roles: Role[];
+  declare userBindings: Record<string, Binding[]>;
   declare addUserOpen: boolean;
   declare newUsername: string;
   declare newPassword: string;
-  declare newRole: string;
+  declare newRoles: string[];
   declare newMustChange: boolean;
   declare addUserError: string;
+  declare editRolesUser: User | null;
+  declare editRolesSelection: string[];
+  declare editRolesError: string;
   declare busy: boolean;
   declare confirmState: PendingConfirm | null;
+
+  private historySearchTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly svc = new ContextConsumer(this, {
     context: appServicesContext,
@@ -255,31 +336,93 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .history-search {
+      inline-size: 240px;
+      max-inline-size: 100%;
+    }
+    jc-data-table {
+      flex: 1 1 auto;
+      min-block-size: 200px;
+    }
     .btn-icon {
       margin-inline-end: 4px;
+    }
+    .role-list {
+      display: grid;
+      gap: 6px;
+      max-block-size: 220px;
+      overflow: auto;
+      padding: 8px;
+      border: 1px solid var(--jc-border);
+      border-radius: var(--jc-radius-sm, 4px);
+      background: var(--jc-surface);
+    }
+    .role-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .role-meta {
+      display: grid;
+      gap: 1px;
+    }
+    .role-desc {
+      font-size: 12px;
+      color: var(--jc-text-muted);
+    }
+    .role-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
     }
   `;
 
   constructor() {
     super();
+    const prefs = loadDataTablePrefs(
+      HISTORY_STORAGE_KEY,
+      HISTORY_COLUMNS,
+      "ts_ns",
+      "desc",
+      DEFAULT_DATA_TABLE_PAGE_SIZE,
+    );
     this.activeTab = "sessions";
     this.sessionScope = "all";
     this.historyScope = "all";
     this.historyQuery = "";
+    this.historyPage = 1;
+    this.historyPageSize = prefs.pageSize;
+    this.historyTotal = 0;
+    this.historySortKey = prefs.sortKey;
+    this.historySortDir = prefs.sortDir;
     this.loading = false;
     this.mySessions = [];
     this.allSessions = [];
     this.history = [];
     this.users = [];
     this.roles = [];
+    this.userBindings = {};
     this.addUserOpen = false;
     this.newUsername = "";
     this.newPassword = "";
-    this.newRole = "viewer";
+    this.newRoles = ["viewer"];
     this.newMustChange = false;
     this.addUserError = "";
+    this.editRolesUser = null;
+    this.editRolesSelection = [];
+    this.editRolesError = "";
     this.busy = false;
     this.confirmState = null;
+  }
+
+  disconnectedCallback() {
+    if (this.historySearchTimer) {
+      clearTimeout(this.historySearchTimer);
+      this.historySearchTimer = null;
+    }
+    super.disconnectedCallback();
   }
 
   private get services(): AppServices | undefined {
@@ -291,13 +434,15 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
   }
 
   private get canWriteUsers(): boolean {
-    const s = this.services;
-    return Boolean(s && s.app === "designer" && s.session.can("user:write"));
+    return Boolean(this.services?.session.can("user:write"));
+  }
+
+  private get canWriteRoles(): boolean {
+    return Boolean(this.services?.session.can("role:write"));
   }
 
   private get canRevokeAnySession(): boolean {
-    const s = this.services;
-    return Boolean(s && s.app === "designer" && s.session.can("session:revoke_any"));
+    return Boolean(this.services?.session.can("session:revoke_any"));
   }
 
   private get localAuthEnabled(): boolean {
@@ -332,20 +477,38 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
           this.mySessions = res.items ?? [];
         }
       } else if (this.activeTab === "history") {
-        if (this.canReadUsers && this.historyScope === "all") {
-          const res = await s.api.listSessionHistory(200);
-          this.history = res.items ?? [];
-        } else {
-          const res = await s.api.listMySessionHistory(100);
-          this.history = res.items ?? [];
-        }
+        const params = {
+          limit: this.historyPageSize,
+          offset: Math.max(0, (this.historyPage - 1) * this.historyPageSize),
+          sort_by: this.historySortKey,
+          sort_dir: this.historySortDir,
+          q: this.historyQuery.trim() || undefined,
+        };
+        const res =
+          this.canReadUsers && this.historyScope === "all"
+            ? await s.api.listSessionHistory(params)
+            : await s.api.listMySessionHistory(params);
+        const items = res.items ?? [];
+        this.history = items;
+        this.historyTotal = typeof res.total === "number" ? res.total : items.length;
       } else if (this.activeTab === "users" && this.canReadUsers) {
         const [usersRes, rolesRes] = await Promise.all([
           s.api.listUsers(),
           s.api.listRoles().catch(() => ({ items: [] })),
         ]);
-        this.users = usersRes.items ?? [];
+        const users = usersRes.items ?? [];
+        this.users = users;
         this.roles = rolesRes.items ?? [];
+        const bindingEntries = await Promise.all(
+          users.map(async (u) => {
+            if (typeof s.api.getUserBindings !== "function") {
+              return [u.id, [] as Binding[]] as const;
+            }
+            const res = await s.api.getUserBindings(u.id).catch(() => ({ items: [] as Binding[] }));
+            return [u.id, res.items ?? []] as const;
+          }),
+        );
+        this.userBindings = Object.fromEntries(bindingEntries);
       }
     } catch (err) {
       s.toasts.push(err instanceof Error ? err.message : "Failed to load security data", "err");
@@ -388,15 +551,62 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
     };
   }
 
+  private toggleRoleInList(list: string[], roleName: string, checked: boolean): string[] {
+    if (checked) {
+      return list.includes(roleName) ? list : [...list, roleName];
+    }
+    return list.filter((r) => r !== roleName);
+  }
+
   private openAddUserDialog() {
     this.newUsername = "";
     this.newPassword = "";
-    this.newRole = this.roles.some((r) => r.name === "viewer")
-      ? "viewer"
-      : this.roles[0]?.name ?? "";
+    this.newRoles = this.roles.some((r) => r.name === "viewer") ? ["viewer"] : [];
     this.newMustChange = false;
     this.addUserError = "";
     this.addUserOpen = true;
+  }
+
+  private openEditRolesDialog(u: User) {
+    const existing = this.userBindings[u.id] ?? [];
+    this.editRolesUser = u;
+    this.editRolesSelection = existing
+      .filter((b) => !b.scope_kind || b.scope_kind === "global")
+      .map((b) => b.role_name);
+    this.editRolesError = "";
+  }
+
+  private async submitEditRoles(e?: Event) {
+    e?.preventDefault();
+    const s = this.services;
+    const u = this.editRolesUser;
+    if (!s || !u) return;
+    this.busy = true;
+    this.editRolesError = "";
+    try {
+      const existing = this.userBindings[u.id] ?? [];
+      const preservedScoped = existing
+        .filter((b) => b.scope_kind && b.scope_kind !== "global")
+        .map((b) => ({
+          role_name: b.role_name,
+          scope_kind: b.scope_kind,
+          scope_value: b.scope_value,
+          flow_ids: b.flow_ids,
+        }));
+      const globalBindings = this.editRolesSelection.map((role_name) => ({
+        role_name,
+        scope_kind: "global",
+      }));
+      await s.api.putUserBindings(u.id, [...preservedScoped, ...globalBindings]);
+      this.editRolesUser = null;
+      this.editRolesSelection = [];
+      await this.refreshActiveTab();
+      s.toasts.push(`Updated roles for ${u.username}.`, "ok");
+    } catch (err) {
+      this.editRolesError = err instanceof Error ? err.message : "Failed to update roles.";
+    } finally {
+      this.busy = false;
+    }
   }
 
   private async submitAddUser(e?: Event) {
@@ -421,11 +631,12 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
         password: this.newPassword,
         must_change_password: this.newMustChange,
       });
-      if (this.newRole) {
+      if (this.newRoles.length > 0 && this.canWriteRoles) {
         try {
-          await s.api.putUserBindings(created.id, [
-            { role_name: this.newRole, scope_kind: "global" },
-          ]);
+          await s.api.putUserBindings(
+            created.id,
+            this.newRoles.map((role_name) => ({ role_name, scope_kind: "global" })),
+          );
         } catch (bindErr) {
           s.toasts.push(
             bindErr instanceof Error ? `User created, but role binding failed: ${bindErr.message}` : "User created, role binding failed.",
@@ -623,7 +834,7 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
                                 ${canRevoke
                                   ? html`<jc-button
                                       size="sm"
-                                      variant="ghost"
+                                      variant="secondary"
                                       @click=${() =>
                                         this.requestRevokeSession(
                                           sess.id,
@@ -648,23 +859,17 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
   }
 
   private renderHistoryTab() {
-    const q = this.historyQuery.trim().toLowerCase();
-    const filtered = q
-      ? this.history.filter((entry) => {
-          const hay = [
-            entry.actor_name,
-            entry.action,
-            ACTION_LABELS[entry.action] ?? "",
-            entry.outcome,
-            entry.ip ?? "",
-            entry.user_agent_class ?? "",
-            formatDetails(entry.detail),
-          ]
-            .join(" ")
-            .toLowerCase();
-          return hay.includes(q);
-        })
-      : this.history;
+    const rows: HistoryTableRow[] = this.history.map((ev) => ({
+      id: ev.id,
+      ts_ns: ev.timestamp || "",
+      actor_name: ev.actor_name || ev.actor_id || "-",
+      action: ev.action,
+      action_label: ACTION_LABELS[ev.action] ?? ev.action,
+      outcome: ev.outcome,
+      ip: ev.ip || "-",
+      user_agent_class: ev.user_agent_class || "-",
+      detail: formatDetails(ev.detail),
+    }));
 
     return html`
       <div class="tab-fill">
@@ -678,6 +883,7 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
                       class=${this.historyScope === "all" ? "seg-btn active" : "seg-btn"}
                       @click=${() => {
                         this.historyScope = "all";
+                        this.historyPage = 1;
                         void this.refreshActiveTab();
                       }}
                     >
@@ -688,6 +894,7 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
                       class=${this.historyScope === "mine" ? "seg-btn active" : "seg-btn"}
                       @click=${() => {
                         this.historyScope = "mine";
+                        this.historyPage = 1;
                         void this.refreshActiveTab();
                       }}
                     >
@@ -696,60 +903,68 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
                   </div>
                 `
               : nothing}
-            <jc-input
-              compact
-              type="search"
-              placeholder="Filter user, event, IP..."
-              .value=${this.historyQuery}
-              @jc-input=${(e: CustomEvent<{ value: string }>) => {
-                this.historyQuery = e.detail.value;
+            <form
+              @submit=${(e: SubmitEvent) => {
+                e.preventDefault();
+                if (this.historySearchTimer) {
+                  clearTimeout(this.historySearchTimer);
+                  this.historySearchTimer = null;
+                }
+                this.historyPage = 1;
+                void this.refreshActiveTab();
               }}
-            ></jc-input>
-            <span class="muted">${filtered.length} event${filtered.length === 1 ? "" : "s"}</span>
+            >
+              <jc-input
+                compact
+                class="history-search"
+                type="search"
+                placeholder="Filter user, event, IP..."
+                .value=${this.historyQuery}
+                @jc-input=${(e: CustomEvent<{ value: string }>) => {
+                  this.historyQuery = e.detail.value;
+                  if (this.historySearchTimer) clearTimeout(this.historySearchTimer);
+                  this.historySearchTimer = setTimeout(() => {
+                    this.historySearchTimer = null;
+                    this.historyPage = 1;
+                    void this.refreshActiveTab();
+                  }, 250);
+                }}
+              ></jc-input>
+            </form>
+            <span class="muted">${this.historyTotal} event${this.historyTotal === 1 ? "" : "s"}</span>
           </div>
           <jc-button size="sm" @click=${() => void this.refreshActiveTab()}>
             <jc-icon class="btn-icon" name="refresh" .size=${13}></jc-icon>Refresh
           </jc-button>
         </div>
 
-        <div class="table-scroll">
-          ${this.loading
-            ? html`<jc-skeleton .lines=${5}></jc-skeleton>`
-            : html`
-                <table class="sec-table">
-                  <thead>
-                    <tr>
-                      <th>Time</th>
-                      <th>User</th>
-                      <th>Event</th>
-                      <th>Outcome</th>
-                      <th>IP</th>
-                      <th>Client</th>
-                      <th>Details</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${filtered.length === 0
-                      ? html`<tr><td colspan="7" class="muted">No session history events found.</td></tr>`
-                      : filtered.map((ev) => {
-                          const tone =
-                            ev.outcome === "success" ? "ok" : ev.outcome === "denied" ? "warn" : "err";
-                          return html`
-                            <tr>
-                              <td>${formatDateTime(ev.timestamp)}</td>
-                              <td><strong>${ev.actor_name || ev.actor_id || "-"}</strong></td>
-                              <td>${ACTION_LABELS[ev.action] ?? ev.action}</td>
-                              <td><jc-badge tone=${tone}>${ev.outcome}</jc-badge></td>
-                              <td>${ev.ip || "-"}</td>
-                              <td>${ev.user_agent_class || "-"}</td>
-                              <td class="ua-cell" title=${formatDetails(ev.detail)}>${formatDetails(ev.detail)}</td>
-                            </tr>
-                          `;
-                        })}
-                  </tbody>
-                </table>
-              `}
-        </div>
+        <jc-data-table
+          caption="Session History"
+          storageKey=${HISTORY_STORAGE_KEY}
+          defaultSortKey="ts_ns"
+          defaultSortDir="desc"
+          rowKey="id"
+          .columns=${HISTORY_COLUMNS as DataTableColumn<Record<string, unknown>>[]}
+          .rows=${rows}
+          .total=${this.historyTotal}
+          .page=${this.historyPage}
+          .pageSize=${this.historyPageSize}
+          .sortKey=${this.historySortKey}
+          .sortDir=${this.historySortDir}
+          .loading=${this.loading}
+          emptyText="No session history events found."
+          @jc-sort-change=${(e: CustomEvent<{ sortKey: string; sortDir: DataTableSortDir }>) => {
+            this.historySortKey = e.detail.sortKey;
+            this.historySortDir = e.detail.sortDir;
+            this.historyPage = 1;
+            void this.refreshActiveTab();
+          }}
+          @jc-page-change=${(e: CustomEvent<{ page: number; pageSize: number }>) => {
+            this.historyPage = e.detail.page;
+            this.historyPageSize = e.detail.pageSize;
+            void this.refreshActiveTab();
+          }}
+        ></jc-data-table>
       </div>
     `;
   }
@@ -775,9 +990,7 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
           </div>
           ${!localOn
             ? html`<span class="muted">Accounts are managed externally; local user creation and removal are disabled.</span>`
-            : s?.app === "viewer"
-              ? html`<span class="muted">Read-only in Viewer. Add or remove users in Designer.</span>`
-              : nothing}
+            : nothing}
         </div>
 
         <div class="toolbar">
@@ -803,22 +1016,24 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
                     <tr>
                       <th>Username</th>
                       <th>Auth Source</th>
+                      <th>Roles</th>
                       <th>Status</th>
                       <th>MFA</th>
                       <th>Last Login</th>
                       <th>Created</th>
-                      ${this.canWriteUsers || this.canRevokeAnySession ? html`<th>Actions</th>` : nothing}
+                      ${this.canWriteUsers || this.canWriteRoles || this.canRevokeAnySession ? html`<th>Actions</th>` : nothing}
                     </tr>
                   </thead>
                   <tbody>
                     ${this.users.length === 0
                       ? html`<tr>
-                          <td colspan="7" class="muted">No users found.</td>
+                          <td colspan="8" class="muted">No users found.</td>
                         </tr>`
                       : this.users.map((u) => {
                           const isSelf = u.id === me?.principal_id;
                           const locked = isUserLocked(u);
                           const isLocal = u.auth_source === "local";
+                          const bindings = this.userBindings[u.id] ?? [];
                           return html`
                             <tr>
                               <td>
@@ -830,7 +1045,18 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
                                     : nothing}
                                 </div>
                               </td>
-                              <td><jc-badge tone="info">${u.auth_source}</jc-badge></td>
+                              <td><jc-badge tone="neutral">${u.auth_source}</jc-badge></td>
+                              <td>
+                                ${bindings.length === 0
+                                  ? html`<span class="muted">None</span>`
+                                  : html`<div class="role-badges">
+                                      ${bindings.map(
+                                        (b) => html`<jc-badge tone="info">
+                                          ${b.role_name}${b.scope_kind && b.scope_kind !== "global" ? ` (${b.scope_kind})` : ""}
+                                        </jc-badge>`,
+                                      )}
+                                    </div>`}
+                              </td>
                               <td>
                                 <div class="row">
                                   <jc-badge tone=${u.status === "disabled" ? "err" : "ok"}>${u.status}</jc-badge>
@@ -844,18 +1070,27 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
                               </td>
                               <td>${formatDateTime(u.last_login_at)}</td>
                               <td>${formatDateTime(u.created_at)}</td>
-                              ${this.canWriteUsers || this.canRevokeAnySession
+                              ${this.canWriteUsers || this.canWriteRoles || this.canRevokeAnySession
                                 ? html`<td>
                                     <div class="row">
+                                      ${localOn && this.canWriteRoles
+                                        ? html`<jc-button
+                                            size="sm"
+                                            variant="secondary"
+                                            @click=${() => this.openEditRolesDialog(u)}
+                                          >
+                                            Edit Roles
+                                          </jc-button>`
+                                        : nothing}
                                       ${this.canWriteUsers && locked
-                                        ? html`<jc-button size="sm" variant="ghost" @click=${() => void this.unlockUser(u)}>
+                                        ? html`<jc-button size="sm" variant="secondary" @click=${() => void this.unlockUser(u)}>
                                             Unlock
                                           </jc-button>`
                                         : nothing}
                                       ${this.canWriteUsers && !isSelf
                                         ? html`<jc-button
                                             size="sm"
-                                            variant="ghost"
+                                            variant="secondary"
                                             @click=${() => this.requestToggleUserStatus(u)}
                                           >
                                             ${u.status === "active" ? "Disable" : "Enable"}
@@ -864,7 +1099,7 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
                                       ${this.canRevokeAnySession
                                         ? html`<jc-button
                                             size="sm"
-                                            variant="ghost"
+                                            variant="secondary"
                                             @click=${() => this.requestRevokeUserSessions(u)}
                                           >
                                             Revoke Sessions
@@ -948,20 +1183,30 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
               this.addUserError = "";
             }}
           ></jc-input>
-          ${this.roles.length > 0
+          ${this.roles.length > 0 && this.canWriteRoles
             ? html`
                 <div class="select-ctrl">
-                  <label class="field-label" for="add-user-role">Initial Role (global)</label>
-                  <select
-                    id="add-user-role"
-                    .value=${this.newRole}
-                    @change=${(e: Event) => {
-                      this.newRole = (e.target as HTMLSelectElement).value;
-                    }}
-                  >
-                    <option value="">No role assigned</option>
-                    ${this.roles.map((r) => html`<option value=${r.name}>${r.name}</option>`)}
-                  </select>
+                  <span class="field-label">Roles (global)</span>
+                  <div class="role-list" role="group" aria-label="Roles for new user">
+                    ${this.roles.map(
+                      (r) => html`
+                        <label class="role-item">
+                          <input
+                            type="checkbox"
+                            .checked=${this.newRoles.includes(r.name)}
+                            @change=${(e: Event) => {
+                              const checked = (e.target as HTMLInputElement).checked;
+                              this.newRoles = this.toggleRoleInList(this.newRoles, r.name, checked);
+                            }}
+                          />
+                          <span class="role-meta">
+                            <strong>${r.name}</strong>
+                            ${r.description ? html`<span class="role-desc">${r.description}</span>` : nothing}
+                          </span>
+                        </label>
+                      `,
+                    )}
+                  </div>
                 </div>
               `
             : nothing}
@@ -985,6 +1230,59 @@ export class JcSecurityView extends SignalWatcher(LitElement) {
           }}
         >
           Create User
+        </jc-button>
+      </jc-dialog>
+
+      <jc-dialog
+        heading=${this.editRolesUser ? `Edit Roles — ${this.editRolesUser.username}` : "Edit Roles"}
+        ?open=${Boolean(this.editRolesUser)}
+        @jc-close=${() => {
+          this.editRolesUser = null;
+        }}
+      >
+        <form id="edit-roles-form" class="dlg-form" @submit=${(e: Event) => void this.submitEditRoles(e)}>
+          <div class="select-ctrl">
+            <span class="field-label">Roles (global)</span>
+            <div class="role-list" role="group" aria-label="Roles for user">
+              ${this.roles.length === 0
+                ? html`<span class="muted">No roles available.</span>`
+                : this.roles.map(
+                    (r) => html`
+                      <label class="role-item">
+                        <input
+                          type="checkbox"
+                          .checked=${this.editRolesSelection.includes(r.name)}
+                          @change=${(e: Event) => {
+                            const checked = (e.target as HTMLInputElement).checked;
+                            this.editRolesSelection = this.toggleRoleInList(
+                              this.editRolesSelection,
+                              r.name,
+                              checked,
+                            );
+                          }}
+                        />
+                        <span class="role-meta">
+                          <strong>${r.name}</strong>
+                          ${r.description ? html`<span class="role-desc">${r.description}</span>` : nothing}
+                        </span>
+                      </label>
+                    `,
+                  )}
+            </div>
+          </div>
+          ${this.editRolesError ? html`<div class="err-box" role="alert">${this.editRolesError}</div>` : nothing}
+        </form>
+        <jc-button slot="footer" @click=${() => (this.editRolesUser = null)}>Cancel</jc-button>
+        <jc-button
+          slot="footer"
+          variant="primary"
+          ?disabled=${this.busy}
+          @click=${() => {
+            const f = this.shadowRoot?.querySelector<HTMLFormElement>("#edit-roles-form");
+            f?.requestSubmit();
+          }}
+        >
+          Save Roles
         </jc-button>
       </jc-dialog>
 

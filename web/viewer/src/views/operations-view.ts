@@ -11,6 +11,14 @@ import {
   type StorageFileRecord,
 } from "../../../packages/core/src/index.js";
 
+export function formatBytes(bytes: number): string {
+  const n = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
 export class JcOperationsView extends SignalWatcher(LitElement) {
   @consume({ context: appServicesContext, subscribe: true })
   accessor services!: AppServices;
@@ -83,7 +91,7 @@ export class JcOperationsView extends SignalWatcher(LitElement) {
     return html`
       <div class="row">
         <h1>${s?.i18n.t("operations.title") ?? "Operations & Storage"} (Read-Only)</h1>
-        <jc-button size="sm" variant="ghost" ?loading=${this.loading} @click=${() => void this.refresh()}>
+        <jc-button size="sm" variant="secondary" ?loading=${this.loading} @click=${() => void this.refresh()}>
           Refresh
         </jc-button>
       </div>
@@ -144,14 +152,25 @@ export class JcOperationsView extends SignalWatcher(LitElement) {
           .columns=${[
             { key: "flow_id", header: "Flow" },
             { key: "path", header: "Path" },
-            { key: "row_count", header: "Rows" },
-            { key: "file_bytes", header: "Bytes" },
+            {
+              key: "rows",
+              header: "Rows",
+              render: (row: Record<string, unknown>) => Number(row.rows ?? 0).toLocaleString(),
+            },
+            {
+              key: "size_bytes",
+              header: "Bytes",
+              render: (row: Record<string, unknown>) => {
+                const bytes = Number(row.size_bytes ?? 0);
+                return html`<span title=${`${bytes.toLocaleString()} bytes`}>${formatBytes(bytes)}</span>`;
+              },
+            },
           ]}
           .rows=${this.files.map((f) => ({
             flow_id: f.flow_id,
             path: f.path,
-            row_count: f.row_count,
-            file_bytes: f.file_bytes,
+            rows: f.rows ?? 0,
+            size_bytes: f.size_bytes ?? 0,
           }))}
           emptyText="No Parquet archive files visible."
         ></jc-table>

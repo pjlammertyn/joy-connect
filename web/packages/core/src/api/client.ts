@@ -405,11 +405,26 @@ export class ApiClient {
     });
   }
 
-  queryAudit(params: { limit?: number; action?: string; flow_id?: string } = {}, signal?: AbortSignal): Promise<AuditListResponse> {
+  queryAudit(
+    params: {
+      limit?: number;
+      offset?: number;
+      sort_by?: string;
+      sort_dir?: "asc" | "desc";
+      action?: string;
+      flow_id?: string;
+      q?: string;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<AuditListResponse> {
     const qs = new URLSearchParams();
-    if (params.limit) qs.set("limit", String(params.limit));
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined && params.offset > 0) qs.set("offset", String(params.offset));
+    if (params.sort_by) qs.set("sort_by", params.sort_by);
+    if (params.sort_dir) qs.set("sort_dir", params.sort_dir);
     if (params.action) qs.set("action", params.action);
     if (params.flow_id) qs.set("flow_id", params.flow_id);
+    if (params.q) qs.set("q", params.q);
     const q = qs.toString();
     return this.request<AuditListResponse>(`/api/v1/audit${q ? `?${q}` : ""}`, { signal });
   }
@@ -491,8 +506,31 @@ export class ApiClient {
     });
   }
 
-  listMySessionHistory(limit = 100, signal?: AbortSignal): Promise<SessionHistoryResponse> {
-    return this.request<SessionHistoryResponse>(`/api/v1/me/session-history?limit=${encodeURIComponent(String(limit))}`, {
+  private buildSessionHistoryQuery(
+    input:
+      | number
+      | { limit?: number; offset?: number; sort_by?: string; sort_dir?: "asc" | "desc"; q?: string },
+    defaultLimit: number,
+  ): string {
+    const params = typeof input === "number" ? { limit: input } : input;
+    const qs = new URLSearchParams();
+    const lim = params.limit ?? defaultLimit;
+    qs.set("limit", String(lim));
+    if (params.offset !== undefined && params.offset > 0) qs.set("offset", String(params.offset));
+    if (params.sort_by) qs.set("sort_by", params.sort_by);
+    if (params.sort_dir) qs.set("sort_dir", params.sort_dir);
+    if (params.q) qs.set("q", params.q);
+    return qs.toString();
+  }
+
+  listMySessionHistory(
+    params:
+      | number
+      | { limit?: number; offset?: number; sort_by?: string; sort_dir?: "asc" | "desc"; q?: string } = 100,
+    signal?: AbortSignal,
+  ): Promise<SessionHistoryResponse> {
+    const q = this.buildSessionHistoryQuery(params, 100);
+    return this.request<SessionHistoryResponse>(`/api/v1/me/session-history?${q}`, {
       signal,
     });
   }
@@ -507,8 +545,14 @@ export class ApiClient {
     });
   }
 
-  listSessionHistory(limit = 200, signal?: AbortSignal): Promise<SessionHistoryResponse> {
-    return this.request<SessionHistoryResponse>(`/api/v1/sessions/history?limit=${encodeURIComponent(String(limit))}`, {
+  listSessionHistory(
+    params:
+      | number
+      | { limit?: number; offset?: number; sort_by?: string; sort_dir?: "asc" | "desc"; q?: string } = 200,
+    signal?: AbortSignal,
+  ): Promise<SessionHistoryResponse> {
+    const q = this.buildSessionHistoryQuery(params, 200);
+    return this.request<SessionHistoryResponse>(`/api/v1/sessions/history?${q}`, {
       signal,
     });
   }
@@ -543,6 +587,10 @@ export class ApiClient {
 
   listRoles(signal?: AbortSignal): Promise<RolesListResponse> {
     return this.request<RolesListResponse>("/api/v1/roles", { signal });
+  }
+
+  getUserBindings(id: string, signal?: AbortSignal): Promise<BindingsListResponse> {
+    return this.request<BindingsListResponse>(`/api/v1/users/${encodeURIComponent(id)}/bindings`, { signal });
   }
 
   putUserBindings(id: string, bindings: Array<Pick<Binding, "role_name" | "scope_kind" | "scope_value" | "flow_ids">>): Promise<BindingsListResponse> {
@@ -643,10 +691,15 @@ export class ApiClient {
     );
   }
 
-  reprocessFlowMessage(flowId: string, messageId: number): Promise<SubmitResult> {
+  reprocessFlowMessage(flowId: string, messageId: number, reason?: string): Promise<SubmitResult> {
+    const headers: Record<string, string> = {};
+    const trimmed = reason?.trim();
+    if (trimmed) {
+      headers["X-Access-Reason"] = trimmed;
+    }
     return this.request<SubmitResult>(
       `/api/v1/flows/${encodeURIComponent(flowId)}/messages/${encodeURIComponent(String(messageId))}/reprocess`,
-      { method: "POST" },
+      { method: "POST", headers },
     );
   }
 
@@ -1220,6 +1273,7 @@ export interface SearchQueryRequest {
   pred_logic?: "and" | "or";
   payload?: SearchPayloadPred;
   payloads?: SearchPayloadPred[];
+  sort_by?: string;
   direction?: "desc" | "asc";
   limit?: number;
   cursor?: string;
@@ -1286,11 +1340,12 @@ export interface StorageFileRecord {
   file_id: string;
   flow_id: string;
   path: string;
-  row_count: number;
-  file_bytes: number;
+  rows: number;
+  messages?: number;
+  size_bytes: number;
   min_ts: number;
   max_ts: number;
-  enc_key_id?: string;
+  enc_key_id?: number | string;
 }
 
 export interface StorageFlushRequest {

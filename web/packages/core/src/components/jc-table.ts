@@ -63,6 +63,9 @@ export class JcTable<T extends Record<string, unknown> = Record<string, unknown>
       border-block-end: 1px solid var(--jc-border);
       vertical-align: top;
     }
+    tbody td > svg {
+      display: block;
+    }
     tbody tr:hover {
       background: var(--jc-surface-2);
     }

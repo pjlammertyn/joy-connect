@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -521,6 +522,152 @@ func TestMsglogCoverageEdges(t *testing.T) {
 		t.Errorf("RecoverOrphans missing dir = (%d,%d,%d,%v)", a, b, c, err)
 	}
 	_ = db
+}
+
+func TestParquetRowGroupBoundsAndColumnarReaders(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	dataDir := t.TempDir()
+	codec := NewParquetCodec()
+
+	schema := Schema{
+		FlowID:  "flowCol",
+		Version: 1,
+		Fields: []FieldDef{
+			{Name: "mrn", Type: FieldString, Indexed: true, Active: true},
+			{Name: "score", Type: FieldInt, Indexed: true, Active: true},
+			{Name: "ratio", Type: FieldDouble, Indexed: false, Active: true},
+			{Name: "vip", Type: FieldBool, Indexed: false, Active: true},
+		},
+	}
+
+	const totalRows = 250
+	rows := make([]Row, totalRows)
+	baseTs := clk.Now().UnixNano()
+	for i := 0; i < totalRows; i++ {
+		mid := int64(i + 1)
+		meta := map[string]Value{
+			"mrn": {Type: FieldString, S: fmt.Sprintf("MRN%04d", i)},
+		}
+		if i%3 != 0 {
+			meta["score"] = Value{Type: FieldInt, I: int64(i * 10)}
+		}
+		if i%2 == 0 {
+			meta["ratio"] = Value{Type: FieldDouble, F: float64(i) * 0.25}
+			meta["vip"] = Value{Type: FieldBool, I: 1}
+		} else {
+			meta["vip"] = Value{Type: FieldBool, I: 0}
+		}
+		rows[i] = Row{
+			MessageID:     mid,
+			NodeSeq:       0,
+			NodeID:        "in",
+			NodeKind:      "input",
+			NodeName:      "Input",
+			TsNs:          baseTs + int64(i)*1_000_000,
+			CompletedTsNs: baseTs + int64(i)*1_000_000 + 500,
+			Status:        "SENT",
+			ServerID:      "srv1",
+			Meta:          meta,
+		}
+	}
+
+	pend, err := codec.WriteFile(ctx, schema, rows, WriteOptions{
+		DataDir:      dataDir,
+		Clock:        clk,
+		RowGroupRows: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pend.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	fh, err := codec.Open(pend.Info.AbsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+
+	rgs := fh.RowGroups()
+	if len(rgs) != 3 {
+		t.Fatalf("expected 3 row groups, got %d", len(rgs))
+	}
+	if !rgs[0].HasTsBounds || !rgs[0].HasMsgBounds || rgs[0].MinMessageID != 1 || rgs[0].MaxMessageID != 100 {
+		t.Fatalf("unexpected rg[0] bounds: %+v", rgs[0])
+	}
+	if !rgs[2].HasMsgBounds || rgs[2].MinMessageID != 201 || rgs[2].MaxMessageID != 250 {
+		t.Fatalf("unexpected rg[2] bounds: %+v", rgs[2])
+	}
+	if rgs[0].MinTs != baseTs || rgs[0].MaxTs != baseTs+99*1_000_000 {
+		t.Fatalf("unexpected rg[0] ts bounds: %+v", rgs[0])
+	}
+
+	cols := []string{"message_id", "ts_ns", "mrn", "score", "ratio", "vip"}
+	legacy, err := fh.ReadColumns(ctx, 0, cols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	colData, nRows, err := fh.ReadColumnar(ctx, 0, cols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nRows != len(legacy) {
+		t.Fatalf("nRows=%d want %d", nRows, len(legacy))
+	}
+	for i := 0; i < nRows; i++ {
+		if colData["message_id"].I[i] != legacy[i]["message_id"].I {
+			t.Fatalf("row %d message_id mismatch", i)
+		}
+		for _, fc := range []struct {
+			name string
+			ft   FieldType
+		}{
+			{"mrn", FieldString},
+			{"score", FieldInt},
+			{"ratio", FieldDouble},
+			{"vip", FieldBool},
+		} {
+			got := colData[fc.name].ValueAt(i, fc.ft)
+			want := ExportCellValue(legacy[i], fc.name, fc.ft)
+			if got != want {
+				t.Fatalf("row %d col %s mismatch: got=%+v want=%+v", i, fc.name, got, want)
+			}
+		}
+	}
+
+	// Sparse path (seek) + unsorted indices remapping.
+	sparseIdx := []int{50, 0, 99, 3}
+	sparse, err := fh.ReadColumnarAt(ctx, 0, cols, sparseIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, rIdx := range sparseIdx {
+		if sparse["message_id"].I[i] != legacy[rIdx]["message_id"].I {
+			t.Fatalf("sparse[%d] (row %d) message_id mismatch: got %d want %d", i, rIdx, sparse["message_id"].I[i], legacy[rIdx]["message_id"].I)
+		}
+		gotScore := sparse["score"].ValueAt(i, FieldInt)
+		wantScore := ExportCellValue(legacy[rIdx], "score", FieldInt)
+		if gotScore != wantScore {
+			t.Fatalf("sparse[%d] score mismatch: got %+v want %+v", i, gotScore, wantScore)
+		}
+	}
+
+	// Dense path (stream): > 12.5% of rows (25 of 100).
+	denseIdx := make([]int, 25)
+	for i := range denseIdx {
+		denseIdx[i] = i * 4
+	}
+	dense, err := fh.ReadColumnarAt(ctx, 0, cols, denseIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, rIdx := range denseIdx {
+		if dense["message_id"].I[i] != legacy[rIdx]["message_id"].I {
+			t.Fatalf("dense[%d] (row %d) message_id mismatch", i, rIdx)
+		}
+	}
 }
 
 func TestValueUnmarshalJSON(t *testing.T) {

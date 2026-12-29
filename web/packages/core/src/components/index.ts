@@ -13,6 +13,8 @@ export * from "./jc-dialog.js";
 export * from "./jc-tooltip.js";
 export * from "./jc-menu.js";
 export * from "./jc-table.js";
+export * from "./jc-data-table-helper.js";
+export * from "./jc-data-table.js";
 export * from "./jc-empty-state.js";
 export * from "./jc-splitter.js";
 export * from "./jc-toast.js";

@@ -29,8 +29,66 @@ test("SessionStore signals update permissions and auth state", async () => {
   expect(sess.isAuthenticated.get()).toBe(true);
   expect(sess.can("flow:write")).toBe(true);
   expect(sess.can("user:write")).toBe(false);
+  expect(sess.hasRole("admin")).toBe(false);
+  expect(sess.isAdmin.get()).toBe(false);
   sess.clear();
   expect(sess.isAuthenticated.get()).toBe(false);
+});
+
+test("SessionStore.hasRole and isAdmin require global admin binding", async () => {
+  const makeSession = (bindings: Array<{ id: string; principal_id: string; role_name: string; scope_kind: string }>) =>
+    new SessionStore(
+      new ApiClient({
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              principal_id: "u1",
+              username: "u1",
+              principal_type: "user",
+              auth_method: "session",
+              restricted: false,
+              permissions: ["audit:read", "flow:read"],
+              bindings,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      }),
+    );
+
+  // Global admin
+  const adminSess = makeSession([{ id: "b1", principal_id: "u1", role_name: "admin", scope_kind: "global" }]);
+  await adminSess.refreshMe();
+  expect(adminSess.hasRole("admin")).toBe(true);
+  expect(adminSess.isAdmin.get()).toBe(true);
+
+  // Empty scope_kind counts as global (matches backend hasAdminBinding)
+  const adminImplicitSess = makeSession([{ id: "b2", principal_id: "u1", role_name: "admin", scope_kind: "" }]);
+  await adminImplicitSess.refreshMe();
+  expect(adminImplicitSess.hasRole("admin")).toBe(true);
+
+  // Non-global scoped admin is NOT global admin
+  const scopedAdminSess = makeSession([{ id: "b3", principal_id: "u1", role_name: "admin", scope_kind: "group" }]);
+  await scopedAdminSess.refreshMe();
+  expect(scopedAdminSess.hasRole("admin")).toBe(false);
+  expect(scopedAdminSess.isAdmin.get()).toBe(false);
+
+  // Auditor (even with audit:read) is NOT admin
+  const auditorSess = makeSession([{ id: "b4", principal_id: "u1", role_name: "auditor", scope_kind: "global" }]);
+  await auditorSess.refreshMe();
+  expect(auditorSess.hasRole("admin")).toBe(false);
+  expect(auditorSess.hasRole("auditor")).toBe(true);
+  expect(auditorSess.isAdmin.get()).toBe(false);
+
+  // Viewer is NOT admin
+  const viewerSess = makeSession([{ id: "b5", principal_id: "u1", role_name: "viewer", scope_kind: "global" }]);
+  await viewerSess.refreshMe();
+  expect(viewerSess.hasRole("admin")).toBe(false);
+  expect(viewerSess.isAdmin.get()).toBe(false);
+
+  // Unauthenticated
+  viewerSess.clear();
+  expect(viewerSess.hasRole("admin")).toBe(false);
+  expect(viewerSess.isAdmin.get()).toBe(false);
 });
 
 test("FlowsStore reacts to SSE flow.deleted and resync events", () => {

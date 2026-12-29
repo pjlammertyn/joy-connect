@@ -12,13 +12,14 @@ import {
   type RouteMatch,
 } from "../../packages/core/src/index.js";
 
-const DESIGNER_NAV: NavItem[] = [
+export const DESIGNER_NAV: NavItem[] = [
   { id: "workspaces", path: "/workspaces", icon: "map", labelKey: "nav.workspaces" },
   { id: "flows", path: "/flows", icon: "flow", labelKey: "nav.flows" },
   { id: "libraries", path: "/libraries", icon: "library", labelKey: "nav.libraries", permission: "library:read" },
   { id: "connections", path: "/connections", icon: "connection", labelKey: "nav.connections", permission: "connection:read" },
   { id: "admin", path: "/admin", icon: "settings", labelKey: "nav.admin", permission: "user:read" },
-  { id: "security", path: "/security", icon: "shield", labelKey: "nav.security" },
+  { id: "audit", path: "/audit", icon: "audit", labelKey: "nav.audit", permission: "audit:read", role: "admin" },
+  { id: "security", path: "/security", icon: "shield", labelKey: "nav.security", role: "admin" },
 ];
 
 const PUBLIC_ROUTES = new Set(["login", "setup"]);
@@ -53,6 +54,15 @@ export class JcDesignerApp extends SignalWatcher(LitElement) {
       if (this.services.session.restricted.get() && to.route.id !== "account") {
         return "/account";
       }
+      return true;
+    };
+
+    const adminGuard = (to: RouteMatch): boolean | string => {
+      const auth = authGuard(to);
+      if (auth !== true) return auth;
+      if (!this.services.session.initialized.get()) return true;
+      if (!this.services.session.hasRole("admin")) return "/flows";
+      if (to.route.id === "audit" && !this.services.session.can("audit:read")) return "/flows";
       return true;
     };
 
@@ -101,10 +111,17 @@ export class JcDesignerApp extends SignalWatcher(LitElement) {
         load: () => import("./views/admin-view.js"),
       },
       {
+        id: "audit",
+        path: "/audit",
+        title: "Audit Trail",
+        guard: adminGuard,
+        load: () => import("./views/audit-view.js"),
+      },
+      {
         id: "security",
         path: "/security",
         title: "Security",
-        guard: authGuard,
+        guard: adminGuard,
         load: () => import("../../packages/core/src/views/auth/jc-security-view.js"),
       },
       {
@@ -171,6 +188,14 @@ export class JcDesignerApp extends SignalWatcher(LitElement) {
         await this.services.router.navigate("/account", true);
         return;
       }
+      if (
+        (cur?.route.id === "audit" &&
+          (!this.services.session.hasRole("admin") || !this.services.session.can("audit:read"))) ||
+        (cur?.route.id === "security" && !this.services.session.hasRole("admin"))
+      ) {
+        await this.services.router.navigate("/flows", true);
+        return;
+      }
       if (cur?.route.id === "flows") {
         void this.services.flows.list().catch(() => undefined);
       }
@@ -195,6 +220,9 @@ export class JcDesignerApp extends SignalWatcher(LitElement) {
       case "account":
         return html`<jc-account-view></jc-account-view>`;
       case "security":
+        if (!this.services.session.hasRole("admin")) {
+          return html`<jc-flow-list-view></jc-flow-list-view>`;
+        }
         return html`<jc-security-view></jc-security-view>`;
       case "flows":
         return html`<jc-flow-list-view></jc-flow-list-view>`;
@@ -208,6 +236,11 @@ export class JcDesignerApp extends SignalWatcher(LitElement) {
         return html`<jc-connections-view></jc-connections-view>`;
       case "admin":
         return html`<jc-admin-view></jc-admin-view>`;
+      case "audit":
+        if (!this.services.session.hasRole("admin") || !this.services.session.can("audit:read")) {
+          return html`<jc-flow-list-view></jc-flow-list-view>`;
+        }
+        return html`<jc-audit-view></jc-audit-view>`;
       case "gallery":
         return html`<jc-dev-gallery></jc-dev-gallery>`;
       default:

@@ -47,6 +47,11 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 	if q.Direction == "" {
 		q.Direction = DirDesc
 	}
+	sortBy, err := normalizeSortBy(q.SortBy)
+	if err != nil {
+		return nil, err
+	}
+	q.SortBy = sortBy
 	if q.Limit <= 0 {
 		q.Limit = 50
 	} else if q.Limit > 1000 {
@@ -135,7 +140,17 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 		if fErr != nil {
 			return nil, fErr
 		}
-		if q.Direction == DirDesc {
+		if q.SortBy == "message_id" {
+			if q.Direction == DirDesc {
+				slices.SortFunc(files, func(a, b msglog.FileInfo) int {
+					return cmp.Compare(b.MaxMessageID, a.MaxMessageID)
+				})
+			} else {
+				slices.SortFunc(files, func(a, b msglog.FileInfo) int {
+					return cmp.Compare(a.MinMessageID, b.MinMessageID)
+				})
+			}
+		} else if q.Direction == DirDesc {
 			slices.SortFunc(files, func(a, b msglog.FileInfo) int {
 				return cmp.Compare(b.MaxTs, a.MaxTs)
 			})
@@ -180,7 +195,7 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 				break
 			}
 
-			fileHits, trunc, err := s.scanParquetFile(ctx, fi, q, fieldDefs, tombstones, attachedIDs, wantPayloads, &res.Stats)
+			fileHits, trunc, err := s.scanParquetFile(ctx, fi, q, cp, hasCursor, fieldDefs, tombstones, attachedIDs, wantPayloads, &res.Stats)
 			if err != nil {
 				return nil, err
 			}
@@ -200,11 +215,6 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 
 	// 3. Deterministic global sort, cursor filtering, and limit slicing.
 	if q.GroupByMessage {
-		type msgBucket struct {
-			msgID int64
-			tsNs  int64
-			hits  []Hit
-		}
 		bucketMap := make(map[int64]*msgBucket)
 		for _, h := range allHits {
 			b := bucketMap[h.MessageID]
@@ -225,22 +235,24 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 					strings.Compare(a.NodeID, b.NodeID),
 				)
 			})
+			populateBucketSummary(b)
 			buckets = append(buckets, b)
 		}
 		if !q.SkipCount {
 			res.TotalMessages = len(buckets)
 		}
 		slices.SortFunc(buckets, func(a, b *msgBucket) int {
-			d := cmp.Or(cmp.Compare(a.tsNs, b.tsNs), cmp.Compare(a.msgID, b.msgID))
+			d := compareSortKey(q.SortBy, bucketSortKey(q.SortBy, a, fieldDefs), bucketSortKey(q.SortBy, b, fieldDefs))
 			if q.Direction == DirDesc {
 				return -d
 			}
 			return d
 		})
 		if hasCursor {
+			ck := cursorSortKey(q.SortBy, cp)
 			filtered := buckets[:0]
 			for _, b := range buckets {
-				d := cmp.Or(cmp.Compare(b.tsNs, cp.TsNs), cmp.Compare(b.msgID, cp.MessageID))
+				d := compareSortKey(q.SortBy, bucketSortKey(q.SortBy, b, fieldDefs), ck)
 				if (q.Direction == DirDesc && d < 0) || (q.Direction == DirAsc && d > 0) {
 					filtered = append(filtered, b)
 				}
@@ -249,7 +261,7 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 		}
 		if len(buckets) > q.Limit {
 			last := buckets[q.Limit-1]
-			res.NextCursor = encodeCursor(Hit{TsNs: last.tsNs, MessageID: last.msgID, NodeSeq: 0})
+			res.NextCursor = encodeSortCursor(sortKeyToCursor(q.SortBy, bucketSortKey(q.SortBy, last, fieldDefs)))
 			buckets = buckets[:q.Limit]
 		}
 		var groupedRows []Hit
@@ -263,7 +275,7 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 	}
 
 	slices.SortFunc(allHits, func(a, b Hit) int {
-		d := compareHit(a, b)
+		d := compareSortKey(q.SortBy, hitSortKey(q.SortBy, a, fieldDefs), hitSortKey(q.SortBy, b, fieldDefs))
 		if q.Direction == DirDesc {
 			return -d
 		}
@@ -271,9 +283,10 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 	})
 
 	if hasCursor {
+		ck := cursorSortKey(q.SortBy, cp)
 		filtered := allHits[:0]
 		for _, h := range allHits {
-			d := cmp.Or(cmp.Compare(h.TsNs, cp.TsNs), cmp.Compare(h.MessageID, cp.MessageID), cmp.Compare(h.NodeSeq, cp.NodeSeq))
+			d := compareSortKey(q.SortBy, hitSortKey(q.SortBy, h, fieldDefs), ck)
 			if (q.Direction == DirDesc && d < 0) || (q.Direction == DirAsc && d > 0) {
 				filtered = append(filtered, h)
 			}
@@ -283,7 +296,8 @@ func (s *Searcher) Search(ctx context.Context, q Query) (*Result, error) {
 
 	if len(allHits) > q.Limit {
 		res.Rows = allHits[:q.Limit]
-		res.NextCursor = encodeCursor(res.Rows[len(res.Rows)-1])
+		last := res.Rows[len(res.Rows)-1]
+		res.NextCursor = encodeSortCursor(sortKeyToCursor(q.SortBy, hitSortKey(q.SortBy, last, fieldDefs)))
 	} else {
 		res.Rows = allHits
 	}
@@ -344,7 +358,7 @@ func (s *Searcher) Get(ctx context.Context, flowID string, messageID int64, proj
 				MinMessageID: &messageID,
 				MaxMessageID: &messageID,
 				Project:      project,
-			}, fieldDefs, tombstones, nil, wantStages, stats)
+			}, cursorPos{}, false, fieldDefs, tombstones, nil, wantStages, stats)
 			if err != nil {
 				return nil, err
 			}
@@ -411,7 +425,7 @@ func (s *Searcher) GetMessageDetail(ctx context.Context, flowID string, messageI
 		if messageID < fi.MinMessageID || messageID > fi.MaxMessageID {
 			continue
 		}
-		fileHits, _, err := s.scanParquetFile(ctx, fi, q, fieldDefs, tombstones, nil, wantStages, stats)
+		fileHits, _, err := s.scanParquetFile(ctx, fi, q, cursorPos{}, false, fieldDefs, tombstones, nil, wantStages, stats)
 		if err != nil {
 			return nil, err
 		}
@@ -531,38 +545,57 @@ func (s *Searcher) loadArchivedMessageExtras(ctx context.Context, fi msglog.File
 	defer fh.Close()
 
 	sc := fh.Schema()
-	cols := []string{"message_id", "node_id"}
 	hasMaps := sc.HasColumns["maps_json"]
 	hasErr := sc.HasColumns["error_trace"]
 	if !hasMaps && !hasErr {
 		return nil, nil
 	}
+	extraCols := []string{"node_id"}
 	if hasMaps {
-		cols = append(cols, "maps_json")
+		extraCols = append(extraCols, "maps_json")
 	}
 	if hasErr {
-		cols = append(cols, "error_trace")
+		extraCols = append(extraCols, "error_trace")
 	}
 
 	out := make(map[string]archivedNodeExtras)
 	for _, rg := range fh.RowGroups() {
-		cells, err := fh.ReadColumns(ctx, rg.Index, cols)
+		if rg.HasMsgBounds && (messageID < rg.MinMessageID || messageID > rg.MaxMessageID) {
+			continue
+		}
+		idCols, nRows, err := fh.ReadColumnar(ctx, rg.Index, []string{"message_id"})
 		if err != nil {
 			return nil, err
 		}
-		for _, row := range cells {
-			mid := msglog.ExportCellValue(row, "message_id", msglog.FieldInt).I
-			if mid != messageID {
-				continue
+		midCol := idCols["message_id"]
+		if midCol == nil {
+			continue
+		}
+		var matchIdx []int
+		for rIdx := 0; rIdx < nRows; rIdx++ {
+			if (!midCol.HasNull || !midCol.Null[rIdx]) && midCol.I[rIdx] == messageID {
+				matchIdx = append(matchIdx, rIdx)
 			}
-			nid := msglog.ExportCellValue(row, "node_id", msglog.FieldString).S
+		}
+		if len(matchIdx) == 0 {
+			continue
+		}
+		cols, err := fh.ReadColumnarAt(ctx, rg.Index, extraCols, matchIdx)
+		if err != nil {
+			return nil, err
+		}
+		nidCol := cols["node_id"]
+		errCol := cols["error_trace"]
+		mapsCol := cols["maps_json"]
+		for i := range matchIdx {
+			nid := nidCol.ValueAt(i, msglog.FieldString).S
 			var ex archivedNodeExtras
-			if hasErr {
-				ev := msglog.ExportCellValue(row, "error_trace", msglog.FieldString)
+			if hasErr && errCol != nil {
+				ev := errCol.ValueAt(i, msglog.FieldString)
 				if !ev.Null {
 					if strings.HasPrefix(ev.S, "JCEMSG02:") {
 						if s.kr != nil {
-							dec, dErr := msglog.DecryptTextColumn(s.kr, flowID, fi.FileID, "error_trace", mid, nid, ev.S)
+							dec, dErr := msglog.DecryptTextColumn(s.kr, flowID, fi.FileID, "error_trace", messageID, nid, ev.S)
 							if dErr != nil {
 								return nil, dErr
 							}
@@ -575,12 +608,12 @@ func (s *Searcher) loadArchivedMessageExtras(ctx context.Context, fi msglog.File
 					}
 				}
 			}
-			if hasMaps {
-				mv := msglog.ExportCellValue(row, "maps_json", msglog.FieldString)
+			if hasMaps && mapsCol != nil {
+				mv := mapsCol.ValueAt(i, msglog.FieldString)
 				if !mv.Null {
 					if strings.HasPrefix(mv.S, "JCEMSG02:") {
 						if s.kr != nil {
-							dec, dErr := msglog.DecryptTextColumn(s.kr, flowID, fi.FileID, "maps_json", mid, nid, mv.S)
+							dec, dErr := msglog.DecryptTextColumn(s.kr, flowID, fi.FileID, "maps_json", messageID, nid, mv.S)
 							if dErr != nil {
 								return nil, dErr
 							}
@@ -686,9 +719,225 @@ func (s *Searcher) queryLive(
 	return hits, err
 }
 
+type msgBucket struct {
+	msgID       int64
+	tsNs        int64
+	status      string
+	messageType string
+	connector   string
+	meta        map[string]msglog.Value
+	hits        []Hit
+}
+
+type sortKeyVal struct {
+	isNum   bool
+	num     float64
+	str     string
+	tsNs    int64
+	msgID   int64
+	nodeSeq int32
+}
+
+func populateBucketSummary(b *msgBucket) {
+	if len(b.hits) == 0 {
+		return
+	}
+	srcIdx := 0
+	for i, h := range b.hits {
+		if strings.EqualFold(h.NodeKind, "input") || strings.EqualFold(h.NodeKind, "source") {
+			srcIdx = i
+			break
+		}
+	}
+	src := b.hits[srcIdx]
+	if src.NodeName != "" {
+		b.connector = src.NodeName
+	} else {
+		b.connector = src.NodeID
+	}
+	b.messageType = src.MessageType
+	b.meta = make(map[string]msglog.Value, len(src.Meta))
+	for k, v := range src.Meta {
+		b.meta[k] = v
+	}
+	for _, h := range b.hits {
+		b.status = higherMessageStatus(b.status, h.Status)
+		if b.messageType == "" && h.MessageType != "" {
+			b.messageType = h.MessageType
+		}
+		for k, v := range h.Meta {
+			if _, ok := b.meta[k]; !ok {
+				b.meta[k] = v
+			}
+		}
+	}
+}
+
+func valueToSortKey(v msglog.Value, fd msglog.FieldDef, ok bool) (bool, float64, string) {
+	if !ok || v.Null {
+		return false, 0, ""
+	}
+	switch fd.Type {
+	case msglog.FieldInt, msglog.FieldTimestamp:
+		return true, float64(v.I), ""
+	case msglog.FieldDouble:
+		return true, v.F, ""
+	}
+	switch v.Type {
+	case msglog.FieldInt, msglog.FieldTimestamp:
+		return true, float64(v.I), ""
+	case msglog.FieldDouble:
+		return true, v.F, ""
+	default:
+		return false, 0, msglog.FormatValueString(v)
+	}
+}
+
+func bucketSortKey(sortBy string, b *msgBucket, defs map[string]msglog.FieldDef) sortKeyVal {
+	sk := sortKeyVal{tsNs: b.tsNs, msgID: b.msgID, nodeSeq: 0}
+	switch sortBy {
+	case "connector":
+		sk.str = b.connector
+	case "message_type":
+		sk.str = b.messageType
+	case "status":
+		sk.str = b.status
+	default:
+		if strings.HasPrefix(sortBy, "meta:") {
+			key := strings.TrimPrefix(sortBy, "meta:")
+			v, ok := b.meta[key]
+			sk.isNum, sk.num, sk.str = valueToSortKey(v, defs[key], ok)
+		}
+	}
+	return sk
+}
+
+func hitSortKey(sortBy string, h Hit, defs map[string]msglog.FieldDef) sortKeyVal {
+	sk := sortKeyVal{tsNs: h.TsNs, msgID: h.MessageID, nodeSeq: h.NodeSeq}
+	switch sortBy {
+	case "connector":
+		if h.NodeName != "" {
+			sk.str = h.NodeName
+		} else {
+			sk.str = h.NodeID
+		}
+	case "message_type":
+		sk.str = h.MessageType
+	case "status":
+		sk.str = h.Status
+	default:
+		if strings.HasPrefix(sortBy, "meta:") {
+			key := strings.TrimPrefix(sortBy, "meta:")
+			v, ok := h.Meta[key]
+			sk.isNum, sk.num, sk.str = valueToSortKey(v, defs[key], ok)
+		}
+	}
+	return sk
+}
+
+func cursorSortKey(sortBy string, cp cursorPos) sortKeyVal {
+	sk := sortKeyVal{tsNs: cp.TsNs, msgID: cp.MessageID, nodeSeq: cp.NodeSeq, str: cp.SortStr}
+	if cp.SortNum != nil {
+		sk.isNum = true
+		sk.num = *cp.SortNum
+	}
+	_ = sortBy
+	return sk
+}
+
+func sortKeyToCursor(sortBy string, sk sortKeyVal) cursorPos {
+	cp := cursorPos{
+		TsNs:      sk.tsNs,
+		MessageID: sk.msgID,
+		NodeSeq:   sk.nodeSeq,
+	}
+	if sortBy != "" && sortBy != "ts_ns" && sortBy != "message_id" {
+		cp.SortBy = sortBy
+		if sk.isNum {
+			n := sk.num
+			cp.SortNum = &n
+		} else {
+			cp.SortStr = sk.str
+		}
+	}
+	return cp
+}
+
+func compareSortKey(sortBy string, a, b sortKeyVal) int {
+	switch sortBy {
+	case "", "ts_ns":
+		return cmp.Or(cmp.Compare(a.tsNs, b.tsNs), cmp.Compare(a.msgID, b.msgID), cmp.Compare(a.nodeSeq, b.nodeSeq))
+	case "message_id":
+		return cmp.Or(cmp.Compare(a.msgID, b.msgID), cmp.Compare(a.nodeSeq, b.nodeSeq))
+	default:
+		if a.isNum || b.isNum {
+			if a.isNum != b.isNum {
+				if !a.isNum {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(a.num, b.num); c != 0 {
+				return c
+			}
+		} else {
+			if c := strings.Compare(strings.ToLower(a.str), strings.ToLower(b.str)); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.str, b.str); c != 0 {
+				return c
+			}
+		}
+		return cmp.Or(cmp.Compare(a.msgID, b.msgID), cmp.Compare(a.nodeSeq, b.nodeSeq))
+	}
+}
+
 func hasReachedWatermark(hits []Hit, fi msglog.FileInfo, q Query, cp cursorPos, hasCursor bool) bool {
+	if q.SortBy != "" && q.SortBy != "ts_ns" && q.SortBy != "message_id" {
+		return false
+	}
 	target := q.Limit + 1
 	if target <= 0 {
+		return false
+	}
+	if q.SortBy == "message_id" {
+		if q.GroupByMessage {
+			seen := make(map[int64]struct{})
+			ahead := 0
+			for _, h := range hits {
+				if _, dup := seen[h.MessageID]; dup {
+					continue
+				}
+				seen[h.MessageID] = struct{}{}
+				if hasCursor {
+					if (q.Direction == DirDesc && h.MessageID >= cp.MessageID) || (q.Direction == DirAsc && h.MessageID <= cp.MessageID) {
+						continue
+					}
+				}
+				if (q.Direction == DirDesc && h.MessageID > fi.MaxMessageID) || (q.Direction == DirAsc && h.MessageID < fi.MinMessageID) {
+					ahead++
+					if ahead >= target {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		ahead := 0
+		for _, h := range hits {
+			if hasCursor {
+				d := cmp.Or(cmp.Compare(h.MessageID, cp.MessageID), cmp.Compare(h.NodeSeq, cp.NodeSeq))
+				if (q.Direction == DirDesc && d >= 0) || (q.Direction == DirAsc && d <= 0) {
+					continue
+				}
+			}
+			if (q.Direction == DirDesc && h.MessageID > fi.MaxMessageID) || (q.Direction == DirAsc && h.MessageID < fi.MinMessageID) {
+				ahead++
+				if ahead >= target {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	if q.GroupByMessage {
@@ -965,8 +1214,25 @@ func (s *Searcher) queryLiveWithBudget(
 		sqlStr += ` AND m.received_at_ns < ?`
 		args = append(args, q.To)
 	}
-	if hasCursor {
-		if q.GroupByMessage {
+	canPushOrder := q.SortBy == "" || q.SortBy == "ts_ns" || q.SortBy == "message_id"
+	if hasCursor && canPushOrder {
+		if q.SortBy == "message_id" {
+			if q.GroupByMessage {
+				if q.Direction == DirAsc {
+					sqlStr += ` AND m.message_id > ?`
+				} else {
+					sqlStr += ` AND m.message_id < ?`
+				}
+				args = append(args, cp.MessageID)
+			} else {
+				if q.Direction == DirAsc {
+					sqlStr += ` AND (m.message_id > ? OR (m.message_id = ? AND n.node_seq > ?))`
+				} else {
+					sqlStr += ` AND (m.message_id < ? OR (m.message_id = ? AND n.node_seq < ?))`
+				}
+				args = append(args, cp.MessageID, cp.MessageID, cp.NodeSeq)
+			}
+		} else if q.GroupByMessage {
 			if q.Direction == DirAsc {
 				sqlStr += ` AND (m.received_at_ns > ? OR (m.received_at_ns = ? AND m.message_id > ?))`
 			} else {
@@ -1026,7 +1292,13 @@ func (s *Searcher) queryLiveWithBudget(
 		sqlStr += metaClause
 		args = append(args, metaArgs...)
 	}
-	if q.Direction == DirAsc {
+	if q.SortBy == "message_id" {
+		if q.Direction == DirAsc {
+			sqlStr += ` ORDER BY m.message_id ASC, n.node_seq ASC`
+		} else {
+			sqlStr += ` ORDER BY m.message_id DESC, n.node_seq ASC`
+		}
+	} else if q.Direction == DirAsc {
 		sqlStr += ` ORDER BY m.received_at_ns ASC, m.message_id ASC, n.node_seq ASC`
 	} else {
 		sqlStr += ` ORDER BY m.received_at_ns DESC, m.message_id DESC, n.node_seq ASC`
@@ -1052,7 +1324,7 @@ func (s *Searcher) queryLiveWithBudget(
 	payloadPreds := effectivePayloadPreds(q)
 	needStages := len(payloadPreds) > 0 || len(wantStages) > 0
 	earlyStopTarget := 0
-	if q.SkipCount && q.Limit > 0 {
+	if canPushOrder && q.SkipCount && q.Limit > 0 {
 		earlyStopTarget = q.Limit + 1
 	}
 	chunkMsgTarget := 200
@@ -1606,10 +1878,24 @@ func pruneFile(fi msglog.FileInfo, q Query, defs map[string]msglog.FieldDef, kr 
 	return ""
 }
 
+func (s *Searcher) decryptErrorTrace(flowID, fileID string, mid int64, nid, raw string) string {
+	if !strings.HasPrefix(raw, "JCEMSG02:") {
+		return raw
+	}
+	if s.kr != nil {
+		if dec, dErr := msglog.DecryptTextColumn(s.kr, flowID, fileID, "error_trace", mid, nid, raw); dErr == nil {
+			return dec
+		}
+	}
+	return "encrypted error trace unavailable"
+}
+
 func (s *Searcher) scanParquetFile(
 	ctx context.Context,
 	fi msglog.FileInfo,
 	q Query,
+	cp cursorPos,
+	hasCursor bool,
 	fieldDefs map[string]msglog.FieldDef,
 	tombstones map[int64]map[string]struct{},
 	attachedIDs map[int64]struct{},
@@ -1628,26 +1914,199 @@ func (s *Searcher) scanParquetFile(
 		return len(sc.HasColumns) == 0 || sc.HasColumns[name]
 	}
 
-	// Envelope + predicate columns ONLY (payloads omitted for late materialization).
-	colsToRead := []string{
+	payloadPreds := effectivePayloadPreds(q)
+	canPushOrder := q.SortBy == "" || q.SortBy == "ts_ns" || q.SortBy == "message_id"
+	enableTopK := q.SkipCount && canPushOrder && len(payloadPreds) == 0 && q.Limit > 0
+	topKTarget := q.Limit + 1
+
+	// Rewrite encrypted predicates once per file rather than per row.
+	preds := q.Preds
+	if fi.EncKeyID != 0 && s.kr != nil && len(preds) > 0 {
+		preds = rewriteEncryptedPreds(preds, q.FlowID, fieldDefs, s.kr)
+	}
+
+	// Build Phase A (filter-only) column set and Phase B (display-only) column set.
+	filterSet := map[string]bool{
+		"message_id": true,
+		"ts_ns":      true,
+		"node_id":    true,
+	}
+	if q.MinOriginalMessageID != nil || q.MaxOriginalMessageID != nil {
+		filterSet["original_message_id"] = true
+	}
+	if q.MinSendAttempts != nil || q.MaxSendAttempts != nil {
+		filterSet["send_attempts"] = true
+	}
+	if len(q.Status) > 0 || q.HasError {
+		filterSet["status"] = true
+	}
+	if q.HasError && hasCol("error_trace") {
+		filterSet["error_trace"] = true
+	}
+	if len(q.Connector) > 0 {
+		filterSet["node_name"] = true
+	}
+	needNodeSeqFilter := enableTopK && !q.GroupByMessage && hasCursor
+	if needNodeSeqFilter {
+		filterSet["node_seq"] = true
+	}
+	if len(q.MessageType) > 0 {
+		filterSet["message_type"] = true
+	}
+	scFieldSet := make(map[string]msglog.FieldDef, len(sc.Fields))
+	for _, f := range sc.Fields {
+		scFieldSet[f.Name] = f
+	}
+	for _, p := range preds {
+		if strings.EqualFold(p.Field, "message_type") {
+			filterSet["message_type"] = true
+		} else if _, ok := scFieldSet[p.Field]; ok {
+			filterSet[p.Field] = true
+		}
+	}
+
+	filterCols := make([]string, 0, len(filterSet))
+	for col := range filterSet {
+		filterCols = append(filterCols, col)
+	}
+
+	allEnvelope := []string{
 		"message_id", "original_message_id", "node_seq", "node_id", "node_kind", "node_name",
 		"ts_ns", "completed_ts_ns", "status", "message_type",
 	}
 	if hasCol("send_attempts") {
-		colsToRead = append(colsToRead, "send_attempts")
+		allEnvelope = append(allEnvelope, "send_attempts")
 	}
 	if hasCol("error_trace") {
-		colsToRead = append(colsToRead, "error_trace")
+		allEnvelope = append(allEnvelope, "error_trace")
+	}
+	var displayCols []string
+	for _, col := range allEnvelope {
+		if !filterSet[col] {
+			displayCols = append(displayCols, col)
+		}
 	}
 	for _, f := range sc.Fields {
-		colsToRead = append(colsToRead, f.Name)
+		if !filterSet[f.Name] {
+			displayCols = append(displayCols, f.Name)
+		}
+	}
+
+	// Order row groups to match requested sort direction for early termination.
+	rgs := fh.RowGroups()
+	if q.SortBy == "message_id" {
+		slices.SortFunc(rgs, func(a, b msglog.RowGroupInfo) int {
+			if a.HasMsgBounds && b.HasMsgBounds {
+				if q.Direction == DirDesc {
+					return cmp.Compare(b.MaxMessageID, a.MaxMessageID)
+				}
+				return cmp.Compare(a.MinMessageID, b.MinMessageID)
+			}
+			if q.Direction == DirDesc {
+				return cmp.Compare(b.Index, a.Index)
+			}
+			return cmp.Compare(a.Index, b.Index)
+		})
+	} else if canPushOrder {
+		slices.SortFunc(rgs, func(a, b msglog.RowGroupInfo) int {
+			if a.HasTsBounds && b.HasTsBounds {
+				if q.Direction == DirDesc {
+					return cmp.Compare(b.MaxTs, a.MaxTs)
+				}
+				return cmp.Compare(a.MinTs, b.MinTs)
+			}
+			if q.Direction == DirDesc {
+				return cmp.Compare(b.Index, a.Index)
+			}
+			return cmp.Compare(a.Index, b.Index)
+		})
 	}
 
 	var hits []Hit
 	truncated := false
-	payloadPreds := effectivePayloadPreds(q)
 
-	for _, rg := range fh.RowGroups() {
+	// Helper to check whether accumulated hits already satisfy top-K strictly ahead of nextRG.
+	reachedRGWatermark := func(nextRG msglog.RowGroupInfo) bool {
+		if !enableTopK {
+			return false
+		}
+		if q.SortBy == "message_id" {
+			if !nextRG.HasMsgBounds {
+				return false
+			}
+			if q.GroupByMessage {
+				seen := make(map[int64]struct{}, len(hits))
+				ahead := 0
+				for _, h := range hits {
+					if _, dup := seen[h.MessageID]; dup {
+						continue
+					}
+					seen[h.MessageID] = struct{}{}
+					if (q.Direction == DirDesc && h.MessageID > nextRG.MaxMessageID) ||
+						(q.Direction == DirAsc && h.MessageID < nextRG.MinMessageID) {
+						ahead++
+						if ahead >= topKTarget {
+							return true
+						}
+					}
+				}
+				return false
+			}
+			ahead := 0
+			for _, h := range hits {
+				if (q.Direction == DirDesc && h.MessageID > nextRG.MaxMessageID) ||
+					(q.Direction == DirAsc && h.MessageID < nextRG.MinMessageID) {
+					ahead++
+					if ahead >= topKTarget {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if !nextRG.HasTsBounds {
+			return false
+		}
+		if q.GroupByMessage {
+			minTs := make(map[int64]int64, len(hits))
+			for _, h := range hits {
+				if prev, ok := minTs[h.MessageID]; !ok || h.TsNs < prev {
+					minTs[h.MessageID] = h.TsNs
+				}
+			}
+			ahead := 0
+			for _, ts := range minTs {
+				if (q.Direction == DirDesc && ts > nextRG.MaxTs) ||
+					(q.Direction == DirAsc && ts < nextRG.MinTs) {
+					ahead++
+					if ahead >= topKTarget {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		ahead := 0
+		for _, h := range hits {
+			if (q.Direction == DirDesc && h.TsNs > nextRG.MaxTs) ||
+				(q.Direction == DirAsc && h.TsNs < nextRG.MinTs) {
+				ahead++
+				if ahead >= topKTarget {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var predFieldList []msglog.FieldDef
+	for _, f := range sc.Fields {
+		if filterSet[f.Name] {
+			predFieldList = append(predFieldList, f)
+		}
+	}
+
+	for _, rg := range rgs {
 		if ctx.Err() != nil {
 			truncated = true
 			break
@@ -1656,8 +2115,57 @@ func (s *Searcher) scanParquetFile(
 			truncated = true
 			break
 		}
+
+		// Footer-based row-group pruning (time, message ID range, and cursor bound).
+		if rg.HasTsBounds {
+			if q.From > 0 && rg.MaxTs < q.From {
+				continue
+			}
+			if q.To > 0 && rg.MinTs >= q.To {
+				continue
+			}
+		}
+		if rg.HasMsgBounds {
+			if q.MinMessageID != nil && rg.MaxMessageID < *q.MinMessageID {
+				continue
+			}
+			if q.MaxMessageID != nil && rg.MinMessageID > *q.MaxMessageID {
+				continue
+			}
+		}
+		if q.SkipCount && hasCursor && canPushOrder {
+			if q.SortBy == "message_id" && rg.HasMsgBounds {
+				if q.GroupByMessage {
+					if q.Direction == DirDesc && rg.MinMessageID >= cp.MessageID {
+						continue
+					}
+					if q.Direction == DirAsc && rg.MaxMessageID <= cp.MessageID {
+						continue
+					}
+				} else {
+					if q.Direction == DirDesc && rg.MinMessageID > cp.MessageID {
+						continue
+					}
+					if q.Direction == DirAsc && rg.MaxMessageID < cp.MessageID {
+						continue
+					}
+				}
+			} else if q.SortBy != "message_id" && rg.HasTsBounds {
+				// Use strict > / < so rows tied on cp.TsNs with differing message_id are never skipped.
+				if q.Direction == DirDesc && rg.MinTs > cp.TsNs {
+					continue
+				}
+				if q.Direction == DirAsc && rg.MaxTs < cp.TsNs {
+					continue
+				}
+			}
+		}
+		if reachedRGWatermark(rg) {
+			break
+		}
+
 		stats.RowGroupsRead++
-		rowCells, err := fh.ReadColumns(ctx, rg.Index, colsToRead)
+		fCols, nRows, err := fh.ReadColumnar(ctx, rg.Index, filterCols)
 		if err != nil {
 			if ctx.Err() != nil {
 				truncated = true
@@ -1666,16 +2174,27 @@ func (s *Searcher) scanParquetFile(
 			return nil, false, err
 		}
 
-		// Filter envelope + metadata in-memory before ever touching payload chunks.
+		midCol := fCols["message_id"]
+		tsCol := fCols["ts_ns"]
+		nidCol := fCols["node_id"]
+		origCol := fCols["original_message_id"]
+		attCol := fCols["send_attempts"]
+		stCol := fCols["status"]
+		errCol := fCols["error_trace"]
+		nNameCol := fCols["node_name"]
+		mTypeCol := fCols["message_type"]
+		nSeqCol := fCols["node_seq"]
+
+		// Phase A: filter over flat columnar slices with minimal allocations.
 		var candidateIndices []int
-		candidateRows := make([]Hit, 0)
-		for rIdx, cells := range rowCells {
+		errTraceCache := make(map[int]string)
+		for rIdx := 0; rIdx < nRows; rIdx++ {
 			if ctx.Err() != nil {
 				truncated = true
 				break
 			}
-			mid := cells["message_id"].I
-			nid := cells["node_id"].S
+			mid := midCol.I[rIdx]
+			nid := nidCol.S[rIdx]
 			if msglog.IsTombstoned(tombstones, mid, nid) {
 				continue
 			}
@@ -1690,89 +2209,297 @@ func (s *Searcher) scanParquetFile(
 			if q.MaxMessageID != nil && mid > *q.MaxMessageID {
 				continue
 			}
-			origCell := cells["original_message_id"]
-			if q.MinOriginalMessageID != nil && (origCell.Null || origCell.I < *q.MinOriginalMessageID) {
-				continue
-			}
-			if q.MaxOriginalMessageID != nil && (origCell.Null || origCell.I > *q.MaxOriginalMessageID) {
-				continue
-			}
-			sendAtt := int32(cells["send_attempts"].I) // #nosec G115 -- parquet column stores int32 send_attempts in int64 cell
-			if q.MinSendAttempts != nil && sendAtt < *q.MinSendAttempts {
-				continue
-			}
-			if q.MaxSendAttempts != nil && sendAtt > *q.MaxSendAttempts {
-				continue
-			}
-			tsNs := cells["ts_ns"].I
+			tsNs := tsCol.I[rIdx]
 			if q.From > 0 && tsNs < q.From {
 				continue
 			}
 			if q.To > 0 && tsNs >= q.To {
 				continue
 			}
-			st := cells["status"].S
-			errTrace := ""
-			if c, ok := cells["error_trace"]; ok && !c.Null {
-				if strings.HasPrefix(c.S, "JCEMSG02:") {
-					if s.kr != nil {
-						if dec, dErr := msglog.DecryptTextColumn(s.kr, q.FlowID, fi.FileID, "error_trace", mid, nid, c.S); dErr == nil {
-							errTrace = dec
-						} else {
-							errTrace = "encrypted error trace unavailable"
+			if q.SkipCount && hasCursor && canPushOrder {
+				if q.SortBy == "message_id" {
+					if q.GroupByMessage {
+						if (q.Direction == DirDesc && mid >= cp.MessageID) || (q.Direction == DirAsc && mid <= cp.MessageID) {
+							continue
 						}
 					} else {
-						errTrace = "encrypted error trace unavailable"
+						var nseq int32
+						if nSeqCol != nil {
+							nseq = int32(nSeqCol.I[rIdx]) // #nosec G115 -- parquet column stores int32 node_seq
+						}
+						d := cmp.Or(cmp.Compare(mid, cp.MessageID), cmp.Compare(nseq, cp.NodeSeq))
+						if (q.Direction == DirDesc && d >= 0) || (q.Direction == DirAsc && d <= 0) {
+							continue
+						}
 					}
 				} else {
-					errTrace = c.S
+					if q.GroupByMessage {
+						d := cmp.Or(cmp.Compare(tsNs, cp.TsNs), cmp.Compare(mid, cp.MessageID))
+						if (q.Direction == DirDesc && d >= 0) || (q.Direction == DirAsc && d <= 0) {
+							continue
+						}
+					} else {
+						if (q.Direction == DirDesc && tsNs > cp.TsNs) || (q.Direction == DirAsc && tsNs < cp.TsNs) {
+							continue
+						}
+					}
 				}
 			}
-			if q.HasError && !strings.EqualFold(st, "ERROR") && errTrace == "" {
-				continue
+			if q.MinOriginalMessageID != nil || q.MaxOriginalMessageID != nil {
+				isNull := origCol == nil || (origCol.HasNull && origCol.Null[rIdx])
+				if q.MinOriginalMessageID != nil && (isNull || origCol.I[rIdx] < *q.MinOriginalMessageID) {
+					continue
+				}
+				if q.MaxOriginalMessageID != nil && (isNull || origCol.I[rIdx] > *q.MaxOriginalMessageID) {
+					continue
+				}
 			}
-			if len(q.Status) > 0 && !containsIgnoreCase(q.Status, st) {
-				continue
+			if q.MinSendAttempts != nil || q.MaxSendAttempts != nil {
+				var sendAtt int32
+				if attCol != nil {
+					sendAtt = int32(attCol.I[rIdx]) // #nosec G115 -- parquet column stores int32 send_attempts
+				}
+				if q.MinSendAttempts != nil && sendAtt < *q.MinSendAttempts {
+					continue
+				}
+				if q.MaxSendAttempts != nil && sendAtt > *q.MaxSendAttempts {
+					continue
+				}
 			}
-			nName := cells["node_name"].S
-			if len(q.Connector) > 0 && !containsExact(q.Connector, nid) && !containsExact(q.Connector, nName) {
-				continue
+			if len(q.Status) > 0 {
+				var st string
+				if stCol != nil {
+					st = stCol.S[rIdx]
+				}
+				if !containsIgnoreCase(q.Status, st) {
+					continue
+				}
+			}
+			if q.HasError {
+				var st string
+				if stCol != nil {
+					st = stCol.S[rIdx]
+				}
+				errTrace := ""
+				if errCol != nil && (!errCol.HasNull || !errCol.Null[rIdx]) {
+					errTrace = s.decryptErrorTrace(q.FlowID, fi.FileID, mid, nid, errCol.S[rIdx])
+					errTraceCache[rIdx] = errTrace
+				}
+				if !strings.EqualFold(st, "ERROR") && errTrace == "" {
+					continue
+				}
+			}
+			if len(q.Connector) > 0 {
+				var nName string
+				if nNameCol != nil {
+					nName = nNameCol.S[rIdx]
+				}
+				if !containsExact(q.Connector, nid) && !containsExact(q.Connector, nName) {
+					continue
+				}
 			}
 			mType := ""
-			if c, ok := cells["message_type"]; ok && !c.Null {
-				mType = c.S
+			if mTypeCol != nil && (!mTypeCol.HasNull || !mTypeCol.Null[rIdx]) {
+				mType = mTypeCol.S[rIdx]
 			}
 			if len(q.MessageType) > 0 && !containsExact(q.MessageType, mType) {
 				continue
 			}
+			if len(preds) > 0 {
+				predMeta := make(map[string]msglog.Value, len(predFieldList))
+				for _, f := range predFieldList {
+					if cd := fCols[f.Name]; cd != nil {
+						v := cd.ValueAt(rIdx, f.Type)
+						if !v.Null {
+							predMeta[f.Name] = v
+						}
+					}
+				}
+				if !matchPredsForRow(preds, q.PredLogic, predMeta, mType, fieldDefs) {
+					continue
+				}
+			}
+			stats.RowsMatchedMeta++
+			candidateIndices = append(candidateIndices, rIdx)
+		}
+
+		if len(candidateIndices) == 0 {
+			continue
+		}
+
+		// In-row-group top-K trim before materializing display columns.
+		if enableTopK {
+			if q.GroupByMessage {
+				type msgKey struct {
+					mid   int64
+					minTs int64
+				}
+				byMsg := make(map[int64]msgKey)
+				for _, rIdx := range candidateIndices {
+					mid := midCol.I[rIdx]
+					ts := tsCol.I[rIdx]
+					if prev, ok := byMsg[mid]; !ok {
+						byMsg[mid] = msgKey{mid: mid, minTs: ts}
+					} else if ts < prev.minTs {
+						prev.minTs = ts
+						byMsg[mid] = prev
+					}
+				}
+				if len(byMsg) > topKTarget {
+					keys := make([]msgKey, 0, len(byMsg))
+					for _, k := range byMsg {
+						keys = append(keys, k)
+					}
+					slices.SortFunc(keys, func(a, b msgKey) int {
+						var d int
+						if q.SortBy == "message_id" {
+							d = cmp.Compare(a.mid, b.mid)
+						} else {
+							d = cmp.Or(cmp.Compare(a.minTs, b.minTs), cmp.Compare(a.mid, b.mid))
+						}
+						if q.Direction == DirDesc {
+							return -d
+						}
+						return d
+					})
+					keep := make(map[int64]struct{}, topKTarget)
+					for _, k := range keys[:topKTarget] {
+						keep[k.mid] = struct{}{}
+					}
+					trimmed := candidateIndices[:0]
+					for _, rIdx := range candidateIndices {
+						if _, ok := keep[midCol.I[rIdx]]; ok {
+							trimmed = append(trimmed, rIdx)
+						}
+					}
+					candidateIndices = trimmed
+				}
+			} else if len(candidateIndices) > topKTarget {
+				slices.SortFunc(candidateIndices, func(a, b int) int {
+					var d int
+					if q.SortBy == "message_id" {
+						d = cmp.Compare(midCol.I[a], midCol.I[b])
+					} else {
+						d = cmp.Or(cmp.Compare(tsCol.I[a], tsCol.I[b]), cmp.Compare(midCol.I[a], midCol.I[b]))
+					}
+					if q.Direction == DirDesc {
+						return -d
+					}
+					return d
+				})
+				candidateIndices = candidateIndices[:topKTarget]
+				slices.Sort(candidateIndices)
+			}
+		}
+
+		// Phase B: fetch remaining display columns ONLY for winning candidateIndices.
+		dCols, err := fh.ReadColumnarAt(ctx, rg.Index, displayCols, candidateIndices)
+		if err != nil {
+			if ctx.Err() != nil {
+				truncated = true
+				break
+			}
+			return nil, false, err
+		}
+
+		pickCol := func(name string) (*msglog.ColumnData, bool) {
+			if cd, ok := dCols[name]; ok {
+				return cd, false
+			}
+			return fCols[name], true
+		}
+
+		origD, origFromF := pickCol("original_message_id")
+		nSeqD, nSeqFromF := pickCol("node_seq")
+		nKindD, nKindFromF := pickCol("node_kind")
+		nNameD, nNameFromF := pickCol("node_name")
+		compD, compFromF := pickCol("completed_ts_ns")
+		stD, stFromF := pickCol("status")
+		mTypeD, mTypeFromF := pickCol("message_type")
+		attD, attFromF := pickCol("send_attempts")
+		errD, errFromF := pickCol("error_trace")
+
+		colIdx := func(fromF bool, i, rIdx int) int {
+			if fromF {
+				return rIdx
+			}
+			return i
+		}
+
+		candidateRows := make([]Hit, len(candidateIndices))
+		for i, rIdx := range candidateIndices {
+			mid := midCol.I[rIdx]
+			nid := nidCol.S[rIdx]
+			tsNs := tsCol.I[rIdx]
+
+			var origID int64
+			if origD != nil {
+				idx := colIdx(origFromF, i, rIdx)
+				if !origD.HasNull || !origD.Null[idx] {
+					origID = origD.I[idx]
+				}
+			}
+			var nSeq int32
+			if nSeqD != nil {
+				nSeq = int32(nSeqD.I[colIdx(nSeqFromF, i, rIdx)]) // #nosec G115 -- parquet column stores int32 node_seq
+			}
+			var nKind string
+			if nKindD != nil {
+				nKind = nKindD.S[colIdx(nKindFromF, i, rIdx)]
+			}
+			var nName string
+			if nNameD != nil {
+				nName = nNameD.S[colIdx(nNameFromF, i, rIdx)]
+			}
+			var compNs int64
+			if compD != nil {
+				compNs = compD.I[colIdx(compFromF, i, rIdx)]
+			}
+			var st string
+			if stD != nil {
+				st = stD.S[colIdx(stFromF, i, rIdx)]
+			}
+			var mType string
+			if mTypeD != nil {
+				idx := colIdx(mTypeFromF, i, rIdx)
+				if !mTypeD.HasNull || !mTypeD.Null[idx] {
+					mType = mTypeD.S[idx]
+				}
+			}
+			var sendAtt int32
+			if attD != nil {
+				sendAtt = int32(attD.I[colIdx(attFromF, i, rIdx)]) // #nosec G115 -- parquet column stores int32 send_attempts
+			}
+			errTrace := errTraceCache[rIdx]
+			if errTrace == "" && errD != nil {
+				idx := colIdx(errFromF, i, rIdx)
+				if !errD.HasNull || !errD.Null[idx] {
+					errTrace = s.decryptErrorTrace(q.FlowID, fi.FileID, mid, nid, errD.S[idx])
+				}
+			}
 
 			metaMap := make(map[string]msglog.Value, len(sc.Fields))
 			for _, f := range sc.Fields {
-				v := msglog.ExportCellValue(cells, f.Name, f.Type)
+				cd, fromF := pickCol(f.Name)
+				if cd == nil {
+					continue
+				}
+				v := cd.ValueAt(colIdx(fromF, i, rIdx), f.Type)
 				if !v.Null {
 					metaMap[f.Name] = v
 				}
 			}
-			preds := q.Preds
-			if fi.EncKeyID != 0 && s.kr != nil && len(preds) > 0 {
-				preds = rewriteEncryptedPreds(preds, q.FlowID, fieldDefs, s.kr)
-			}
-			if !matchPredsForRow(preds, q.PredLogic, metaMap, mType, fieldDefs) {
-				continue
-			}
-			stats.RowsMatchedMeta++
 
-			candidateIndices = append(candidateIndices, rIdx)
-			candidateRows = append(candidateRows, Hit{
+			candidateRows[i] = Hit{
 				FlowID:            q.FlowID,
 				MessageID:         mid,
-				OriginalMessageID: origCell.I,
-				NodeSeq:           int32(cells["node_seq"].I), // #nosec G115 -- parquet column stores int32 node_seq in int64 cell
+				OriginalMessageID: origID,
+				NodeSeq:           nSeq,
 				NodeID:            nid,
-				NodeKind:          cells["node_kind"].S,
+				NodeKind:          nKind,
 				NodeName:          nName,
 				TsNs:              tsNs,
-				CompletedTsNs:     cells["completed_ts_ns"].I,
+				CompletedTsNs:     compNs,
 				Status:            st,
 				MessageType:       mType,
 				SendAttempts:      sendAtt,
@@ -1781,11 +2508,7 @@ func (s *Searcher) scanParquetFile(
 				HasAttachment:     attachedIDs != nil,
 				Source:            "archive",
 				Meta:              metaMap,
-			})
-		}
-
-		if len(candidateIndices) == 0 {
-			continue
+			}
 		}
 
 		// Late materialization cache per row group so each stage is read, decrypted, and accounted once.

@@ -75,8 +75,7 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 			Summary:     "Finish WebAuthn / FIDO2 passkey login and issue cookie session",
 			Tags:        []string{"auth", "webauthn"},
 			Public:      true,
-			Audit:       AuditSync,
-			AuditAction: "auth.webauthn.login",
+			Audit:       AuditNone, // Recorded synchronously by auth.Service.FinishWebAuthnLogin with real user attribution.
 			RateClass:   RateLogin,
 			Request:     reflect.TypeOf(WebAuthnFinishRequest{}),
 			Responses:   map[int]reflect.Type{http.StatusOK: reflect.TypeOf(LoginResponse{})},

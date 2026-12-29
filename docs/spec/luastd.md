@@ -63,7 +63,7 @@ Stored in SQLite (`connection_profiles`, `connection_profile_revisions`), manage
 
 ### 2.3 Grants
 
-A flow declares and an admin approves **grants**:
+A **Flow Grant** is a standing runtime permission authorizing a specific flow (and its Lua scripts or connectors) to access a named Connection Profile with scoped capabilities until explicitly revoked (with built-in dual control: `approved_by != requested_by`). A flow declares and an admin approves **grants**:
 
 ```yaml
 spec:
@@ -79,6 +79,7 @@ spec:
 - `db` `write` mode additionally requires the profile's `read_only=false`.
 - Libraries declare required profiles (`requires`, `libraries.md` §6) but **never** carry grants: the flow's grants apply.
 - Grants are listed per profile in the GUI ("used by flows") for impact analysis.
+- Flow Grants are distinct from one-time administrative `security.four_eyes` approval tickets (`docs/spec/api.md` §4.4, §4.6; managed under **Administration → Approvals**), which are short-lived and consumed once via `X-Approval-Id` rather than remaining active for a running flow.
 
 ### 2.4 Hot-path vs connector contexts
 

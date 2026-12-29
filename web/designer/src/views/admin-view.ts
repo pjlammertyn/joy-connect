@@ -16,6 +16,14 @@ import {
 
 type AdminTab = "secrets" | "storage" | "approvals" | "alerts" | "dicom";
 
+function formatBytes(bytes: number): string {
+  const n = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
 export class JcAdminView extends SignalWatcher(LitElement) {
   static properties = {
     tab: { type: String, state: true },
@@ -86,6 +94,32 @@ export class JcAdminView extends SignalWatcher(LitElement) {
       flex-wrap: wrap;
       align-items: flex-end;
       gap: 10px;
+    }
+    .info-banner {
+      padding: 10px 14px;
+      border: 1px solid var(--jc-border);
+      border-radius: var(--jc-radius-sm, 5px);
+      background: var(--jc-surface-2);
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--jc-text-muted);
+    }
+    .info-banner p {
+      margin: 0;
+    }
+    .info-banner p + p {
+      margin-block-start: 4px;
+    }
+    .info-banner strong {
+      color: var(--jc-text);
+    }
+    .info-banner code {
+      font-family: var(--jc-font-mono, monospace);
+      font-size: 12px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: var(--jc-surface);
+      border: 1px solid var(--jc-border);
     }
   `;
 
@@ -345,7 +379,15 @@ export class JcAdminView extends SignalWatcher(LitElement) {
       ${this.tab === "secrets"
         ? html`
             <section class="panel">
-              <jc-can permission="secrets:write">
+              <div class="info-banner" role="note">
+                <p>
+                  <strong>Encrypted Secrets Vault:</strong> Store credentials (passwords, API keys, private keys, and TLS keys) encrypted with <strong>AES-256-GCM</strong> envelope encryption wrapped by the engine master key.
+                </p>
+                <p>
+                  Secrets are <strong>write-only</strong>: you can create, rotate (overwrite using the same name), or delete them here, and plaintext values are never returned to the browser, exported in YAML, or logged. Reference them in <strong>Connections</strong>, <strong>Flows</strong>, or engine config as <code>\${secret:name}</code> (for example <code>\${secret:sftp_prod_pass}</code>); the engine decrypts them only at runtime.
+                </p>
+              </div>
+              <jc-can permission="secret:write">
                 <div class="row">
                   <jc-input
                     label=${s?.i18n.t("admin.secrets.name") ?? "Secret name"}
@@ -371,6 +413,7 @@ export class JcAdminView extends SignalWatcher(LitElement) {
               </jc-can>
               <jc-table
                 caption="Encrypted Secrets (Metadata Only)"
+                emptyText="No secrets stored yet."
                 .columns=${[
                   { key: "name", header: "Name" },
                   { key: "key_id", header: "Key ID" },
@@ -380,7 +423,7 @@ export class JcAdminView extends SignalWatcher(LitElement) {
                     key: "actions",
                     header: "Actions",
                     render: (row: Record<string, unknown>) => html`
-                      <jc-can permission="secrets:write">
+                      <jc-can permission="secret:write">
                         <jc-button
                           size="sm"
                           variant="danger"
@@ -428,16 +471,27 @@ export class JcAdminView extends SignalWatcher(LitElement) {
                   .columns=${[
                     { key: "file_id", header: "File ID" },
                     { key: "flow_id", header: "Flow ID" },
-                    { key: "row_count", header: "Rows" },
-                    { key: "file_bytes", header: "Bytes" },
+                    {
+                      key: "rows",
+                      header: "Rows",
+                      render: (row: Record<string, unknown>) => Number(row.rows ?? 0).toLocaleString(),
+                    },
+                    {
+                      key: "size_bytes",
+                      header: "Bytes",
+                      render: (row: Record<string, unknown>) => {
+                        const bytes = Number(row.size_bytes ?? 0);
+                        return html`<span title=${`${bytes.toLocaleString()} bytes`}>${formatBytes(bytes)}</span>`;
+                      },
+                    },
                     { key: "enc_key_id", header: "Key ID" },
                   ]}
                   .rows=${this.storageFiles.map((f) => ({
                     file_id: f.file_id,
                     flow_id: f.flow_id,
-                    row_count: f.row_count,
-                    file_bytes: f.file_bytes,
-                    enc_key_id: f.enc_key_id ?? "plaintext",
+                    rows: f.rows ?? 0,
+                    size_bytes: f.size_bytes ?? 0,
+                    enc_key_id: f.enc_key_id ? String(f.enc_key_id) : "plaintext",
                   }))}
                 ></jc-table>
               </section>
@@ -458,28 +512,42 @@ export class JcAdminView extends SignalWatcher(LitElement) {
             : this.tab === "approvals"
             ? html`
                 <section class="panel">
-                  <div class="row">
-                    <jc-input
-                      label="Action"
-                      .value=${this.approvalAction}
-                      @jc-input=${(e: CustomEvent<{ value: string }>) => (this.approvalAction = e.detail.value)}
-                    ></jc-input>
-                    <jc-input
-                      label="Reason"
-                      .value=${this.approvalReason}
-                      @jc-input=${(e: CustomEvent<{ value: string }>) => (this.approvalReason = e.detail.value)}
-                    ></jc-input>
-                    <jc-button variant="primary" @click=${() => void this.submitApproval()}>
-                      ${s?.i18n.t("admin.approvals.request") ?? "Submit Approval"}
-                    </jc-button>
-                    <jc-input
-                      label="Decision note"
-                      .value=${this.approvalNote}
-                      @jc-input=${(e: CustomEvent<{ value: string }>) => (this.approvalNote = e.detail.value)}
-                    ></jc-input>
+                  <div class="info-banner" role="note">
+                    <p>
+                      <strong>Four-Eyes Approvals (One-Time Administrative Sign-Offs):</strong> Require a second authorized user to review and approve sensitive administrative or operational API actions configured under <code>security.four_eyes</code> (such as <code>flow.deploy</code>, <code>secret.write</code>, <code>role.write</code>, <code>message.erase</code>, <code>library:publish</code>, or <code>grant:approve</code>).
+                    </p>
+                    <p>
+                      Each ticket is bound to the action and request payload, expires after 24 hours by default, <strong>blocks self-approval</strong> (decider ≠ requester), and is consumed once by passing its ID in the <code>X-Approval-Id</code> header.
+                    </p>
+                    <p>
+                      <strong>Not the same as Connections → Flow Grants:</strong> Approvals are single-use tickets for human or API operations. Standing runtime permissions allowing a flow's scripts or connectors to reach a Connection Profile are managed under <strong>Connections → Flow Grants</strong>.
+                    </p>
                   </div>
+                  <jc-can permission="grant:approve">
+                    <div class="row">
+                      <jc-input
+                        label="Action"
+                        .value=${this.approvalAction}
+                        @jc-input=${(e: CustomEvent<{ value: string }>) => (this.approvalAction = e.detail.value)}
+                      ></jc-input>
+                      <jc-input
+                        label="Reason"
+                        .value=${this.approvalReason}
+                        @jc-input=${(e: CustomEvent<{ value: string }>) => (this.approvalReason = e.detail.value)}
+                      ></jc-input>
+                      <jc-button variant="primary" @click=${() => void this.submitApproval()}>
+                        ${s?.i18n.t("admin.approvals.request") ?? "Submit Approval"}
+                      </jc-button>
+                      <jc-input
+                        label="Decision note"
+                        .value=${this.approvalNote}
+                        @jc-input=${(e: CustomEvent<{ value: string }>) => (this.approvalNote = e.detail.value)}
+                      ></jc-input>
+                    </div>
+                  </jc-can>
                   <jc-table
                     caption="Four-Eyes Approval Requests"
+                    emptyText="No approval requests found."
                     .columns=${[
                       { key: "id", header: "ID" },
                       { key: "action", header: "Action" },
@@ -492,7 +560,7 @@ export class JcAdminView extends SignalWatcher(LitElement) {
                         render: (row: Record<string, unknown>) =>
                           row.status === "pending"
                             ? html`
-                                <jc-can permission="approval:decide">
+                                <jc-can permission="grant:approve">
                                   <div class="row">
                                     <jc-button
                                       size="sm"

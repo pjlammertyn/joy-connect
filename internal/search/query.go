@@ -130,6 +130,7 @@ type Query struct {
 	PredLogic            PredLogic     `json:"pred_logic,omitempty"`
 	Payload              *PayloadPred  `json:"payload,omitempty"`
 	Payloads             []PayloadPred `json:"payloads,omitempty"`
+	SortBy               string        `json:"sort_by,omitempty"`
 	Direction            Dir           `json:"direction,omitempty"`
 	Limit                int           `json:"limit,omitempty"`
 	Cursor               string        `json:"cursor,omitempty"`
@@ -191,14 +192,37 @@ type Result struct {
 }
 
 type cursorPos struct {
-	TsNs      int64 `json:"t"`
-	MessageID int64 `json:"m"`
-	NodeSeq   int32 `json:"s"`
+	TsNs      int64    `json:"t"`
+	MessageID int64    `json:"m"`
+	NodeSeq   int32    `json:"s"`
+	SortBy    string   `json:"sb,omitempty"`
+	SortStr   string   `json:"ss,omitempty"`
+	SortNum   *float64 `json:"sn,omitempty"`
+}
+
+func normalizeSortBy(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "ts_ns" {
+		return "ts_ns", nil
+	}
+	switch s {
+	case "message_id", "connector", "message_type", "status":
+		return s, nil
+	default:
+		if strings.HasPrefix(s, "meta:") && strings.TrimSpace(strings.TrimPrefix(s, "meta:")) != "" {
+			return "meta:" + strings.TrimSpace(strings.TrimPrefix(s, "meta:")), nil
+		}
+		return "", errs.New(errs.KindValidation, "invalid_sort_by", "unsupported sort_by column: "+s)
+	}
+}
+
+func encodeSortCursor(cp cursorPos) string {
+	b, _ := json.Marshal(cp)
+	return base64.RawURLEncoding.EncodeToString(b)
 }
 
 func encodeCursor(h Hit) string {
-	b, _ := json.Marshal(cursorPos{TsNs: h.TsNs, MessageID: h.MessageID, NodeSeq: h.NodeSeq})
-	return base64.RawURLEncoding.EncodeToString(b)
+	return encodeSortCursor(cursorPos{TsNs: h.TsNs, MessageID: h.MessageID, NodeSeq: h.NodeSeq})
 }
 
 func decodeCursor(raw string) (cursorPos, bool, error) {

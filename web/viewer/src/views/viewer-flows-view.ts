@@ -20,7 +20,7 @@ import {
 } from "./dashboard-charts.js";
 import "./messages-view.js";
 
-type FlowViewMode = "canvas" | "messages" | "outline";
+type FlowViewMode = "canvas" | "messages";
 
 export class JcViewerFlowsView extends SignalWatcher(LitElement) {
   static properties = {
@@ -55,7 +55,10 @@ export class JcViewerFlowsView extends SignalWatcher(LitElement) {
 
   static styles = css`
     :host {
-      display: grid;
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-block-size: 0;
       gap: var(--jc-space-4, 16px);
     }
     h1 {
@@ -69,48 +72,17 @@ export class JcViewerFlowsView extends SignalWatcher(LitElement) {
       border-radius: var(--jc-radius-md, 6px);
       background: var(--jc-surface);
     }
+    section.messages-host {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-block-size: 0;
+    }
     .row {
       display: flex;
       flex-wrap: wrap;
       align-items: flex-end;
       gap: 10px;
-    }
-    .mini-spark-svg {
-      display: block;
-      inline-size: 96px;
-      block-size: 26px;
-    }
-    .mini-spark-svg .mini-area {
-      fill: var(--jc-ok, #16a34a);
-      fill-opacity: 0.16;
-    }
-    .mini-spark-svg .mini-line {
-      fill: none;
-      stroke: var(--jc-ok, #16a34a);
-      stroke-width: 1.75;
-      stroke-linecap: round;
-      stroke-linejoin: round;
-    }
-    .mini-spark-svg .mini-err-line {
-      fill: none;
-      stroke: var(--jc-err, #dc2626);
-      stroke-width: 1.5;
-      stroke-linecap: round;
-      stroke-linejoin: round;
-    }
-    .mini-spark-svg.is-err .mini-area {
-      fill: var(--jc-err, #dc2626);
-      fill-opacity: 0.12;
-    }
-    .mini-spark-svg.is-err .mini-line {
-      stroke: var(--jc-accent, #2563eb);
-    }
-    .mini-spark-svg.is-idle .mini-area {
-      fill: var(--jc-text-muted);
-      fill-opacity: 0.08;
-    }
-    .mini-spark-svg.is-idle .mini-line {
-      stroke: var(--jc-border);
     }
   `;
 
@@ -213,8 +185,6 @@ export class JcViewerFlowsView extends SignalWatcher(LitElement) {
     const canMessages = this.services?.session.can("message:read_meta") ?? false;
     if (this.initialTab === "messages") {
       this.viewMode = canMessages ? "messages" : "canvas";
-    } else if (this.initialTab === "outline") {
-      this.viewMode = "outline";
     } else {
       this.viewMode = "canvas";
     }
@@ -266,7 +236,7 @@ export class JcViewerFlowsView extends SignalWatcher(LitElement) {
           </jc-button>
           <h1>${fl.name} (Read-Only, rev ${fl.revision})</h1>
         </div>
-        <section>
+        <section class=${activeMode === "messages" ? "messages-host" : ""}>
           <div class="row">
             <jc-badge tone="info">Preset: ${fl.spec.storage?.preset ?? "default"}</jc-badge>
             <jc-led state=${fl.enabled ? "running" : "stopped"} label=${fl.enabled ? "Enabled" : "Disabled"}></jc-led>
@@ -288,13 +258,6 @@ export class JcViewerFlowsView extends SignalWatcher(LitElement) {
                   </jc-button>
                 `
               : ""}
-            <jc-button
-              size="sm"
-              variant=${activeMode === "outline" ? "primary" : "ghost"}
-              @click=${() => (this.viewMode = "outline")}
-            >
-              Outline Tables
-            </jc-button>
           </div>
           ${activeMode === "canvas"
             ? html`
@@ -322,45 +285,9 @@ export class JcViewerFlowsView extends SignalWatcher(LitElement) {
                   }))}
                 ></jc-table>
               `
-            : activeMode === "messages"
-              ? html`
-                  <jc-messages-view .flowId=${fl.id} .embedded=${true}></jc-messages-view>
-                `
-              : html`
-                  <h2>Topology Nodes</h2>
-                  <jc-table
-                    caption="Read-Only DAG Nodes"
-                    .columns=${[
-                      { key: "id", header: "ID" },
-                      { key: "kind", header: "Kind" },
-                      { key: "type", header: "Connector Type" },
-                    ]}
-                    .rows=${(fl.spec.nodes ?? []).map((n) => ({ id: n.id, kind: n.kind, type: n.type }))}
-                  ></jc-table>
-                  <h2>Edges</h2>
-                  <jc-table
-                    caption="Read-Only DAG Edges"
-                    .columns=${[
-                      { key: "from", header: "From" },
-                      { key: "to", header: "To" },
-                    ]}
-                    .rows=${(fl.spec.edges ?? []).map((ed) => ({ from: ed.from, to: ed.to }))}
-                  ></jc-table>
-                  <h2>Revisions (${this.revisions.length})</h2>
-                  <jc-table
-                    caption="Revision History"
-                    .columns=${[
-                      { key: "revision", header: "Rev" },
-                      { key: "comment", header: "Comment" },
-                      { key: "created_at", header: "Created" },
-                    ]}
-                    .rows=${this.revisions.map((r) => ({
-                      revision: r.revision,
-                      comment: r.comment || "-",
-                      created_at: r.created_at,
-                    }))}
-                  ></jc-table>
-                `}
+            : html`
+                <jc-messages-view .flowId=${fl.id} .embedded=${true}></jc-messages-view>
+              `}
         </section>
       `;
     }

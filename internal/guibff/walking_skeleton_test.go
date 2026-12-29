@@ -502,27 +502,37 @@ func TestWalkingSkeletonM0EndToEnd(t *testing.T) {
 	}
 sseDone:
 
-	// 6. Auditor queries audit log, verifies chain, exports NDJSON
+	// 6. Audit endpoints are hard-blocked in Viewer BFF and served in Designer BFF.
 	audLogin := doJSON(viewerH, http.MethodPost, "/api/v1/auth/login", api.LoginRequest{Username: "aud1", Password: "Aud1-Strong-Password-99!"}, nil, "", "", nil)
 	audCookie := cookieFrom(audLogin)
 	var audLR api.LoginResponse
 	_ = json.Unmarshal(audLogin.Body.Bytes(), &audLR)
 
-	if qRec := doJSON(viewerH, http.MethodGet, "/api/v1/audit?limit=10", nil, audCookie, "", "", nil); qRec.Code != http.StatusOK {
-		t.Fatalf("GET /audit = %d (%s)", qRec.Code, qRec.Body.String())
+	if qRec := doJSON(viewerH, http.MethodGet, "/api/v1/audit?limit=10", nil, audCookie, "", "", nil); qRec.Code != http.StatusForbidden {
+		t.Fatalf("Viewer GET /audit = %d, want 403 (%s)", qRec.Code, qRec.Body.String())
 	}
-	verRec := doJSON(viewerH, http.MethodPost, "/api/v1/audit/verify", api.AuditVerifyRequest{FromID: 1}, audCookie, audLR.CSRFToken, "", nil)
+	if verRec := doJSON(viewerH, http.MethodPost, "/api/v1/audit/verify", api.AuditVerifyRequest{FromID: 1}, audCookie, audLR.CSRFToken, "", nil); verRec.Code != http.StatusForbidden {
+		t.Fatalf("Viewer POST /audit/verify = %d, want 403 (%s)", verRec.Code, verRec.Body.String())
+	}
+	if expRec := doJSON(viewerH, http.MethodPost, "/api/v1/audit/export", api.AuditExportRequest{Format: "ndjson", Limit: 5}, audCookie, audLR.CSRFToken, "", nil); expRec.Code != http.StatusForbidden {
+		t.Fatalf("Viewer POST /audit/export = %d, want 403 (%s)", expRec.Code, expRec.Body.String())
+	}
+
+	if qRec := doJSON(designerH, http.MethodGet, "/api/v1/audit?limit=10", nil, admCookie, "", "", nil); qRec.Code != http.StatusOK {
+		t.Fatalf("Designer GET /audit = %d (%s)", qRec.Code, qRec.Body.String())
+	}
+	verRec := doJSON(designerH, http.MethodPost, "/api/v1/audit/verify", api.AuditVerifyRequest{FromID: 1}, admCookie, admCSRF, "", nil)
 	if verRec.Code != http.StatusOK {
-		t.Fatalf("POST /audit/verify = %d (%s)", verRec.Code, verRec.Body.String())
+		t.Fatalf("Designer POST /audit/verify = %d (%s)", verRec.Code, verRec.Body.String())
 	}
 	var vr audit.VerifyReport
 	_ = json.Unmarshal(verRec.Body.Bytes(), &vr)
 	if !vr.Valid || vr.VerifiedEvents == 0 {
 		t.Fatalf("unexpected audit verify report: %+v", vr)
 	}
-	expAudRec := doJSON(viewerH, http.MethodPost, "/api/v1/audit/export", api.AuditExportRequest{Format: "ndjson", Limit: 5}, audCookie, audLR.CSRFToken, "", nil)
+	expAudRec := doJSON(designerH, http.MethodPost, "/api/v1/audit/export", api.AuditExportRequest{Format: "ndjson", Limit: 5}, admCookie, admCSRF, "", nil)
 	if expAudRec.Code != http.StatusOK || !strings.Contains(expAudRec.Header().Get("Content-Type"), "application/x-ndjson") {
-		t.Fatalf("POST /audit/export = %d ct=%q", expAudRec.Code, expAudRec.Header().Get("Content-Type"))
+		t.Fatalf("Designer POST /audit/export = %d ct=%q", expAudRec.Code, expAudRec.Header().Get("Content-Type"))
 	}
 
 	// 7. Metrics, system/info, system/health, and OpenAPI validation

@@ -34,7 +34,10 @@ type AuditRouteDeps struct {
 
 // AuditListResponse wraps audit query results.
 type AuditListResponse struct {
-	Items []audit.Record `json:"items"`
+	Items  []audit.Record `json:"items"`
+	Total  int64          `json:"total"`
+	Limit  int            `json:"limit"`
+	Offset int            `json:"offset"`
 }
 
 // AuditVerifyRequest optionally starts chain verification at a given event ID and checks an external anchor.
@@ -104,11 +107,39 @@ func RegisterAuditAndSystemInfoRoutes(reg *Registry, deps AuditRouteDeps) error 
 					}
 					limit = n
 				}
-				recs, err := deps.Audit.Query(r.Context(), audit.QueryFilter{
-					Action: strings.TrimSpace(q.Get("action")),
-					FlowID: strings.TrimSpace(q.Get("flow_id")),
-					Limit:  limit,
-				})
+				offset := 0
+				if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" {
+					n, err := strconv.Atoi(rawOff)
+					if err != nil || n < 0 {
+						WriteProblem(w, r, errs.New(errs.KindBadRequest, "invalid_offset", "offset must be a non-negative integer"))
+						return
+					}
+					offset = n
+				}
+				sortBy := strings.TrimSpace(q.Get("sort_by"))
+				if sortBy == "" {
+					sortBy = "ts_ns"
+				}
+				sortDir := strings.TrimSpace(q.Get("sort_dir"))
+				if sortDir == "" {
+					sortDir = "desc"
+				}
+				filter := audit.QueryFilter{
+					Action:      strings.TrimSpace(q.Get("action")),
+					FlowID:      strings.TrimSpace(q.Get("flow_id")),
+					Search:      strings.TrimSpace(q.Get("q")),
+					NewestFirst: true,
+					SortBy:      sortBy,
+					SortDir:     sortDir,
+					Limit:       limit,
+					Offset:      offset,
+				}
+				recs, err := deps.Audit.Query(r.Context(), filter)
+				if err != nil {
+					WriteProblem(w, r, err)
+					return
+				}
+				total, err := deps.Audit.Count(r.Context(), filter)
 				if err != nil {
 					WriteProblem(w, r, err)
 					return
@@ -116,7 +147,12 @@ func RegisterAuditAndSystemInfoRoutes(reg *Registry, deps AuditRouteDeps) error 
 				if recs == nil {
 					recs = []audit.Record{}
 				}
-				WriteJSON(w, http.StatusOK, AuditListResponse{Items: recs})
+				WriteJSON(w, http.StatusOK, AuditListResponse{
+					Items:  recs,
+					Total:  total,
+					Limit:  limit,
+					Offset: offset,
+				})
 			}),
 		},
 		{

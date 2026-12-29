@@ -89,8 +89,12 @@ type QueryFilter struct {
 	Action      string
 	Actions     []string
 	FlowID      string
+	Search      string
+	SortBy      string
+	SortDir     string
 	NewestFirst bool
 	Limit       int
+	Offset      int
 }
 
 // VerifyReport summarizes hash-chain verification results.
@@ -303,6 +307,8 @@ func sanitizeValue(v any) any {
 			out[i] = sanitizeMap(item)
 		}
 		return out
+	case string:
+		return logging.ScrubText(tv)
 	default:
 		return v
 	}
@@ -315,6 +321,7 @@ func isForbiddenAuditKey(k string) bool {
 		"content", "authorization", "cookie", "private_key", "privatekey",
 		"master_key", "api_key", "apikey", "access_key", "signing_key",
 		"credential", "csrf", "session_id", "recovery_code", "totp",
+		"dsn", "keytab", "pin_sha256", "cert_pem", "key_pem", "setup_token",
 	} {
 		if strings.Contains(lk, needle) {
 			return true

@@ -15,7 +15,7 @@ function makeMockServices(opts: {
   permissions?: string[];
   localAuthEnabled?: boolean;
 }) {
-  const perms = opts.permissions ?? ["user:read", "user:write", "session:revoke_any"];
+  const perms = opts.permissions ?? ["user:read", "user:write", "role:write", "session:revoke_any"];
   const me = {
     principal_id: "u-admin",
     username: "admin",
@@ -76,6 +76,9 @@ function makeMockServices(opts: {
           user_agent_class: "browser",
         },
       ],
+      total: 1,
+      limit: 25,
+      offset: 0,
     }),
     listMySessionHistory: vi.fn().mockResolvedValue({ items: [] }),
     listUsers: vi.fn().mockResolvedValue({
@@ -107,9 +110,30 @@ function makeMockServices(opts: {
       ],
     }),
     listRoles: vi.fn().mockResolvedValue({
-      items: [{ name: "viewer", description: "", built_in: true, permissions: [], revision: 1 }],
+      items: [
+        { name: "viewer", description: "Read-only viewer", built_in: true, permissions: [], revision: 1 },
+        { name: "operator", description: "Flow operator", built_in: true, permissions: [], revision: 1 },
+        { name: "admin", description: "Full admin", built_in: true, permissions: [], revision: 1 },
+      ],
     }),
-    createUser: vi.fn(),
+    getUserBindings: vi.fn().mockImplementation(async (id: string) => ({
+      items:
+        id === "u-admin"
+          ? [{ id: "b1", principal_id: "u-admin", role_name: "admin", scope_kind: "global" }]
+          : [{ id: "b2", principal_id: "u-bob", role_name: "viewer", scope_kind: "global" }],
+    })),
+    createUser: vi.fn().mockResolvedValue({
+      id: "u-new",
+      username: "alice",
+      principal_type: "user",
+      auth_source: "local",
+      status: "active",
+      must_change_password: false,
+      mfa_enabled: false,
+      failed_attempts: 0,
+      created_at: "2026-12-29T10:00:00Z",
+      updated_at: "2026-12-29T10:00:00Z",
+    }),
     deleteUser: vi.fn().mockResolvedValue(undefined),
     disableUser: vi.fn().mockResolvedValue(undefined),
     enableUser: vi.fn().mockResolvedValue(undefined),
@@ -161,6 +185,9 @@ test("jc-security-view shows active sessions, session history, and local user ma
   expect(api.listAllSessions).toHaveBeenCalledTimes(1);
   expect(el.shadowRoot?.textContent).toContain("admin");
   expect(el.shadowRoot?.textContent).toContain("bob");
+  const sessionActionButtons = Array.from(el.shadowRoot!.querySelectorAll("tbody jc-button"));
+  expect(sessionActionButtons.length).toBeGreaterThan(0);
+  expect(sessionActionButtons.every((b) => b.getAttribute("variant") === "secondary")).toBe(true);
 
   // Switch to Session History
   el.activeTab = "history";
@@ -169,8 +196,21 @@ test("jc-security-view shows active sessions, session history, and local user ma
   tabs?.dispatchEvent(new CustomEvent("jc-tab-change", { detail: { id: "history" }, bubbles: true, composed: true }));
   await new Promise((r) => setTimeout(r, 0));
   await el.updateComplete;
-  expect(api.listSessionHistory).toHaveBeenCalledTimes(1);
-  expect(el.shadowRoot?.textContent).toContain("Sign in");
+  expect(api.listSessionHistory).toHaveBeenCalledWith({
+    limit: 25,
+    offset: 0,
+    sort_by: "ts_ns",
+    sort_dir: "desc",
+    q: undefined,
+  });
+  expect(el.shadowRoot?.textContent).toContain("1 event");
+  const dt = el.shadowRoot?.querySelector("jc-data-table");
+  expect(dt).toBeTruthy();
+  await (dt as HTMLElement & { updateComplete: Promise<boolean> }).updateComplete;
+  expect((dt as HTMLElement).shadowRoot?.textContent).toContain("Sign in");
+  const compactSearch = el.shadowRoot?.querySelector<HTMLElement>("jc-input.history-search");
+  expect(compactSearch).toBeTruthy();
+  expect(compactSearch?.shadowRoot?.querySelector(".compact-container")).toBeNull();
 
   // Switch to Users tab (local DB enabled -> Add User button present)
   tabs?.dispatchEvent(new CustomEvent("jc-tab-change", { detail: { id: "users" }, bubbles: true, composed: true }));
@@ -183,7 +223,7 @@ test("jc-security-view shows active sessions, session history, and local user ma
   el.parentElement?.remove();
 });
 
-test("jc-security-view disables local add/delete user actions when local auth is off or in viewer", async () => {
+test("jc-security-view disables local user actions when local auth is off and enables them in viewer when local DB is on", async () => {
   const ext = makeMockServices({ app: "designer", localAuthEnabled: false });
   const elExt = await mountSecurityView(ext.services);
   const tabsExt = elExt.shadowRoot?.querySelector("jc-tabs");
@@ -192,6 +232,10 @@ test("jc-security-view disables local add/delete user actions when local auth is
   await elExt.updateComplete;
   expect(elExt.shadowRoot?.textContent).toContain("Local DB: disabled");
   expect(elExt.shadowRoot?.textContent).not.toContain("Add User");
+  const extRoleButtons = Array.from(elExt.shadowRoot!.querySelectorAll("tbody jc-button")).filter(
+    (b) => b.textContent?.trim() === "Edit Roles",
+  );
+  expect(extRoleButtons.length).toBe(0);
   elExt.parentElement?.remove();
 
   const viewer = makeMockServices({ app: "viewer", localAuthEnabled: true });
@@ -200,7 +244,73 @@ test("jc-security-view disables local add/delete user actions when local auth is
   tabsViewer?.dispatchEvent(new CustomEvent("jc-tab-change", { detail: { id: "users" }, bubbles: true, composed: true }));
   await new Promise((r) => setTimeout(r, 0));
   await elViewer.updateComplete;
-  expect(elViewer.shadowRoot?.textContent).toContain("Read-only in Viewer");
-  expect(elViewer.shadowRoot?.textContent).not.toContain("Add User");
+  expect(elViewer.shadowRoot?.textContent).not.toContain("Read-only in Viewer");
+  expect(elViewer.shadowRoot?.textContent).toContain("Add User");
+  expect(elViewer.shadowRoot?.textContent).toContain("Roles");
+  expect(elViewer.shadowRoot?.textContent).toContain("admin");
+  expect(elViewer.shadowRoot?.textContent).toContain("viewer");
+
+  // Add User with multiple roles (viewer preselected + operator checked)
+  const addBtn = Array.from(elViewer.shadowRoot!.querySelectorAll<HTMLElement>("jc-button")).find((b) =>
+    b.textContent?.includes("Add User"),
+  )!;
+  addBtn.click();
+  await elViewer.updateComplete;
+
+  const form = elViewer.shadowRoot!.querySelector<HTMLFormElement>("#add-user-form")!;
+  const opCheckbox = Array.from(form.querySelectorAll<HTMLLabelElement>(".role-item"))
+    .find((l) => l.textContent?.includes("operator"))
+    ?.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  opCheckbox.checked = true;
+  opCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+  elViewer.newUsername = "alice";
+  elViewer.newPassword = "VeryStrongPassword!123";
+  await elViewer.updateComplete;
+  form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await new Promise((r) => setTimeout(r, 0));
+  await elViewer.updateComplete;
+
+  expect(viewer.api.createUser).toHaveBeenCalledWith({
+    username: "alice",
+    principal_type: "user",
+    password: "VeryStrongPassword!123",
+    must_change_password: false,
+  });
+  expect(viewer.api.putUserBindings).toHaveBeenCalledWith("u-new", [
+    { role_name: "viewer", scope_kind: "global" },
+    { role_name: "operator", scope_kind: "global" },
+  ]);
+
+  // Edit Roles on existing user bob (add operator alongside viewer)
+  viewer.api.putUserBindings.mockClear();
+  const bobRow = Array.from(elViewer.shadowRoot!.querySelectorAll("tbody tr")).find((tr) =>
+    tr.textContent?.includes("bob"),
+  )!;
+  const rolesBtn = Array.from(bobRow.querySelectorAll<HTMLElement>("jc-button")).find(
+    (b) => b.textContent?.trim() === "Edit Roles",
+  )!;
+  expect(rolesBtn.getAttribute("variant")).toBe("secondary");
+  const userGhostButtons = Array.from(elViewer.shadowRoot!.querySelectorAll("tbody jc-button")).filter(
+    (b) => b.getAttribute("variant") === "ghost",
+  );
+  expect(userGhostButtons.length).toBe(0);
+  rolesBtn.click();
+  await elViewer.updateComplete;
+
+  const editForm = elViewer.shadowRoot!.querySelector<HTMLFormElement>("#edit-roles-form")!;
+  const editOpCheckbox = Array.from(editForm.querySelectorAll<HTMLLabelElement>(".role-item"))
+    .find((l) => l.textContent?.includes("operator"))
+    ?.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  editOpCheckbox.checked = true;
+  editOpCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+  await elViewer.updateComplete;
+  editForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await new Promise((r) => setTimeout(r, 0));
+  await elViewer.updateComplete;
+
+  expect(viewer.api.putUserBindings).toHaveBeenCalledWith("u-bob", [
+    { role_name: "viewer", scope_kind: "global" },
+    { role_name: "operator", scope_kind: "global" },
+  ]);
   elViewer.parentElement?.remove();
 });

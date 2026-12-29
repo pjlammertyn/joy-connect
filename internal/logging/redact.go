@@ -216,6 +216,11 @@ func (h *RedactingHandler) redactMapAny(m map[string]any) map[string]any {
 	return cp
 }
 
+// ScrubText redacts PEM blocks, DSN userinfo credentials, and Bearer tokens from free-form text.
+func ScrubText(s string) string {
+	return scrubText(s)
+}
+
 func scrubText(s string) string {
 	if s == "" {
 		return s

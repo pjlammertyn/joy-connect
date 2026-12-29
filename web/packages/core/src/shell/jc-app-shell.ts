@@ -13,6 +13,7 @@ export interface NavItem {
   icon: IconName;
   labelKey: MessageKey;
   permission?: string;
+  role?: string;
 }
 
 export class JcAppShell extends SignalWatcher(LitElement) {
@@ -168,7 +169,9 @@ export class JcAppShell extends SignalWatcher(LitElement) {
     const loc = s.i18n.locale.get();
 
     const visibleNav = this.navItems.filter(
-      (item) => !item.permission || s.session.can(item.permission),
+      (item) =>
+        (!item.permission || s.session.can(item.permission)) &&
+        (!item.role || s.session.hasRole(item.role)),
     );
 
     return html`

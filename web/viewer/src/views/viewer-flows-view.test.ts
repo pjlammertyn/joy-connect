@@ -237,6 +237,7 @@ describe("jc-viewer-flows-view", () => {
 
     expect(view.shadowRoot!.querySelector("jc-messages-view")).toBeTruthy();
     expect(view.shadowRoot!.querySelector("jc-flow-canvas")).toBeNull();
+    expect(view.shadowRoot!.textContent).not.toContain("Outline Tables");
 
     const canvasBtn = Array.from(view.shadowRoot!.querySelectorAll<HTMLElement>("jc-button")).find(
       (b) => b.textContent?.trim() === "Canvas",
@@ -285,6 +286,15 @@ describe("jc-viewer-flows-view", () => {
     const tableText = table.shadowRoot!.textContent ?? "";
     expect(tableText).toContain("Activity");
     expect(tableText).toContain("12 / 420");
-    expect(table.shadowRoot!.querySelector("svg.mini-spark-svg")).toBeTruthy();
+    const mini = table.shadowRoot!.querySelector("svg.mini-spark-svg");
+    expect(mini).toBeTruthy();
+    expect(mini?.getAttribute("width")).toBe("96");
+    expect(mini?.getAttribute("height")).toBe("26");
+    const miniLine = mini?.querySelector("polyline.mini-line");
+    expect(miniLine?.getAttribute("fill")).toBe("none");
+    expect(miniLine?.getAttribute("stroke")).toBeTruthy();
+    const miniArea = mini?.querySelector("path.mini-area");
+    expect(miniArea?.getAttribute("fill")).toBeTruthy();
+    expect(miniArea?.getAttribute("fill-opacity")).toBeTruthy();
   });
 });

@@ -80,6 +80,15 @@ func isFlowExportRoute(cleanPath string) bool {
 	return ok && (afterFlow == "export" || strings.HasPrefix(afterFlow, "export/"))
 }
 
+func isViewerBlockedAdminRoute(cleanPath string) bool {
+	for _, pfx := range []string{"/api/v1/audit", "/api/v1/users", "/api/v1/roles", "/api/v1/sessions"} {
+		if cleanPath == pfx || strings.HasPrefix(cleanPath, pfx+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func isViewerAPIAllowed(method, cleanPath string) bool {
 	// Interactive Lua debugging and DAG simulation are Designer-only (SPEC §5.7, api.md §5.5).
 	if isDebugRoute(cleanPath) {
@@ -89,7 +98,12 @@ func isViewerAPIAllowed(method, cleanPath string) bool {
 	if isFlowExportRoute(cleanPath) {
 		return false
 	}
-	// All read-only API GET/HEAD routes (including /flows, /messages, /audit, /events, /metrics, /openapi.json)
+	// Audit trail, user/role management, and admin session management are Designer-only
+	// to minimize Viewer's attack surface. Self-service /api/v1/me/* and /api/v1/auth/* stay allowed.
+	if isViewerBlockedAdminRoute(cleanPath) {
+		return false
+	}
+	// All other read-only API GET/HEAD routes (including /flows, /messages, /events, /metrics, /openapi.json)
 	// are allowed through the Viewer BFF; Engine RBAC enforces permissions per user.
 	if method == "GET" || method == "HEAD" {
 		return true
@@ -111,8 +125,6 @@ func isViewerAPIAllowed(method, cleanPath string) bool {
 			"/api/v1/me/webauthn/step-up/begin",
 			"/api/v1/me/webauthn/step-up/finish",
 			"/api/v1/me/tokens",
-			"/api/v1/audit/verify",
-			"/api/v1/audit/export",
 			"/api/v1/client-errors":
 			return true
 		}

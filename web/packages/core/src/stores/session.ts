@@ -15,11 +15,19 @@ export class SessionStore {
   readonly error: Signal.State<string> = signal<string>("");
 
   readonly isAuthenticated = computed(() => this.me.get() !== null);
+  readonly isAdmin = computed(() => this.hasRole("admin"));
 
   constructor(private readonly api: ApiClient) {}
 
   can(permission: string): boolean {
     return this.permissions.get().includes(permission);
+  }
+
+  hasRole(roleName: string): boolean {
+    const bindings = this.me.get()?.bindings ?? [];
+    return bindings.some(
+      (b) => b.role_name === roleName && (!b.scope_kind || b.scope_kind === "global"),
+    );
   }
 
   async refreshMe(signalArg?: AbortSignal): Promise<MeResponse | null> {
