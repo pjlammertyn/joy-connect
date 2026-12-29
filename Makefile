@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-# Joy Connect reproducible build, verification, and supply-chain targets (SPEC.md §2.2, §12.3).
+# Joy Connect reproducible build, verification, and supply-chain targets (docs/dependencies.md, docs/operations.md).
 
 MODULE     := $(shell go list -m)
 VERSION    ?= dev
@@ -7,7 +7,7 @@ COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
 LDFLAGS    := -s -w -X $(MODULE)/internal/version.Version=$(VERSION) -X $(MODULE)/internal/version.Commit=$(COMMIT) -X $(MODULE)/internal/version.BuildDate=$(BUILD_DATE)
 
-.PHONY: all check-deps fmt vet test test-slim test-interop bench-quick build build-slim build-wasm-guest build-wasm-guest-js build-wasm-guests sbom verify-release
+.PHONY: all check-deps fmt vet test test-slim test-interop bench-quick build build-slim package-mllp-proxy build-wasm-guest build-wasm-guest-js build-wasm-guests sbom verify-release
 
 all: check-deps vet test build
 
@@ -47,6 +47,21 @@ build: build-wasm-guests
 	CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "$(LDFLAGS)" -o dist/joy-connect-designer ./cmd/joy-connect-designer
 	CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "$(LDFLAGS)" -o dist/joy-connect-viewer ./cmd/joy-connect-viewer
 	CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "$(LDFLAGS)" -o dist/joy-connect-mllp-proxy ./cmd/joy-connect-mllp-proxy
+	CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "$(LDFLAGS)" -o dist/joy-connect-allinone ./cmd/joy-connect-allinone
+
+package-mllp-proxy: build
+	$(eval PROXY_GOOS := $(shell go env GOOS))
+	$(eval PROXY_GOARCH := $(shell go env GOARCH))
+	CGO_ENABLED=0 go run -mod=readonly ./internal/tools/pkgproxy \
+		-binary dist/joy-connect-mllp-proxy \
+		-config configs/mllp-proxy.example.toml \
+		-license LICENSE \
+		-systemd deploy/systemd/joy-connect-mllp-proxy.service \
+		-windows-script deploy/windows/install-service.ps1 \
+		-goos $(PROXY_GOOS) \
+		-goarch $(PROXY_GOARCH) \
+		-version "$(VERSION)" \
+		-out "dist/joy-connect-mllp-proxy-$(VERSION)-$(PROXY_GOOS)-$(PROXY_GOARCH).zip"
 
 build-slim: build-wasm-guest
 	mkdir -p dist

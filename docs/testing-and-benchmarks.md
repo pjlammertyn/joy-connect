@@ -1,12 +1,12 @@
 # Testing, Benchmarks & Container Interop Guide
 
-This document describes how to run Joy Connect's scale benchmark harness, Go microbenchmarks, and real container interoperability suites (`SPEC.md` §14, §15, §16).
+This document describes how to run Joy Connect's scale benchmark harness, Go microbenchmarks, and real container interoperability suites.
 
 ## 1. CLI Scale Benchmark Harness (`cmd/joy-connect-bench`)
 
-`cmd/joy-connect-bench` exercises real subsystem hot paths against the §14 and §16 NFR targets:
+`cmd/joy-connect-bench` exercises real subsystem hot paths against Joy Connect's NFR targets:
 
-| Subcommand | Subsystem Validated | SPEC §14 / §16 Target |
+| Subcommand | Subsystem Validated | Target |
 |---|---|---|
 | `mllp` | MLLP listener + persistent sender + HL7 ACK + `livestore` T1 group commit (`ON_RECEIPT_STORED`) | Sustained ≥ 500 msg/s, ACK p99 < 20 ms |
 | `script` | Pooled ~30-line HL7 ADT Lua transformer (`internal/script`) | p99 < 2.0 ms per invocation |

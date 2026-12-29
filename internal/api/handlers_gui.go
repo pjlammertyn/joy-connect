@@ -705,14 +705,14 @@ var builtInConnectors = []ConnectorDescriptor{
 		Description:        "Receive DICOM C-STORE, C-ECHO, Modality Worklist C-FIND, Storage Commitment (N-ACTION), and MPPS (N-CREATE/N-SET).",
 		DefaultInboundType: "dicom",
 		Defaults: map[string]any{
-			"listen_address":    "127.0.0.1",
-			"called_ae":         "JOY_CONNECT_SCP",
-			"port":              11112,
-			"max_pdu":           16384,
-			"worklist_provider": false,
+			"listen_address":     "127.0.0.1",
+			"called_ae":          "JOY_CONNECT_SCP",
+			"port":               11112,
+			"max_pdu":            16384,
+			"worklist_provider":  false,
 			"storage_commitment": false,
-			"mpps_provider":     false,
-			"tls":               map[string]any{"enabled": true, "min_version": "1.2", "client_auth": "none"},
+			"mpps_provider":      false,
+			"tls":                map[string]any{"enabled": true, "min_version": "1.2", "client_auth": "none"},
 		},
 		Fields: appendFields(
 			[]ConnectorFieldSchema{
@@ -732,7 +732,7 @@ var builtInConnectors = []ConnectorDescriptor{
 		Type: "flow-reader", Kind: "input", Label: "Flow Reader", Category: "Cross-Flow",
 		Description:        "Receive durable, deduplicated hand-offs from upstream Flows.",
 		DefaultInboundType: "raw",
-		Defaults:    map[string]any{"accept_from": []string{}},
+		Defaults:           map[string]any{"accept_from": []string{}},
 		Fields: []ConnectorFieldSchema{
 			{Name: "accept_from", Type: "string", Label: "Accept From Flows (CSV)"},
 		},
@@ -758,7 +758,7 @@ var builtInConnectors = []ConnectorDescriptor{
 		Type: "hl7-to-fhir", Kind: "internal", Label: "HL7 v2 -> FHIR Mapper", Category: "Transform",
 		Description:         "Convert HL7 v2 ADT/ORU/ORM into FHIR R4 Bundles via std.v2tofhir.",
 		DefaultOutboundType: "fhir",
-		Defaults:    map[string]any{"fhir_version": "R4"},
+		Defaults:            map[string]any{"fhir_version": "R4"},
 		Fields: []ConnectorFieldSchema{
 			{Name: "fhir_version", Type: "enum", Label: "FHIR Version", Default: "R4", Enum: []string{"R4", "R4B", "R5"}},
 		},
@@ -767,7 +767,7 @@ var builtInConnectors = []ConnectorDescriptor{
 		Type: "dicom-deidentify", Kind: "internal", Label: "DICOM De-identifier (PS3.15)", Category: "DICOM",
 		Description:         "Apply PS3.15 Basic Application Level Confidentiality Profile with keyed UID/date mapping.",
 		DefaultOutboundType: "dicom",
-		Defaults:    map[string]any{"profile": "basic", "reject_burned_in": true, "date_shift_days": 30},
+		Defaults:            map[string]any{"profile": "basic", "reject_burned_in": true, "date_shift_days": 30},
 		Fields: []ConnectorFieldSchema{
 			{Name: "secret_ref", Type: "secret-ref", Label: "HMAC Secret Ref", Required: true},
 			{Name: "retain_uids", Type: "boolean", Label: "Retain UIDs", Default: false},
@@ -1124,7 +1124,7 @@ var builtInConnectors = []ConnectorDescriptor{
 		Type: "dicom-worklist", Kind: "output", Label: "DICOM Worklist Upsert", Category: "DICOM",
 		Description:         "Feed the local Modality Worklist SCP store (upsert / cancel / delete).",
 		DefaultOutboundType: "dicom",
-		Defaults:    map[string]any{"operation": "upsert"},
+		Defaults:            map[string]any{"operation": "upsert"},
 		Fields: []ConnectorFieldSchema{
 			{Name: "operation", Type: "enum", Label: "Operation", Default: "upsert", Enum: []string{"upsert", "cancel", "delete"}},
 		},
@@ -1133,7 +1133,7 @@ var builtInConnectors = []ConnectorDescriptor{
 		Type: "dicom-commit", Kind: "output", Label: "DICOM Storage Commitment SCU", Category: "DICOM",
 		Description:         "Request Storage Commitment (N-ACTION) from a remote AE and receive N-EVENT-REPORT status.",
 		DefaultOutboundType: "dicom",
-		Defaults:    map[string]any{"calling_ae": "JOY_CONNECT", "wait_same_assoc": true},
+		Defaults:            map[string]any{"calling_ae": "JOY_CONNECT", "wait_same_assoc": true},
 		Fields: []ConnectorFieldSchema{
 			{Name: "calling_ae", Type: "string", Label: "Calling AE", Default: "JOY_CONNECT", Required: true},
 			{Name: "called_ae", Type: "string", Label: "Called AE", Required: true},
@@ -1145,7 +1145,7 @@ var builtInConnectors = []ConnectorDescriptor{
 		Type: "dicom-mpps", Kind: "output", Label: "DICOM MPPS SCU", Category: "DICOM",
 		Description:         "Send Modality Performed Procedure Step (N-CREATE / N-SET) exam & dose updates to a remote RIS/PACS AE.",
 		DefaultOutboundType: "dicom",
-		Defaults:    map[string]any{"calling_ae": "JOY_CONNECT", "action": "create"},
+		Defaults:            map[string]any{"calling_ae": "JOY_CONNECT", "action": "create"},
 		Fields: []ConnectorFieldSchema{
 			{Name: "calling_ae", Type: "string", Label: "Calling AE", Default: "JOY_CONNECT", Required: true},
 			{Name: "called_ae", Type: "string", Label: "Called AE", Required: true},
@@ -1158,7 +1158,7 @@ var builtInConnectors = []ConnectorDescriptor{
 		Type: "dicomweb-sender", Kind: "output", Label: "DICOMweb STOW-RS Sender", Category: "DICOM",
 		Description:         "Stream DICOM Part 10 instances over multipart/related STOW-RS.",
 		DefaultOutboundType: "dicom",
-		Defaults:    map[string]any{"partial_ok": false},
+		Defaults:            map[string]any{"partial_ok": false},
 		Fields: []ConnectorFieldSchema{
 			{Name: "base_url", Type: "string", Label: "DICOMweb Base URL", Required: true},
 			{Name: "study_uid", Type: "string", Label: "Study UID (optional)"},

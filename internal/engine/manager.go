@@ -123,34 +123,34 @@ type Options struct {
 
 // Manager owns all deployed Flow runtimes cleanly without global mutable state.
 type Manager struct {
-	flows         *flows.Store
-	live          *livestore.Store
-	db            *sqlite.Store
-	cluster       *cluster.Coordinator
+	flows             *flows.Store
+	live              *livestore.Store
+	db                *sqlite.Store
+	cluster           *cluster.Coordinator
 	vfsReg            *vfs.Registry
 	fileSeen          *fileconn.SeenStore
 	scriptCheckpoints *scriptconn.CheckpointStore
 	script            *script.Engine
-	lookups       *script.LookupStore
-	blobs         *blob.Store
-	connections   *connections.Store
-	libraries     *library.Store
-	flowRouter    *flowconn.Router
-	modReg        *modules.Registry
-	httpTransport http.RoundTripper
-	smtpDialer    func(ctx context.Context, addr string) (net.Conn, error)
-	dicomDial     dicomnet.DialFunc
-	clk           jclk.Clock
-	cwClk         clockwork.Clock
-	reg           *metrics.Registry
-	telemetry     *telemetry.Provider
-	log           *slog.Logger
-	ssePublish     func(event string, payload any)
-	listenFn       func(network, addr string) (net.Listener, error)
-	dialFn         func(ctx context.Context, network, addr string) (net.Conn, error)
-	secretResolver func(ctx context.Context, name string) (string, error)
-	memSend        MemorySendHook
-	drainTimeout  time.Duration
+	lookups           *script.LookupStore
+	blobs             *blob.Store
+	connections       *connections.Store
+	libraries         *library.Store
+	flowRouter        *flowconn.Router
+	modReg            *modules.Registry
+	httpTransport     http.RoundTripper
+	smtpDialer        func(ctx context.Context, addr string) (net.Conn, error)
+	dicomDial         dicomnet.DialFunc
+	clk               jclk.Clock
+	cwClk             clockwork.Clock
+	reg               *metrics.Registry
+	telemetry         *telemetry.Provider
+	log               *slog.Logger
+	ssePublish        func(event string, payload any)
+	listenFn          func(network, addr string) (net.Listener, error)
+	dialFn            func(ctx context.Context, network, addr string) (net.Conn, error)
+	secretResolver    func(ctx context.Context, name string) (string, error)
+	memSend           MemorySendHook
+	drainTimeout      time.Duration
 
 	mu               sync.RWMutex
 	archiveLoader    ArchiveDetailLoader
@@ -190,26 +190,26 @@ type deployedFlow struct {
 	listeners     []*mllp.Listener
 	listenersByID map[string]*mllp.Listener
 	httpServers   []*http.Server
-	senders     map[string]*mllp.Sender
-	filePollers []*fileconn.Poller
-	fileWriters map[string]*fileconn.Writer
-	dbPollers   []*dbconn.Poller
-	dbWriters   map[string]*dbconn.Writer
-	docWriters  map[string]*docconn.Writer
-	smtpSenders map[string]*smtpconn.Sender
-	httpClients map[string]*httpx.Client
-	vfsClosers  []vfs.FS
-	wakeCh      map[string]chan struct{}
+	senders       map[string]*mllp.Sender
+	filePollers   []*fileconn.Poller
+	fileWriters   map[string]*fileconn.Writer
+	dbPollers     []*dbconn.Poller
+	dbWriters     map[string]*dbconn.Writer
+	docWriters    map[string]*docconn.Writer
+	smtpSenders   map[string]*smtpconn.Sender
+	httpClients   map[string]*httpx.Client
+	vfsClosers    []vfs.FS
+	wakeCh        map[string]chan struct{}
 
 	mu              sync.RWMutex
 	state           FlowState
 	paused          atomic.Bool
 	lastStatusPubNs atomic.Int64
 	lastErr         string
-	deployedAt int64
-	startedAt  int64
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	deployedAt      int64
+	startedAt       int64
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
 
 	waitMu  sync.Mutex
 	waiters map[int64]chan completionNotice
@@ -288,43 +288,43 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 
 	m := &Manager{
-		flows:            opts.Flows,
-		live:             opts.Live,
-		db:               opts.DB,
-		cluster:          opts.Cluster,
+		flows:             opts.Flows,
+		live:              opts.Live,
+		db:                opts.DB,
+		cluster:           opts.Cluster,
 		vfsReg:            vfsReg,
 		fileSeen:          fileSeen,
 		scriptCheckpoints: scriptCheckpoints,
 		script:            scr,
-		lookups:          lookups,
-		blobs:            opts.Blobs,
-		connections:      opts.Connections,
-		libraries:        opts.Libraries,
-		flowRouter:       opts.FlowRouter,
-		modReg:           modReg,
-		httpTransport:    opts.HTTPTransport,
-		smtpDialer:       opts.SMTPDialer,
-		dicomDial:        opts.DICOMDial,
-		clk:              clk,
-		cwClk:            clockwork.NewRealClock(),
-		reg:              reg,
-		telemetry:        opts.Telemetry,
-		log:              opts.Logger,
-		ssePublish:       opts.SSEPublish,
-		listenFn:         listenFn,
-		dialFn:           dialFn,
-		secretResolver:   opts.SecretResolver,
-		memSend:          opts.MemorySend,
-		drainTimeout:     drainTimeout,
-		deployed:         make(map[string]*deployedFlow),
-		archiveLoader:    opts.ArchiveLoader,
-		allowGlobalMap:   opts.AllowGlobalMap,
-		globalMap:        script.NewSharedMap(64<<20, 65536),
-		flowGlobals:      make(map[string]*script.SharedMap),
-		debugMaxSessions: debugMax,
-		debugIdleTimeout: debugIdle,
-		debugSessions:    make(map[string]*debugSession),
-		debugEventCb:     opts.DebugEventHandler,
+		lookups:           lookups,
+		blobs:             opts.Blobs,
+		connections:       opts.Connections,
+		libraries:         opts.Libraries,
+		flowRouter:        opts.FlowRouter,
+		modReg:            modReg,
+		httpTransport:     opts.HTTPTransport,
+		smtpDialer:        opts.SMTPDialer,
+		dicomDial:         opts.DICOMDial,
+		clk:               clk,
+		cwClk:             clockwork.NewRealClock(),
+		reg:               reg,
+		telemetry:         opts.Telemetry,
+		log:               opts.Logger,
+		ssePublish:        opts.SSEPublish,
+		listenFn:          listenFn,
+		dialFn:            dialFn,
+		secretResolver:    opts.SecretResolver,
+		memSend:           opts.MemorySend,
+		drainTimeout:      drainTimeout,
+		deployed:          make(map[string]*deployedFlow),
+		archiveLoader:     opts.ArchiveLoader,
+		allowGlobalMap:    opts.AllowGlobalMap,
+		globalMap:         script.NewSharedMap(64<<20, 65536),
+		flowGlobals:       make(map[string]*script.SharedMap),
+		debugMaxSessions:  debugMax,
+		debugIdleTimeout:  debugIdle,
+		debugSessions:     make(map[string]*debugSession),
+		debugEventCb:      opts.DebugEventHandler,
 	}
 	if m.flowRouter == nil && opts.DB != nil {
 		m.flowRouter, _ = flowconn.NewRouter(opts.DB, opts.Blobs, flowconn.TargetSubmitFunc(func(ctx context.Context, targetFlowID, targetNodeID string, payload []byte, meta map[string]string) (int64, error) {
@@ -1150,21 +1150,21 @@ func (m *Manager) compileFlow(ctx context.Context, fl *flows.Flow, libs map[stri
 	}
 
 	df := &deployedFlow{
-		mgr:         m,
-		flow:        fl,
-		def:         def,
-		schema:      schema,
-		preset:      preset,
-		globalMap:   m.getFlowGlobalMap(fl.ID),
-		preprocess:  pre,
-		postprocess: post,
-		onDeploy:    onDep,
-		onUndeploy:  onUndep,
-		nodeScripts: make(map[string]*nodeCompiledScripts),
-		edgeScripts: make(map[string]*edgeCompiledScripts),
-		edgeMeta:    make(map[string]flows.Edge),
-		adj:         make(map[string][]string),
-		nodeByID:    make(map[string]flows.Node),
+		mgr:           m,
+		flow:          fl,
+		def:           def,
+		schema:        schema,
+		preset:        preset,
+		globalMap:     m.getFlowGlobalMap(fl.ID),
+		preprocess:    pre,
+		postprocess:   post,
+		onDeploy:      onDep,
+		onUndeploy:    onUndep,
+		nodeScripts:   make(map[string]*nodeCompiledScripts),
+		edgeScripts:   make(map[string]*edgeCompiledScripts),
+		edgeMeta:      make(map[string]flows.Edge),
+		adj:           make(map[string][]string),
+		nodeByID:      make(map[string]flows.Node),
 		senders:       make(map[string]*mllp.Sender),
 		listenersByID: make(map[string]*mllp.Listener),
 		fileWriters:   make(map[string]*fileconn.Writer),
@@ -2078,13 +2078,13 @@ func (m *Manager) loadStdServerTLS(ctx context.Context, p *mllpServerTLSProps) (
 		return nil, fmt.Errorf("tls.key_ref: %w", err)
 	}
 	if len(certPEM) == 0 && certFile != "" {
-		certPEM, err = os.ReadFile(certFile)
+		certPEM, err = os.ReadFile(certFile) // #nosec G304 -- operator-configured TLS certificate file path
 		if err != nil {
 			return nil, fmt.Errorf("read tls.cert_file: %w", err)
 		}
 	}
 	if len(keyPEM) == 0 && keyFile != "" {
-		keyPEM, err = os.ReadFile(keyFile)
+		keyPEM, err = os.ReadFile(keyFile) // #nosec G304 -- operator-configured TLS key file path
 		if err != nil {
 			return nil, fmt.Errorf("read tls.key_file: %w", err)
 		}
@@ -2113,7 +2113,7 @@ func (m *Manager) loadStdServerTLS(ctx context.Context, p *mllpServerTLSProps) (
 			return nil, fmt.Errorf("tls.client_ca_ref: %w", err)
 		}
 		if len(caPEM) == 0 && caFile != "" {
-			caPEM, err = os.ReadFile(caFile)
+			caPEM, err = os.ReadFile(caFile) // #nosec G304 -- operator-configured TLS CA file path
 			if err != nil {
 				return nil, fmt.Errorf("read tls.client_ca_file: %w", err)
 			}

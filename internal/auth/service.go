@@ -1302,8 +1302,9 @@ func (s *Service) AuthenticateSession(ctx context.Context, sessionID, expectedAp
 		sess.LastSeenAt = now
 		if shouldFlush {
 			db := s.db
-			go func(id string, ts int64) {
-				fCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			baseCtx := context.WithoutCancel(ctx)
+			go func(parent context.Context, id string, ts int64) {
+				fCtx, cancel := context.WithTimeout(parent, 2*time.Second)
 				defer cancel()
 				_ = db.Submit(fCtx, sqlite.Unit{
 					Flow: "_auth",
@@ -1313,7 +1314,7 @@ func (s *Service) AuthenticateSession(ctx context.Context, sessionID, expectedAp
 						return err
 					},
 				})
-			}(storedID, nowNs)
+			}(baseCtx, storedID, nowNs)
 		}
 	}
 

@@ -8,7 +8,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +22,9 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/cluster"
 	"github.com/pjlammertyn/joy-connect/internal/config"
+	"github.com/pjlammertyn/joy-connect/internal/flows"
+	"github.com/pjlammertyn/joy-connect/internal/livestore"
+	"github.com/pjlammertyn/joy-connect/internal/msglog"
 	"github.com/pjlammertyn/joy-connect/internal/ops"
 	"github.com/pjlammertyn/joy-connect/internal/secrets"
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
@@ -903,5 +908,365 @@ func TestFinalCMDCoverageBoost(t *testing.T) {
 	_ = os.Remove(mkFile)
 	if code := runWithOptions([]string{"storage", "compact", "--config", cfgPath}, &stdout, &stderr, opts); code != 1 {
 		t.Fatalf("storage compact missing master key: code=%d", code)
+	}
+}
+
+func TestFlowInstallDemosCLI(t *testing.T) {
+	cfgPath, _, _ := writeCLITestEnv(t)
+	fc := clock.NewFake(time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
+	opts := runOptions{
+		ctx:            context.Background(),
+		clock:          fc,
+		argon2Override: &cliFastArgon2,
+		lookupEnv:      func(string) (string, bool) { return "", false },
+	}
+	runCLI := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := runWithOptions(args, &out, &errBuf, opts)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, _ := runCLI("flow", "install-demos", "-bogus"); code != 2 {
+		t.Fatalf("bad flag: code=%d, want 2", code)
+	}
+	if code, _, _ := runCLI("flow", "install-demos", "--config", "/no/such/config.toml"); code != 1 {
+		t.Fatalf("missing config: code=%d, want 1", code)
+	}
+
+	// Fresh install with --json
+	code, outStr, errStr := runCLI("flow", "install-demos", "--config", cfgPath, "--json")
+	if code != 0 {
+		t.Fatalf("install-demos json failed: code=%d err=%s", code, errStr)
+	}
+	var installed []flows.Flow
+	if err := json.Unmarshal([]byte(outStr), &installed); err != nil || len(installed) == 0 {
+		t.Fatalf("unexpected json output: len=%d err=%v out=%q", len(installed), err, outStr)
+	}
+
+	// Second run updates existing demo flows, text output
+	code, outStr, errStr = runCLI("flow", "install-demos", "--config", cfgPath)
+	if code != 0 || !strings.Contains(outStr, "rev=") {
+		t.Fatalf("install-demos update failed: code=%d out=%q err=%q", code, outStr, errStr)
+	}
+}
+
+func TestRunBackgroundMsglogLoop(t *testing.T) {
+	cfgPath, dataDir, _ := writeCLITestEnv(t)
+	cfg, err := config.LoadEngine(cfgPath, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadEngine: %v", err)
+	}
+	fc := clock.Real()
+	opts := runOptions{
+		ctx:            context.Background(),
+		clock:          fc,
+		argon2Override: &cliFastArgon2,
+		lookupEnv:      func(string) (string, bool) { return "", false },
+	}
+	cpDB, audStore, _, idg, err := openControlStores(cfg, opts)
+	if err != nil {
+		t.Fatalf("openControlStores: %v", err)
+	}
+	defer func() {
+		_ = audStore.Close()
+		_ = cpDB.Close()
+	}()
+
+	flowStore, err := flows.NewStore(cpDB, fc, idg, nil)
+	if err != nil {
+		t.Fatalf("flows.NewStore: %v", err)
+	}
+	fl, err := flowStore.Create(context.Background(), flows.CreateInput{
+		Name:    "bg-loop-flow",
+		Enabled: true,
+		Definition: flows.Definition{
+			Storage: flows.StorageConfig{Preset: flows.PresetProduction},
+			Nodes: []flows.Node{
+				{ID: "in1", Kind: flows.NodeInput, Type: "mllp"},
+				{ID: "out1", Kind: flows.NodeOutput, Type: "mllp"},
+			},
+			Edges: []flows.Edge{{From: "in1", To: "out1"}},
+		},
+		ActorID: "test",
+	})
+	if err != nil {
+		t.Fatalf("flowStore.Create: %v", err)
+	}
+
+	liveStore, err := livestore.New(cpDB, fc, idg)
+	if err != nil {
+		t.Fatalf("livestore.New: %v", err)
+	}
+	oldTs := time.Now().Add(-10 * time.Minute).UTC().UnixNano()
+	msgID, err := liveStore.NextMessageID(context.Background(), fl.ID)
+	if err != nil {
+		t.Fatalf("NextMessageID: %v", err)
+	}
+	if err := liveStore.RecordReceiptT1(context.Background(), livestore.ReceiptInput{
+		FlowID:       fl.ID,
+		MessageID:    msgID,
+		SourceNodeID: "in1",
+		ReceivedAtNs: oldTs,
+		MessageType:  "ADT^A01",
+		InboundType:  "hl7v2",
+		RawPayload:   []byte("MSH|^~\\&|A|B|C|D|20261213||ADT^A01|1|P|2.5\r"),
+		Preset:       flows.PresetProduction,
+	}); err != nil {
+		t.Fatalf("RecordReceiptT1: %v", err)
+	}
+	if err := liveStore.CommitFanoutT2(context.Background(), livestore.FanoutInput{
+		FlowID:      fl.ID,
+		MessageID:   msgID,
+		MessageType: "ADT^A01",
+		Preset:      flows.PresetProduction,
+		Source:      livestore.NodeOutcome{NodeID: "in1", NodeKind: "input", NodeSeq: 0, Status: livestore.StatusTransformed},
+		Children:    []livestore.NodeOutcome{{NodeID: "out1", NodeKind: "output", NodeSeq: 1, Status: livestore.StatusSent}},
+	}); err != nil {
+		t.Fatalf("CommitFanoutT2: %v", err)
+	}
+
+	cat, err := msglog.NewCatalog(cpDB, fc, filepath.Join(dataDir, "parquet"))
+	if err != nil {
+		t.Fatalf("msglog.NewCatalog: %v", err)
+	}
+	codec := msglog.NewParquetCodec()
+	flusher, err := msglog.NewFlusher(cpDB, cat, codec, fc, idg)
+	if err != nil {
+		t.Fatalf("msglog.NewFlusher: %v", err)
+	}
+	compactor, err := msglog.NewCompactor(cat, codec, codec, fc, idg)
+	if err != nil {
+		t.Fatalf("msglog.NewCompactor: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2300*time.Millisecond)
+	defer cancel()
+	runBackgroundMsglogLoop(
+		ctx,
+		cpDB,
+		flowStore,
+		cat,
+		flusher,
+		compactor,
+		"srv-test",
+		100*time.Millisecond,
+		time.Hour,
+		true,
+		1024*1024,
+		nil,
+		logger,
+	)
+	if !strings.Contains(logBuf.String(), "flushed messages to parquet") {
+		t.Fatalf("expected flush log line, got:\n%s", logBuf.String())
+	}
+
+	// Cancelled context returns immediately without waiting for startup timer.
+	cCtx, cCancel := context.WithCancel(context.Background())
+	cCancel()
+	runBackgroundMsglogLoop(cCtx, cpDB, flowStore, cat, flusher, compactor, "srv-test", time.Second, time.Hour, false, 0, nil, logger)
+}
+
+func TestCLISubcommandMargin(t *testing.T) {
+	cfgPath, _, _ := writeCLITestEnv(t)
+	fc := clock.NewFake(time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
+	opts := runOptions{
+		ctx:            context.Background(),
+		clock:          fc,
+		argon2Override: &cliFastArgon2,
+		lookupEnv:      func(string) (string, bool) { return "", false },
+	}
+	runCLI := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := runWithOptions(args, &out, &errBuf, opts)
+		return code, out.String(), errBuf.String()
+	}
+
+	// Install demos first so flow list and flow export exercise non-empty loops.
+	if code, _, errStr := runCLI("flow", "install-demos", "--config", cfgPath); code != 0 {
+		t.Fatalf("install-demos: code=%d err=%s", code, errStr)
+	}
+	if code, outStr, errStr := runCLI("flow", "list", "--config", cfgPath); code != 0 || !strings.Contains(outStr, "enabled=") {
+		t.Fatalf("flow list text: code=%d out=%q err=%q", code, outStr, errStr)
+	}
+	if code, outStr, errStr := runCLI("flow", "list", "--config", cfgPath, "--json"); code != 0 || !strings.Contains(outStr, `"name"`) {
+		t.Fatalf("flow list json: code=%d out=%q err=%q", code, outStr, errStr)
+	}
+	if code, _, _ := runCLI("flow", "list", "-bogus"); code != 2 {
+		t.Fatalf("flow list bad flag: code=%d", code)
+	}
+	if code, _, _ := runCLI("flow", "list", "--config", "/no/such/config.toml"); code != 1 {
+		t.Fatalf("flow list missing config: code=%d", code)
+	}
+	if code, _, _ := runCLI("flow", "export", "-bogus"); code != 2 {
+		t.Fatalf("flow export bad flag: code=%d", code)
+	}
+	if code, _, _ := runCLI("flow", "export", "--config", "/no/such/config.toml", "--flow", "x"); code != 1 {
+		t.Fatalf("flow export missing config: code=%d", code)
+	}
+
+	// Export first installed demo flow.
+	_, listJSON, _ := runCLI("flow", "list", "--config", cfgPath, "--json")
+	var fls []flows.Flow
+	if err := json.Unmarshal([]byte(listJSON), &fls); err != nil || len(fls) == 0 {
+		t.Fatalf("unmarshal flows: len=%d err=%v", len(fls), err)
+	}
+	outYAML := filepath.Join(t.TempDir(), "exported.yaml")
+	if code, _, errStr := runCLI("flow", "export", "--config", cfgPath, "--flow", fls[0].ID, "--out", outYAML); code != 0 {
+		t.Fatalf("flow export --out: code=%d err=%s", code, errStr)
+	}
+
+	// Bad flags / unknown subcommands across CLI groups.
+	for _, argv := range [][]string{
+		{},
+		{"user"},
+		{"user", "bogus"},
+		{"user", "create", "-bogus"},
+		{"user", "unlock", "-bogus"},
+		{"secrets"},
+		{"secrets", "bogus"},
+		{"secrets", "set", "-bogus"},
+		{"secrets", "delete", "-bogus"},
+		{"secrets", "list", "-bogus"},
+		{"secrets", "rotate", "-bogus"},
+		{"audit"},
+		{"audit", "bogus"},
+		{"audit", "verify", "-bogus"},
+		{"audit", "export", "-bogus"},
+		{"storage"},
+		{"storage", "bogus"},
+		{"storage", "compact", "-bogus"},
+		{"storage", "rescan", "-bogus"},
+		{"storage", "verify", "-bogus"},
+		{"storage", "purge", "-bogus"},
+		{"storage", "reindex", "-bogus"},
+		{"backup"},
+		{"backup", "bogus"},
+		{"completion", "invalid-shell"},
+	} {
+		if code, _, _ := runCLI(argv...); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", argv, code)
+		}
+	}
+
+	// Shell completions
+	for _, sh := range []string{"bash", "zsh", "powershell"} {
+		if code, outStr, errStr := runCLI("completion", sh); code != 0 || strings.TrimSpace(outStr) == "" {
+			t.Fatalf("completion %s: code=%d err=%q", sh, code, errStr)
+		}
+	}
+}
+
+func TestRunServeGracefulShutdown(t *testing.T) {
+	cfgPath, _, _ := writeCLITestEnv(t)
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clusterCfg := filepath.Join(t.TempDir(), "cluster.toml")
+	extra := "\n[audit.anchor]\ndaily = true\n"
+	if err := os.WriteFile(clusterCfg, append(rawCfg, []byte(extra)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pr, pw := io.Pipe()
+	go func() {
+		defer func() { _ = pr.Close() }()
+		buf := make([]byte, 4096)
+		var seen strings.Builder
+		for {
+			n, rErr := pr.Read(buf)
+			if n > 0 && ctx.Err() == nil {
+				seen.Write(buf[:n])
+				if strings.Contains(seen.String(), "listening on") {
+					cancel()
+				}
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+	var stderr bytes.Buffer
+	code := runWithOptions([]string{"serve", "--config", clusterCfg}, pw, &stderr, runOptions{
+		ctx:            ctx,
+		clock:          clock.Real(),
+		argon2Override: &cliFastArgon2,
+		lookupEnv:      func(string) (string, bool) { return "", false },
+		listener:       ln,
+	})
+	_ = pw.Close()
+	if code != 0 {
+		t.Fatalf("runServe graceful shutdown: code=%d stderr=%s", code, stderr.String())
+	}
+}
+
+func TestCLIAdditionalErrorPaths(t *testing.T) {
+	tmp := t.TempDir()
+	missing := filepath.Join(tmp, "missing.toml")
+	opts := runOptions{
+		ctx:            context.Background(),
+		clock:          clock.Real(),
+		argon2Override: &cliFastArgon2,
+		lookupEnv:      func(string) (string, bool) { return "", false },
+	}
+	for _, argv := range [][]string{
+		{"user", "create", "--config", missing, "--username", "alice", "--password", "Str0ng!Pass1234"},
+		{"user", "unlock", "--config", missing, "--username", "alice"},
+		{"user", "revoke-all", "--config", missing, "--username", "alice"},
+		{"audit", "verify", "--config", missing},
+		{"audit", "export", "--config", missing},
+		{"storage", "compact", "--config", missing},
+		{"storage", "rescan", "--config", missing},
+		{"storage", "verify", "--config", missing},
+		{"storage", "purge", "--config", missing, "--flow", "f1", "--ids", "1"},
+		{"storage", "reindex", "--config", missing, "--flow", "f1"},
+		{"flow", "import", "--config", missing, "--file", filepath.Join(tmp, "x.yaml")},
+		{"flow", "install-demos", "--config", missing},
+		{"backup", "--config", missing, "--out", filepath.Join(tmp, "bk")},
+		{"backup", "verify", "--in", filepath.Join(tmp, "nope")},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runWithOptions(argv, &stdout, &stderr, opts); code == 0 {
+			t.Fatalf("expected non-zero exit for %v", argv)
+		}
+	}
+
+	// Verify runFlowInstallDemos with --config pointing at a fresh env and runStoragePurgeImpl with missing flow.
+	cfgPath, _, _ := writeCLITestEnv(t)
+	var stdout, stderr bytes.Buffer
+	if code := runWithOptions([]string{"storage", "purge", "--config", cfgPath, "--flow", "no-flow", "--ids", "1,2,3", "--reason", "test"}, &stdout, &stderr, opts); code != 0 && code != 1 {
+		t.Fatalf("unexpected purge exit code: %d stderr=%s", code, stderr.String())
+	}
+	// Verify runBackupComplete rejects missing out dir flag / missing key file.
+	if code := runWithOptions([]string{"backup", "--config", cfgPath}, &stdout, &stderr, opts); code != 2 {
+		t.Fatalf("backup missing --out: code=%d, want 2", code)
+	}
+	if code := runWithOptions([]string{"backup", "--config", cfgPath, "--out", filepath.Join(tmp, "bk-enc"), "--encrypt", "--backup-key-file", filepath.Join(tmp, "no.key")}, &stdout, &stderr, opts); code != 1 {
+		t.Fatalf("backup missing key file: code=%d, want 1", code)
+	}
+	if code := runWithOptions([]string{"backup", "verify", "--in", filepath.Join(tmp, "nope"), "--json"}, &stdout, &stderr, opts); code != 1 {
+		t.Fatalf("backup verify missing dir json: code=%d, want 1", code)
+	}
+	// Verify runFlowExport text to stdout.
+	_ = runWithOptions([]string{"flow", "install-demos", "--config", cfgPath}, &stdout, &stderr, opts)
+	stdout.Reset()
+	_ = runWithOptions([]string{"flow", "list", "--config", cfgPath, "--json"}, &stdout, &stderr, opts)
+	var fls []flows.Flow
+	if err := json.Unmarshal(stdout.Bytes(), &fls); err == nil && len(fls) > 0 {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runWithOptions([]string{"flow", "export", "--config", cfgPath, "--flow", fls[0].ID}, &stdout, &stderr, opts); code != 0 || !strings.Contains(stdout.String(), "apiVersion:") {
+			t.Fatalf("flow export stdout: code=%d err=%s", code, stderr.String())
+		}
 	}
 }

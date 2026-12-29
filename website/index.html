@@ -1,0 +1,2341 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="generator" content="Joy Connect" />
+  <meta name="theme-color" content="#0e131b" />
+  <title>Joy Connect — Pure-Go Healthcare Integration Engine</title>
+  <meta name="description" content="Pure-Go (CGO_ENABLED=0) static-binary healthcare integration engine for HL7 v2, FHIR R4/R5, DICOM, File/VFS, and HTTP/SOAP/GraphQL/gRPC with split-origin PHI isolation, sandboxed Lua/JS scripting, and sub-5 ms Parquet archive search." />
+  <link rel="icon" href="assets/joy-connect-logo.svg" type="image/svg+xml" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e131b;
+      --bg-elev: #131b26;
+      --bg-card: #161f2d;
+      --bg-card-strong: #1c2738;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.34);
+      --text: #edf2fa;
+      --text-muted: #98a6bc;
+      --accent: #5c9eff;
+      --accent-dim: rgba(92, 158, 255, 0.12);
+      --cyan: #39c4d4;
+      --cyan-dim: rgba(57, 196, 212, 0.12);
+      --emerald: #3cd07d;
+      --emerald-dim: rgba(60, 208, 125, 0.11);
+      --amber: #f2a93b;
+      --amber-dim: rgba(242, 169, 59, 0.12);
+      --purple: #b18dff;
+      --radius: 18px;
+      --radius-sm: 11px;
+      --max-w: 1200px;
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+      --shadow-glow: 0 10px 30px rgba(0, 0, 0, 0.32);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      overflow-x: clip;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      overflow-x: clip;
+      background:
+        radial-gradient(920px 500px at 50% -10%, rgba(92, 158, 255, 0.11), transparent 65%),
+        radial-gradient(640px 420px at 88% 8%, rgba(57, 196, 212, 0.08), transparent 65%),
+        var(--bg);
+    }
+
+    /* Subtle architectural blueprint grid backdrop */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: -1;
+      background-image:
+        linear-gradient(to right, rgba(148, 163, 184, 0.03) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.03) 1px, transparent 1px);
+      background-size: 44px 44px;
+      mask-image: radial-gradient(ellipse 85% 75% at 50% 20%, #000 35%, transparent 100%);
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    code.inline {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      padding: 0.1em 0.38em;
+      border-radius: 5px;
+      background: rgba(148, 163, 184, 0.1);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      color: #dbeafe;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 6px;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .skip-link {
+      position: fixed;
+      inset-block-start: -120px;
+      inset-inline-start: 16px;
+      z-index: 999;
+      background: var(--accent);
+      color: #071326;
+      font-weight: 700;
+      padding: 0.65rem 1.1rem;
+      border-radius: 999px;
+    }
+
+    .skip-link:focus {
+      inset-block-start: 16px;
+    }
+
+    .container {
+      width: min(100% - 2rem, var(--max-w));
+      margin-inline: auto;
+    }
+
+    @media (max-width: 480px) {
+      .container {
+        width: min(100% - 1.5rem, var(--max-w));
+      }
+    }
+
+    /* Native CSS scroll-driven progress indicator */
+    .scroll-progress {
+      position: fixed;
+      inset-block-start: 0;
+      inset-inline: 0;
+      height: 2px;
+      z-index: 120;
+      background: linear-gradient(90deg, var(--cyan), var(--accent), var(--emerald));
+      transform-origin: 0 50%;
+      transform: scaleX(0);
+      pointer-events: none;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      @supports (animation-timeline: scroll()) {
+        @keyframes progress-grow {
+          from { transform: scaleX(0); }
+          to { transform: scaleX(1); }
+        }
+        .scroll-progress {
+          animation: progress-grow linear both;
+          animation-timeline: scroll(root block);
+        }
+      }
+    }
+
+    /* Header & Size-Aware Responsive Popover Navigation */
+    .site-header {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 100;
+      background: rgba(14, 19, 27, 0.84);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-block-end: 1px solid var(--border);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      min-block-size: 68px;
+      padding-block: 0.5rem;
+    }
+
+    .nav-inner > * {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .site-header.is-measuring *,
+    .site-header.is-measuring *::before,
+    .site-header.is-measuring *::after {
+      transition: none !important;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.02rem;
+      letter-spacing: -0.015em;
+    }
+
+    .brand img {
+      display: block;
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+    }
+
+    .brand-tag {
+      font-size: 0.68rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 0.14rem 0.48rem;
+      border-radius: 999px;
+      color: var(--cyan);
+      background: var(--cyan-dim);
+      border: 1px solid rgba(57, 196, 212, 0.28);
+    }
+
+    .site-nav {
+      display: flex;
+      align-items: center;
+    }
+
+    .menu-button {
+      anchor-name: --menu-button;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.48rem 0.82rem;
+      border-radius: 9px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .menu-button:hover {
+      border-color: var(--accent);
+      background: var(--bg-card-strong);
+    }
+
+    .site-menu {
+      position: fixed;
+      inset: auto;
+      inset-block-start: 4.75rem;
+      inset-block-start: anchor(--menu-button bottom);
+      inset-inline-end: 1rem;
+      inline-size: min(84dvw, 20rem);
+      max-inline-size: calc(100dvw - 2rem);
+      block-size: fit-content;
+      max-block-size: calc(100dvh - 6rem);
+      margin: 0.5rem 0 0;
+      padding: 0.6rem;
+      list-style: none;
+      overflow: auto;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      color: var(--text);
+      box-shadow: var(--shadow-glow);
+    }
+
+    @supports not selector(:popover-open) {
+      .site-menu[popover]:not(.\:popover-open) {
+        display: none;
+      }
+    }
+
+    .site-menu:is(:popover-open, .\:popover-open) {
+      display: grid;
+      gap: 0.2rem;
+    }
+
+    .site-menu a {
+      display: block;
+      position: relative;
+      padding: 0.55rem 0.8rem;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      font-weight: 500;
+      color: var(--text-muted);
+      transition: color 140ms ease, background-color 140ms ease;
+    }
+
+    .site-menu a:hover {
+      color: var(--text);
+      background: rgba(148, 163, 184, 0.09);
+    }
+
+    .site-menu a[aria-current="true"],
+    .site-menu a[aria-current="page"],
+    .site-menu a.target-current {
+      color: var(--text);
+      background: var(--accent-dim);
+    }
+
+    .site-menu a[aria-current="true"]::after,
+    .site-menu a[aria-current="page"]::after,
+    .site-menu a.target-current::after {
+      content: "";
+      position: absolute;
+      inset-inline-start: 0.8rem;
+      inset-inline-end: 0.8rem;
+      inset-block-end: 0.28rem;
+      border-block-end: 2px solid var(--accent);
+    }
+
+    .site-header.is-wide .menu-button {
+      display: none;
+    }
+
+    .site-header.is-wide .site-menu {
+      position: static;
+      display: flex;
+      align-items: center;
+      gap: 0.15rem;
+      inline-size: auto;
+      max-inline-size: none;
+      block-size: auto;
+      max-block-size: none;
+      overflow: visible;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      box-shadow: none;
+    }
+
+    .site-header.is-wide .site-menu::backdrop {
+      display: none;
+    }
+
+    .site-header.is-wide .site-menu a {
+      padding: 0.45rem 0.72rem;
+      font-size: 0.87rem;
+    }
+
+    .nav-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    @media (max-width: 520px) {
+      .nav-actions .btn-ghost {
+        display: none;
+      }
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      padding: 0.52rem 0.96rem;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      font: inherit;
+      font-size: 0.87rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+    }
+
+    .btn-lg {
+      padding: 0.72rem 1.25rem;
+      font-size: 0.94rem;
+      border-radius: 10px;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #071326;
+      border-color: transparent;
+    }
+
+    .btn-primary:hover {
+      background: #7ab0ff;
+    }
+
+    .btn-secondary {
+      background: var(--bg-card-strong);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--cyan);
+      background: #213046;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: var(--text-muted);
+      border-color: var(--border);
+    }
+
+    .btn-ghost:hover {
+      color: var(--text);
+      border-color: var(--border-strong);
+      background: rgba(148, 163, 184, 0.08);
+    }
+
+    /* Hero */
+    .hero {
+      position: relative;
+      padding-block: clamp(3.5rem, 8vw, 6.2rem) clamp(3rem, 6vw, 4.75rem);
+      overflow: hidden;
+      overflow: clip;
+    }
+
+    .hero-backdrop-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .hero .container {
+      position: relative;
+      z-index: 1;
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      align-items: center;
+      gap: clamp(2rem, 5vw, 3.75rem);
+    }
+
+    @media (max-width: 920px) {
+      .hero-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.34rem 0.78rem;
+      border-radius: 999px;
+      border: 1px solid rgba(57, 196, 212, 0.3);
+      background: var(--cyan-dim);
+      color: var(--cyan);
+      font-size: 0.8rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+
+    .eyebrow-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 0 3px rgba(60, 208, 125, 0.2);
+    }
+
+    h1 {
+      margin: 1.05rem 0 0.55rem;
+      font-size: clamp(2.8rem, 6.2vw, 4.5rem);
+      line-height: 1.04;
+      letter-spacing: -0.038em;
+      font-weight: 800;
+    }
+
+    .gradient-text {
+      background: linear-gradient(110deg, #edf2fa 10%, #7ab0ff 55%, #39c4d4 95%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .catchphrase {
+      margin: 0 0 1rem;
+      font-size: clamp(1.15rem, 2.2vw, 1.42rem);
+      line-height: 1.35;
+      font-weight: 600;
+      color: #dbeafe;
+    }
+
+    .hero-copy {
+      margin: 0 0 1.6rem;
+      max-width: 62ch;
+      color: var(--text-muted);
+      font-size: 1.01rem;
+    }
+
+    .hero-copy strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .hero-ctas {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.7rem;
+      margin-bottom: 2rem;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.75rem;
+    }
+
+    @media (max-width: 640px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .kpi {
+      padding: 0.85rem 0.95rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: rgba(22, 31, 45, 0.82);
+    }
+
+    .kpi-val {
+      display: block;
+      font-size: 1.35rem;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      color: var(--text);
+    }
+
+    .kpi-label {
+      display: block;
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      line-height: 1.3;
+      margin-top: 0.15rem;
+    }
+
+    /* Hero Crest Diagram */
+    .crest-stage {
+      position: relative;
+      display: grid;
+      gap: 0.9rem;
+      padding: 1.35rem;
+      border-radius: 24px;
+      border: 1px solid var(--border-strong);
+      background:
+        radial-gradient(280px 220px at 50% 45%, rgba(92, 158, 255, 0.14), transparent 72%),
+        linear-gradient(180deg, rgba(22, 31, 45, 0.94), rgba(14, 19, 27, 0.94));
+      box-shadow: var(--shadow-glow);
+    }
+
+    .crest-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding-bottom: 0.75rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .crest-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .crest-status {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--emerald);
+      background: var(--emerald-dim);
+      border: 1px solid rgba(60, 208, 125, 0.3);
+      padding: 0.15rem 0.52rem;
+      border-radius: 999px;
+    }
+
+    .crest-flow {
+      display: grid;
+      gap: 0.7rem;
+    }
+
+    .crest-tier {
+      padding: 0.75rem 0.88rem;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: rgba(14, 19, 27, 0.72);
+    }
+
+    .crest-tier-label {
+      font-size: 0.69rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 0.45rem;
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.42rem;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.32rem;
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      padding: 0.22rem 0.56rem;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg-card-strong);
+      color: var(--text);
+    }
+
+    .chip-cyan {
+      border-color: rgba(57, 196, 212, 0.38);
+      color: #a5f3fc;
+      background: rgba(57, 196, 212, 0.1);
+    }
+
+    .chip-blue {
+      border-color: rgba(92, 158, 255, 0.4);
+      color: #bfdbfe;
+      background: rgba(92, 158, 255, 0.1);
+    }
+
+    .chip-green {
+      border-color: rgba(60, 208, 125, 0.38);
+      color: #bbf7d0;
+      background: rgba(60, 208, 125, 0.1);
+    }
+
+    .chip-amber {
+      border-color: rgba(242, 169, 59, 0.38);
+      color: #fde68a;
+      background: rgba(242, 169, 59, 0.1);
+    }
+
+    .crest-connector {
+      display: flex;
+      justify-content: center;
+      color: var(--cyan);
+      opacity: 0.8;
+      line-height: 1;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      @supports (animation-timeline: scroll()) {
+        @keyframes crest-float {
+          from { translate: 0 0; }
+          to { translate: 0 -18px; }
+        }
+        .crest-stage {
+          animation: crest-float linear both;
+          animation-timeline: scroll(root block);
+          animation-range: 0 700px;
+        }
+      }
+    }
+
+    /* Bands & Section Headings */
+    .band {
+      padding-block: clamp(3rem, 6vw, 4.75rem);
+      border-top: 1px solid var(--border);
+    }
+
+    .section-divider {
+      display: flex;
+      align-items: center;
+      gap: 0.8rem;
+      margin-bottom: 1.5rem;
+      color: var(--cyan);
+    }
+
+    .section-divider::before,
+    .section-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, var(--border-strong), transparent);
+    }
+
+    .section-head {
+      max-width: 72ch;
+      margin-bottom: 2.2rem;
+    }
+
+    .section-kicker {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      margin-bottom: 0.5rem;
+    }
+
+    h2 {
+      margin: 0 0 0.65rem;
+      font-size: clamp(1.75rem, 3.6vw, 2.45rem);
+      line-height: 1.15;
+      letter-spacing: -0.028em;
+    }
+
+    .section-head p {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 1.01rem;
+    }
+
+    /* Card Grids */
+    .card-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1.1rem;
+    }
+
+    .deploy-featured {
+      margin-bottom: 1.25rem;
+      border-color: rgba(92, 158, 255, 0.34);
+      background:
+        radial-gradient(640px 240px at 95% 0%, rgba(57, 196, 212, 0.1), transparent 70%),
+        var(--bg-card-strong);
+    }
+
+    .deploy-featured-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr);
+      gap: 1.4rem;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .deploy-featured-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .card-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.25rem;
+    }
+
+    @media (max-width: 960px) {
+      .card-grid-3 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 680px) {
+      .card-grid-3,
+      .card-grid-2 {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .card {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      padding: 1.35rem;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      transition: border-color 160ms ease, background-color 160ms ease;
+    }
+
+    .card:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-card-strong);
+    }
+
+    .card-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--accent-dim);
+      color: var(--accent);
+      border: 1px solid rgba(92, 158, 255, 0.25);
+    }
+
+    .card-icon.cyan {
+      background: var(--cyan-dim);
+      color: var(--cyan);
+      border-color: rgba(57, 196, 212, 0.25);
+    }
+
+    .card-icon.emerald {
+      background: var(--emerald-dim);
+      color: var(--emerald);
+      border-color: rgba(60, 208, 125, 0.25);
+    }
+
+    .card-icon.amber {
+      background: var(--amber-dim);
+      color: var(--amber);
+      border-color: rgba(242, 169, 59, 0.25);
+    }
+
+    .card h3 {
+      margin: 0.1rem 0 0;
+      font-size: 1.07rem;
+      line-height: 1.3;
+      letter-spacing: -0.015em;
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 0.92rem;
+      color: var(--text-muted);
+    }
+
+    .check-list {
+      margin: 0.4rem 0 0;
+      padding: 0;
+      list-style: none;
+      display: grid;
+      gap: 0.48rem;
+      font-size: 0.91rem;
+      color: var(--text-muted);
+    }
+
+    .check-list li {
+      position: relative;
+      padding-inline-start: 1.35rem;
+    }
+
+    .check-list li::before {
+      content: "✓";
+      position: absolute;
+      inset-inline-start: 0;
+      color: var(--emerald);
+      font-weight: 700;
+    }
+
+    .check-list strong {
+      color: var(--text);
+    }
+
+    /* Interactive Architecture Board */
+    .zone-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 1.25rem;
+    }
+
+    .zone-btn {
+      padding: 0.45rem 0.85rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+    }
+
+    .zone-btn:hover {
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .zone-btn[aria-pressed="true"] {
+      color: #071326;
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .arch-board {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+    }
+
+    @media (max-width: 820px) {
+      .arch-board {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .arch-zone {
+      padding: 1.25rem;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      transition: opacity 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+    }
+
+    .arch-zone-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.65rem;
+    }
+
+    .arch-zone h3 {
+      margin: 0;
+      font-size: 1.05rem;
+    }
+
+    .zone-badge {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      padding: 0.16rem 0.5rem;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      color: var(--text-muted);
+    }
+
+    .arch-zone p {
+      margin: 0 0 0.85rem;
+      font-size: 0.9rem;
+      color: var(--text-muted);
+    }
+
+    .arch-board[data-zone]:not([data-zone="all"]) .arch-zone {
+      opacity: 0.36;
+    }
+
+    .arch-board[data-zone="edge"] .arch-zone[data-zone="edge"],
+    .arch-board[data-zone="engine"] .arch-zone[data-zone="engine"],
+    .arch-board[data-zone="storage"] .arch-zone[data-zone="storage"],
+    .arch-board[data-zone="gui"] .arch-zone[data-zone="gui"] {
+      opacity: 1;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(92, 158, 255, 0.35), var(--shadow-glow);
+    }
+
+    /* Accessible Tabbed Showcase */
+    .tabs-shell {
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      overflow: hidden;
+    }
+
+    .tablist {
+      display: flex;
+      overflow-x: auto;
+      border-bottom: 1px solid var(--border);
+      background: rgba(14, 19, 27, 0.55);
+      scrollbar-width: thin;
+    }
+
+    .tablist [role="tab"] {
+      position: relative;
+      flex: none;
+      padding: 0.85rem 1.15rem;
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 140ms ease, background-color 140ms ease;
+    }
+
+    .tablist [role="tab"]:hover {
+      color: var(--text);
+      background: rgba(148, 163, 184, 0.06);
+    }
+
+    .tablist [role="tab"][aria-selected="true"] {
+      color: var(--text);
+    }
+
+    .tablist [role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 3px solid var(--accent);
+    }
+
+    /* Keep borders, padding, and backgrounds off [role="tabpanel"] itself for hidden="until-found" */
+    .tab-panel-inner {
+      display: grid;
+      grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+      gap: 1.5rem;
+      padding: 1.45rem;
+      align-items: start;
+    }
+
+    @media (max-width: 860px) {
+      .tab-panel-inner {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .tab-copy h3 {
+      margin: 0 0 0.5rem;
+      font-size: 1.2rem;
+    }
+
+    .tab-copy p {
+      margin: 0 0 0.75rem;
+      color: var(--text-muted);
+      font-size: 0.94rem;
+    }
+
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.48rem 0.85rem;
+      background: #0b1018;
+      border: 1px solid var(--border);
+      border-bottom: 0;
+      border-radius: 10px 10px 0 0;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+
+    .code-block {
+      margin: 0;
+      padding: 0.95rem 1rem;
+      background: #0b1018;
+      border: 1px solid var(--border);
+      border-radius: 0 0 10px 10px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.79rem;
+      line-height: 1.55;
+      color: #dbeafe;
+    }
+
+    .code-block.standalone {
+      border-radius: 10px;
+    }
+
+    .mini-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.7rem;
+    }
+
+    @media (max-width: 560px) {
+      .mini-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .mini-card {
+      padding: 0.8rem 0.9rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0e141f;
+    }
+
+    .mini-card strong {
+      display: block;
+      font-size: 0.86rem;
+      margin-bottom: 0.2rem;
+      color: var(--text);
+    }
+
+    .mini-card span {
+      display: block;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    /* Comparison Table */
+    .compare-table-wrap {
+      overflow-x: auto;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+    }
+
+    .compare-table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 720px;
+      font-size: 0.89rem;
+    }
+
+    .compare-table th,
+    .compare-table td {
+      text-align: start;
+      padding: 0.88rem 1rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    .compare-table thead th {
+      background: rgba(14, 19, 27, 0.78);
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .compare-table thead th.col-jc {
+      color: var(--accent);
+    }
+
+    .compare-table tbody tr:last-child th,
+    .compare-table tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .compare-table tbody th {
+      font-weight: 600;
+      color: var(--text);
+      width: 20%;
+    }
+
+    .compare-table td.col-jc {
+      background: rgba(92, 158, 255, 0.05);
+      color: var(--text);
+    }
+
+    .compare-table td {
+      color: var(--text-muted);
+    }
+
+    /* Docs Grid */
+    .docs-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.95rem;
+    }
+
+    @media (max-width: 960px) {
+      .docs-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 620px) {
+      .docs-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .doc-card {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 0.7rem;
+      padding: 1.15rem 1.2rem;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      transition: border-color 150ms ease, background-color 150ms ease;
+    }
+
+    .doc-card:hover {
+      border-color: var(--accent);
+      background: var(--bg-card-strong);
+    }
+
+    .doc-file {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--cyan);
+      margin-bottom: 0.35rem;
+    }
+
+    .doc-card h3 {
+      margin: 0 0 0.3rem;
+      font-size: 0.98rem;
+    }
+
+    .doc-card p {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+
+    .doc-arrow {
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--accent);
+    }
+
+    /* Closing CTA & Footer */
+    .cta-box {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.5rem;
+      padding: clamp(1.75rem, 4vw, 2.5rem);
+      border-radius: 22px;
+      border: 1px solid rgba(92, 158, 255, 0.3);
+      background:
+        radial-gradient(500px 260px at 90% 20%, rgba(57, 196, 212, 0.14), transparent 70%),
+        linear-gradient(135deg, rgba(22, 31, 45, 0.95), rgba(14, 19, 27, 0.95));
+    }
+
+    .cta-box h2 {
+      margin-bottom: 0.35rem;
+    }
+
+    .cta-box p {
+      margin: 0;
+      max-width: 58ch;
+      color: var(--text-muted);
+    }
+
+    .site-footer {
+      border-top: 1px solid var(--border);
+      padding-block: 1.8rem 2.4rem;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1.1rem;
+    }
+
+    .footer-links a:hover {
+      color: var(--text);
+    }
+
+    /* Scroll entry reveal (kept visible when reduced motion is preferred) */
+    @media (prefers-reduced-motion: no-preference) {
+      @supports (animation-timeline: view()) {
+        @keyframes fade-up {
+          from {
+            opacity: 0;
+            translate: 0 14px;
+          }
+          to {
+            opacity: 1;
+            translate: 0 0;
+          }
+        }
+        .reveal {
+          animation: fade-up linear both;
+          animation-timeline: view();
+          animation-range: entry 0% cover 24%;
+        }
+      }
+    }
+
+    @media (forced-colors: active) {
+      .site-header,
+      .card,
+      .arch-zone,
+      .tabs-shell,
+      .compare-table-wrap,
+      .doc-card,
+      .cta-box,
+      .kpi,
+      .crest-stage {
+        border-color: CanvasText;
+      }
+      .tablist [role="tab"][aria-selected="true"]::after,
+      .site-menu a[aria-current="true"]::after,
+      .site-menu a.target-current::after {
+        border-block-end-color: Highlight;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="scroll-progress" aria-hidden="true"></div>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header" id="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <img src="assets/joy-connect-logo.svg" alt="" width="34" height="34" />
+        <span>Joy Connect</span>
+        <span class="brand-tag">MPL-2.0</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <button
+          class="menu-button"
+          type="button"
+          popovertarget="site-menu"
+          popovertargetaction="toggle"
+          aria-controls="site-menu"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <line x1="4" y1="17" x2="20" y2="17" />
+          </svg>
+          <span>Menu</span>
+        </button>
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><a href="#security">Security</a></li>
+          <li><a href="#architecture">Architecture</a></li>
+          <li><a href="#gui">Designer &amp; Viewer</a></li>
+          <li><a href="#protocols">Protocols &amp; Lua</a></li>
+          <li><a href="#compare">Compare</a></li>
+          <li><a href="#deploy">Deploy</a></li>
+          <li><a href="#docs">Docs</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-ghost" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/operations.md" target="_blank" rel="noopener noreferrer">Operations</a>
+        <a class="btn btn-primary" href="https://github.com/pjlammertyn/joy-connect" target="_blank" rel="noopener noreferrer" aria-label="Joy Connect on GitHub">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.55 0-.27-.01-1.17-.02-2.13-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.77-.01 3.15 0 .31.21.67.8.55C20.21 21.39 23.5 17.08 23.5 12 23.5 5.65 18.35.5 12 .5Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- HERO -->
+    <section id="top" class="hero">
+      <svg class="hero-backdrop-svg" viewBox="0 0 1440 720" preserveAspectRatio="xMidYMid slice" fill="none" aria-hidden="true">
+        <defs>
+          <radialGradient id="hero-orb-blue" cx="76%" cy="38%" r="44%">
+            <stop offset="0%" stop-color="#5c9eff" stop-opacity="0.16" />
+            <stop offset="100%" stop-color="#5c9eff" stop-opacity="0" />
+          </radialGradient>
+          <radialGradient id="hero-orb-cyan" cx="20%" cy="22%" r="36%">
+            <stop offset="0%" stop-color="#39c4d4" stop-opacity="0.1" />
+            <stop offset="100%" stop-color="#39c4d4" stop-opacity="0" />
+          </radialGradient>
+        </defs>
+        <rect width="1440" height="720" fill="url(#hero-orb-blue)" />
+        <rect width="1440" height="720" fill="url(#hero-orb-cyan)" />
+        <g stroke="rgba(148,163,184,0.09)" stroke-width="1">
+          <circle cx="1080" cy="300" r="220" />
+          <circle cx="1080" cy="300" r="330" stroke-dasharray="4 10" />
+          <path d="M0 540 Q 420 420, 860 520 T 1440 430" stroke="rgba(57,196,212,0.14)" stroke-width="1.2" />
+          <path d="M0 590 Q 460 490, 920 570 T 1440 490" stroke="rgba(92,158,255,0.1)" stroke-width="1" />
+        </g>
+      </svg>
+
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <span class="eyebrow">
+              <span class="eyebrow-dot" aria-hidden="true"></span>
+              Pure Go (CGO_ENABLED=0) &middot; HL7 v2 &middot; FHIR &middot; DICOM &middot; Sandboxed Lua &amp; JS
+            </span>
+            <h1><span class="gradient-text">Joy Connect</span></h1>
+            <p class="catchphrase">Healthcare integration at static-binary speed &mdash; with hard security boundaries.</p>
+            <p class="hero-copy">
+              A modern, zero-JVM integration engine shipping as four isolated pure-Go binaries:
+              <strong>joy-connect-engine</strong>, <strong>joy-connect-designer</strong>,
+              <strong>joy-connect-viewer</strong>, and <strong>joy-connect-mllp-proxy</strong>.
+              Author Flow DAGs and debug Lua in an origin isolated from PHI payloads, then search
+              millions of archived messages in milliseconds across Zstd-compressed Parquet.
+            </p>
+            <div class="hero-ctas">
+              <a class="btn btn-primary btn-lg" href="#deploy">Quick Start</a>
+              <a class="btn btn-secondary btn-lg" href="#architecture">Explore Architecture</a>
+              <a class="btn btn-ghost btn-lg" href="#docs">Documentation</a>
+            </div>
+            <div class="kpi-grid">
+              <div class="kpi">
+                <span class="kpi-val">0</span>
+                <span class="kpi-label">JVM or CGO runtime dependencies</span>
+              </div>
+              <div class="kpi">
+                <span class="kpi-val">&lt; 5 ms</span>
+                <span class="kpi-label">Pruned Parquet archive search</span>
+              </div>
+              <div class="kpi">
+                <span class="kpi-val">3</span>
+                <span class="kpi-label">Script sandboxes (Lua/WASM/Proc)</span>
+              </div>
+              <div class="kpi">
+                <span class="kpi-val">8</span>
+                <span class="kpi-label">Typed connection profile kinds</span>
+              </div>
+            </div>
+          </div>
+
+          <aside class="crest-stage" id="crest-stage" aria-label="Joy Connect pipeline overview">
+            <div class="crest-top">
+              <span class="crest-title">
+                <img src="assets/joy-connect-logo.svg" alt="" width="24" height="24" />
+                Flow DAG Runtime Pipeline
+              </span>
+              <span class="crest-status">mTLS &middot; Zero-PHI BFF Split</span>
+            </div>
+            <div class="crest-flow">
+              <div class="crest-tier">
+                <div class="crest-tier-label">Clinical &amp; Edge Sources</div>
+                <div class="chip-row">
+                  <span class="chip chip-cyan">HL7 v2 MLLP</span>
+                  <span class="chip chip-cyan">FHIR R4/R5</span>
+                  <span class="chip chip-cyan">DICOM DIMSE</span>
+                  <span class="chip chip-cyan">SFTP / SMB</span>
+                </div>
+              </div>
+              <div class="crest-connector" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+              </div>
+              <div class="crest-tier">
+                <div class="crest-tier-label">joy-connect-engine &middot; DAG &amp; Sandbox</div>
+                <div class="chip-row">
+                  <span class="chip chip-blue">Flow DAG</span>
+                  <span class="chip chip-blue">Lua 5.1 / goja JS</span>
+                  <span class="chip chip-blue">wazero WASI</span>
+                  <span class="chip chip-amber">Flow Grants</span>
+                </div>
+              </div>
+              <div class="crest-connector" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+              </div>
+              <div class="crest-tier">
+                <div class="crest-tier-label">Tiered Durable Storage</div>
+                <div class="chip-row">
+                  <span class="chip chip-green">SQLite WAL / PG</span>
+                  <span class="chip chip-green">Zstd Parquet</span>
+                  <span class="chip chip-green">AES-256-GCM Blobs</span>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECURITY -->
+    <section id="security" class="band" tabindex="-1">
+      <div class="container">
+        <div class="section-divider" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l7 4v5c0 4.5-3 8.2-7 9-4-.8-7-4.5-7-9V7l7-4z"/></svg>
+        </div>
+        <div class="section-head">
+          <span class="section-kicker">Defense in Depth</span>
+          <h2>Hard boundaries for clinical data &amp; operations.</h2>
+          <p>Security is enforced in BFF route policies, mTLS transport, dual-control governance, and OS process hardening &mdash; not bolted on as an afterthought.</p>
+        </div>
+
+        <div class="card-grid-3">
+          <article class="card reveal">
+            <span class="card-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="8" height="16" rx="2"/><rect x="13" y="4" width="8" height="16" rx="2"/></svg>
+            </span>
+            <h3>Split-Origin BFF Isolation</h3>
+            <p><code class="inline">Designer</code> blocks <code class="inline">/blobs/*</code> and <code class="inline">/messages*</code> so authors never read PHI payloads. <code class="inline">Viewer</code> blocks <code class="inline">/debug*</code>, <code class="inline">/export/flow/*</code>, <code class="inline">/audit*</code>, <code class="inline">/users*</code>, <code class="inline">/roles*</code>, and <code class="inline">/sessions*</code>.</p>
+          </article>
+
+          <article class="card reveal">
+            <span class="card-icon amber" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
+            </span>
+            <h3>Flow Grants vs. Approvals</h3>
+            <p>Clear dual control: standing runtime <strong>Flow Grants</strong> (<code class="inline">Connections &rarr; Flow Grants</code>) govern which profiles a flow may reach until revoked. One-time <strong>Approvals</strong> (<code class="inline">X-Approval-Id</code>) gate <code class="inline">security.four_eyes</code> API actions.</p>
+          </article>
+
+          <article class="card reveal">
+            <span class="card-icon cyan" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M6 20v-1a6 6 0 0 1 12 0v1"/></svg>
+            </span>
+            <h3>Enterprise AuthN &amp; Scoped RBAC</h3>
+            <p>Argon2id passwords, TOTP MFA, WebAuthn/Passkey step-up, OIDC PKCE <code class="inline">S256</code>, and LDAP/LDAPS. Six immutable built-in roles, <code class="inline">separate_phi_duty</code>, and mandatory <code class="inline">X-Access-Reason</code> PHI prompts.</p>
+          </article>
+
+          <article class="card reveal">
+            <span class="card-icon emerald" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+            </span>
+            <h3>AES-256-GCM Secrets &amp; Key Custody</h3>
+            <p>Write-only secrets referenced as <code class="inline">${secret:name}</code>. External <code class="inline">master.key</code> enforced outside <code class="inline">data_dir</code>, zero-downtime <code class="inline">secrets rekey</code>, and encrypted backups verified offline.</p>
+          </article>
+
+          <article class="card reveal">
+            <span class="card-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><path d="M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2"/><path d="M9 12h6M9 16h4"/></svg>
+            </span>
+            <h3>Tamper-Evident Audit Chain</h3>
+            <p>Hash-chained SHA-256 events in <code class="inline">audit.db</code> (or PostgreSQL) capturing redacted API query/body parameters without passwords or secrets. Served exclusively on Designer and verifiable via <code class="inline">audit verify</code>.</p>
+          </article>
+
+          <article class="card reveal">
+            <span class="card-icon cyan" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2L4 6v6c0 5 3.4 9.5 8 10 4.6-.5 8-5 8-10V6l-8-4z"/></svg>
+            </span>
+            <h3>OS &amp; Supply-Chain Hardening</h3>
+            <p><code class="inline">CGO_ENABLED=0</code> static builds, <code class="inline">RLIMIT_CORE=0</code>, <code class="inline">GOTRACEBACK=none</code>, confined <code class="inline">&lt;data_dir&gt;/tmp</code>, strict <code class="inline">checkdeps</code> allow-list, CycloneDX 1.5 SBOMs, and Cosign signatures.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ARCHITECTURE -->
+    <section id="architecture" class="band" tabindex="-1">
+      <div class="container">
+        <div class="section-divider" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5L10.8 15.2M15.5 7.5L13.2 15.2"/></svg>
+        </div>
+        <div class="section-head">
+          <span class="section-kicker">System Topology</span>
+          <h2>Where every binary &amp; byte runs.</h2>
+          <p>Highlight a zone below to inspect how edge proxies, the integration engine, tiered storage, and split-origin web BFFs fit together.</p>
+        </div>
+
+        <div class="zone-controls" role="group" aria-label="Filter architecture zones">
+          <button type="button" class="zone-btn" data-zone-btn="all" aria-pressed="true">All Zones</button>
+          <button type="button" class="zone-btn" data-zone-btn="edge" aria-pressed="false">Edge &amp; Protocols</button>
+          <button type="button" class="zone-btn" data-zone-btn="engine" aria-pressed="false">Core Engine</button>
+          <button type="button" class="zone-btn" data-zone-btn="storage" aria-pressed="false">Tiered Storage</button>
+          <button type="button" class="zone-btn" data-zone-btn="gui" aria-pressed="false">Split-Origin GUIs</button>
+        </div>
+
+        <div class="arch-board reveal" id="arch-board" data-zone="all">
+          <div class="arch-zone" data-zone="edge">
+            <div class="arch-zone-head">
+              <h3>Edge &amp; Protocol Boundary</h3>
+              <span class="zone-badge">joy-connect-mllp-proxy</span>
+            </div>
+            <p>Optional loopback-only MLLP-to-TLS/mTLS tunnel proxy with SHA-256 certificate pinning for legacy hospital senders. Writes zero PHI to disk and disables core dumps.</p>
+            <div class="chip-row">
+              <span class="chip chip-cyan">MLLP / TLS 1.3</span>
+              <span class="chip chip-cyan">FHIR R4/R5</span>
+              <span class="chip chip-cyan">DICOM DIMSE &amp; Web</span>
+              <span class="chip chip-cyan">SFTP / SMB3</span>
+            </div>
+          </div>
+
+          <div class="arch-zone" data-zone="engine">
+            <div class="arch-zone-head">
+              <h3>Core Integration Engine</h3>
+              <span class="zone-badge">joy-connect-engine</span>
+            </div>
+            <p>Executes persistent Flow DAGs with <code class="inline">initial_state: started | stopped</code>, atomic T2 fan-out, cross-flow <code class="inline">flow-writer</code>/<code class="inline">flow-reader</code> links, in-memory live &amp; lifetime stats, and HA clustering (<code class="inline">[cluster]</code>).</p>
+            <div class="chip-row">
+              <span class="chip chip-blue">Lua 5.1 (gopher-lua)</span>
+              <span class="chip chip-blue">JS (goja)</span>
+              <span class="chip chip-blue">wazero WASI</span>
+              <span class="chip chip-blue">subprocess worker</span>
+            </div>
+          </div>
+
+          <div class="arch-zone" data-zone="storage">
+            <div class="arch-zone-head">
+              <h3>Three-Tier Durable Storage</h3>
+              <span class="zone-badge">SQLite / PG + Parquet</span>
+            </div>
+            <p>Active messages and durable queues live in SQLite WAL (or PostgreSQL). Completed messages flush atomically to 4,096-row Zstd Parquet archives with footer bounds, Bloom filters, and trigram indexes. Bulk payloads offload to encrypted blobs.</p>
+            <div class="chip-row">
+              <span class="chip chip-green">flow_deployments</span>
+              <span class="chip chip-green">part-*.parquet</span>
+              <span class="chip chip-green">trigram &amp; bloom</span>
+              <span class="chip chip-green">blobs/sha256</span>
+            </div>
+          </div>
+
+          <div class="arch-zone" data-zone="gui">
+            <div class="arch-zone-head">
+              <h3>Split-Origin Web BFFs</h3>
+              <span class="zone-badge">mTLS &middot; Lit 3 SPAs</span>
+            </div>
+            <p>Two separate static Go binaries embed hardened Lit 3 bundles with strict CSP, origin-bound sessions, and SSE-first real-time updates (<code class="inline">flow.status</code>, metadata-only <code class="inline">message.processed</code>).</p>
+            <div class="chip-row">
+              <span class="chip chip-amber">joy-connect-designer (:8444)</span>
+              <span class="chip chip-blue">joy-connect-viewer (:8445)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- DESIGNER & VIEWER -->
+    <section id="gui" class="band" tabindex="-1">
+      <div class="container">
+        <div class="section-divider" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+        </div>
+        <div class="section-head">
+          <span class="section-kicker">Two Purpose-Built Consoles</span>
+          <h2>Author in Designer. Monitor &amp; inspect in Viewer.</h2>
+          <p>Operators and PHI readers never need access to script debuggers, while flow developers and administrators never touch live patient payloads.</p>
+        </div>
+
+        <div class="card-grid-2">
+          <article class="card reveal">
+            <div class="arch-zone-head">
+              <h3>Designer (<code class="inline">joy-connect-designer</code>)</h3>
+              <span class="zone-badge">gui:designer</span>
+            </div>
+            <p>Dedicated engineering, governance, and administration console &mdash; hard-isolated from message payloads and blobs.</p>
+            <ul class="check-list">
+              <li><strong>Workspace Map:</strong> draggable flows, saved layouts, multi-workspace popup, and <code class="inline">flow-writer &rarr; flow-reader</code> arrows.</li>
+              <li><strong>Flow Builder:</strong> DAG canvas, edge filter/transformer chains, storage presets, <code class="inline">initial_state</code>, side-by-side YAML revision diffs, and rollback confirmations.</li>
+              <li><strong>VS Code-Style Lua Debugger:</strong> clickable breakpoints across flows/edges/libraries, Continue / Step Over / Step Into / Step Out, locals, call stack, and watch eval.</li>
+              <li><strong>Libraries &amp; Packs:</strong> custom versioned modules, offline unit tests, Simulate &amp; Debug, and read-only <code class="inline">std.*</code> packs.</li>
+              <li><strong>Connections &amp; Administration:</strong> 8-kind profile editor, standing <strong>Flow Grants</strong>, write-only Secrets, one-time <strong>Approvals</strong>, Storage, Alerts, and DICOM Conformance.</li>
+              <li><strong>Designer-Only Audit &amp; Security:</strong> paged hash-chain Audit Log with redacted API params, Active Sessions, Session History, and Local DB user/role management.</li>
+            </ul>
+          </article>
+
+          <article class="card reveal">
+            <div class="arch-zone-head">
+              <h3>Viewer (<code class="inline">joy-connect-viewer</code>)</h3>
+              <span class="zone-badge">gui:viewer</span>
+            </div>
+            <p>Least-privilege operations and PHI-gated inspection console &mdash; excludes Audit Log, Security, debuggers, and YAML snapshots.</p>
+            <ul class="check-list">
+              <li><strong>OPNsense-Inspired Dashboard:</strong> SSE-first real-time throughput chart, delivery donut, Live / Lifetime counter toggle, and inline <strong>Activity</strong> sparklines.</li>
+              <li><strong>Read-Only Flows &amp; Map:</strong> live topology and statistics for deployed flows only (<code class="inline">?deployed=true</code>); zero YAML config leaks.</li>
+              <li><strong>Full-Height Live Message Browser:</strong> protocol-agnostic search bar plus collapsible Advanced Search with <code class="inline">AND</code>/<code class="inline">OR</code> metadata dropdowns and multi-stage content search.</li>
+              <li><strong>Expandable Hop Sub-Rows:</strong> one parent row per message expanding into <code class="inline">from &rarr; to</code> arrows, duration ms, attempts, status, and error/ACK codes.</li>
+              <li><strong>Syntax-Highlighted Side-by-Side Detail:</strong> HL7/JSON/XML content (Text / Tree toggle) paired with structured Metadata &amp; Maps lists, navigated with arrow keys.</li>
+              <li><strong>Safe Operator Actions:</strong> confirmation dialogs for Erase and Reprocess (with reason prompt), plus read-only Operations &amp; Parquet segment tables.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- PROTOCOLS & LUA TABS -->
+    <section id="protocols" class="band" tabindex="-1">
+      <div class="container">
+        <div class="section-divider" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 9l-3 3 3 3M16 9l3 3-3 3M13 6l-2 12"/></svg>
+        </div>
+        <div class="section-head">
+          <span class="section-kicker">Developer Experience</span>
+          <h2>GitOps flows, sandboxed Lua, rich healthcare connectors.</h2>
+          <p>Explore the core building blocks inside Joy Connect without leaving the page.</p>
+        </div>
+
+        <div class="tabs-shell reveal">
+          <div class="tablist" role="tablist" aria-label="Joy Connect technical capabilities">
+            <button type="button" role="tab" id="tab-yaml" aria-selected="true" tabindex="0">1. GitOps Flow YAML</button>
+            <button type="button" role="tab" id="tab-lua" aria-selected="false" tabindex="-1">2. Sandboxed Lua &amp; std.*</button>
+            <button type="button" role="tab" id="tab-connectors" aria-selected="false" tabindex="-1">3. Connectors &amp; Data Types</button>
+            <button type="button" role="tab" id="tab-search" aria-selected="false" tabindex="-1">4. Parquet Search &amp; Blobs</button>
+          </div>
+
+          <div role="tabpanel" id="panel-yaml" aria-labelledby="tab-yaml" tabindex="0">
+            <div class="tab-panel-inner">
+              <div class="tab-copy">
+                <h3>Declarative Flow DAGs</h3>
+                <p>Export, review, and import complete flows via GitOps CLI (<code class="inline">joy-connect-engine flow import|export</code>) or REST API. External scripts resolve strictly relative to the flow directory with recorded SHA-256 hashes.</p>
+                <ul class="check-list">
+                  <li>Persisted deployment state survives engine restarts; <code class="inline">initial_state: started</code> auto-starts cleanly.</li>
+                  <li>No same-input diamond invariant ensures unique <code class="inline">(message_id, node_id)</code> execution.</li>
+                  <li>Per-edge filter/transformer chains isolate fan-out branches cleanly.</li>
+                </ul>
+              </div>
+              <div>
+                <div class="code-head"><span>flows/adt-flow.yaml</span><span>apiVersion: joy-connect/v1</span></div>
+                <pre class="code-block"><code>apiVersion: joy-connect/v1
+kind: Flow
+metadata:
+  name: adt-flow
+  tags: [adt, prod]
+spec:
+  initial_state: started
+  grants:
+    - { profile: hisdb, modes: [read] }
+  storage:
+    preset: production
+    payload_trigram_stages: [raw]
+    metadata_columns:
+      - { name: patient_mrn, type: string, indexed: true }
+      - { name: ward,        type: string, indexed: true }
+  nodes:
+    - id: adt-mllp-in
+      kind: input
+      type: mllp
+      inbound_type: hl7v2
+      properties:
+        port: 6661
+        ack_policy: ON_RECEIPT_STORED
+        tls: { enabled: true, cert_ref: ${secret:mllp_cert} }
+      transformer: { script: file://scripts/adt.lua }
+    - id: to-ehr
+      kind: output
+      type: mllp-sender
+      outbound_type: hl7v2
+      properties: { host: ehr.local, port: 6662 }
+  edges:
+    - { from: adt-mllp-in, to: to-ehr, priority: 1, enabled: true }</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-lua" aria-labelledby="tab-lua" hidden="until-found">
+            <div class="tab-panel-inner">
+              <div class="tab-copy">
+                <h3>Capability-Gated Scripting</h3>
+                <p>Lua 5.1 (<code class="inline">gopher-lua</code>) and JavaScript (<code class="inline">goja</code>) run in <code class="inline">inprocess</code>, <code class="inline">wasm</code> (<code class="inline">wazero</code>), or <code class="inline">subprocess</code> sandboxes with zero ambient OS, filesystem, or network authority.</p>
+                <ul class="check-list">
+                  <li>Built-in pure modules: <code class="inline">json</code>, <code class="inline">xml</code>, <code class="inline">hl7</code>, <code class="inline">convert</code>, <code class="inline">csv</code>, <code class="inline">time</code>, <code class="inline">regexp</code> (RE2), <code class="inline">crypto</code>, <code class="inline">jwt</code>, <code class="inline">kv</code>.</li>
+                  <li>Shipped read-only packs: <code class="inline">std.hl7util</code>, <code class="inline">std.v2tofhir</code>, <code class="inline">std.datefmt</code>, <code class="inline">std.codes</code>, <code class="inline">std.dicomutil</code>, <code class="inline">std.sqlutil</code>.</li>
+                  <li>Static lint rules <code class="inline">L001&ndash;L007</code> flag undeclared globals, metadata mismatches, and missing grants.</li>
+                </ul>
+              </div>
+              <div>
+                <div class="code-head"><span>scripts/adt_normalize.lua</span><span>Lua 5.1</span></div>
+                <pre class="code-block"><code>local hl7util = require("std.hl7util")
+
+function transform(msg, ctx)
+  local patient = hl7util.get_patient(msg)
+  if patient.id then
+    ctx.metadata:set("patient_mrn", patient.id)
+  end
+
+  local ward = msg:get("PV1.3.1")
+  if ward and ward ~= "" then
+    ctx.metadata:set("ward", ward)
+  end
+
+  -- Requires an approved Flow Grant for profile "hisdb" (read)
+  local conn = db.open("hisdb")
+  local row = conn:query_one(
+    "SELECT alias FROM wards WHERE code = :code",
+    { code = ward or "" }
+  )
+  if row and row.alias then
+    msg:set("PV1.3.4", row.alias)
+  end
+  return msg
+end</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-connectors" aria-labelledby="tab-connectors" hidden="until-found">
+            <div class="tab-panel-inner">
+              <div class="tab-copy">
+                <h3>Native Healthcare &amp; Enterprise Connectors</h3>
+                <p>Compiled directly into the static Go binary with shared TLS &ge; 1.2, strict SSRF egress policies, path confinement, and secret-ref enforcement.</p>
+                <ul class="check-list">
+                  <li><strong>Data Types:</strong> HL7 v2.1&ndash;2.8 (1-based path syntax <code class="inline">OBX[2].5.1</code>), JSON, XML (XXE-safe), Raw, FHIR R4/R5, and DICOM JSON.</li>
+                  <li><strong>Internal Nodes:</strong> <code class="inline">hl7-to-xml</code>, <code class="inline">hl7-to-json</code>, <code class="inline">xml-to-json</code>, <code class="inline">script</code>, <code class="inline">lookup-enricher</code>, <code class="inline">validator</code>.</li>
+                  <li><strong>Slim Build:</strong> omit external SQL drivers via <code class="inline">-tags slim</code> (keep SQLite built in).</li>
+                </ul>
+              </div>
+              <div class="mini-grid">
+                <div class="mini-card">
+                  <strong>MLLP &amp; Edge Proxy</strong>
+                  <span><code class="inline">mllp</code>, <code class="inline">mllp-sender</code>, and loopback TLS/mTLS tunnel proxy with SPKI pinning.</span>
+                </div>
+                <div class="mini-card">
+                  <strong>File / VFS</strong>
+                  <span>Local, SFTP (host-key checks + POSIX rename), and SMB2/3 with NTLMv2 &amp; Kerberos.</span>
+                </div>
+                <div class="mini-card">
+                  <strong>FHIR &amp; DICOM</strong>
+                  <span><code class="inline">fhir-listener/poller/bulk/sender</code>, <code class="inline">dicom-scp/sender/op</code>, and DICOMweb.</span>
+                </div>
+                <div class="mini-card">
+                  <strong>Web Services</strong>
+                  <span>REST, SOAP 1.1/1.2, GraphQL, unary gRPC, and webhooks with DNS-rebinding protection.</span>
+                </div>
+                <div class="mini-card">
+                  <strong>Database, SMTP &amp; Docs</strong>
+                  <span>PostgreSQL, MySQL, MSSQL, SQLite (bound params), STARTTLS SMTP, pure-Go PDF/RTF/HTML.</span>
+                </div>
+                <div class="mini-card">
+                  <strong>Script &amp; Cross-Flow</strong>
+                  <span><code class="inline">script-poller/sender</code> with atomic checkpoints; <code class="inline">flow-reader/writer</code> links.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-search" aria-labelledby="tab-search" hidden="until-found">
+            <div class="tab-panel-inner">
+              <div class="tab-copy">
+                <h3>Fast Columnar Archive Search</h3>
+                <p>Built for long clinical retention windows without keeping gigabytes of historical payloads inside SQLite or running an external search cluster.</p>
+                <ul class="check-list">
+                  <li><strong>Footer &amp; Bloom Pruning:</strong> skips non-matching Parquet files and 4,096-row groups before reading payloads.</li>
+                  <li><strong>Phase A/B Late Materialization:</strong> scans narrow filter/sort columns first; decompresses payloads only for visible rows.</li>
+                  <li><strong>Content-Addressed Blobs:</strong> large DICOM/FHIR attachments deduplicate by SHA-256 with AES-256-GCM encryption.</li>
+                </ul>
+              </div>
+              <div>
+                <div class="code-head"><span>Archive Layout &amp; Search Pipeline</span><span>Parquet + Zstd</span></div>
+                <pre class="code-block"><code>&lt;data_dir&gt;/parquet/flow_id=&lt;id&gt;/date=2026-12-29/part-&lt;ulid&gt;.parquet
+&lt;data_dir&gt;/blobs/sha256/&lt;64-hex&gt;
+
+Search path (internal/search):
+  1. Prune files &amp; 4,096-row groups via footer min/max + Bloom
+  2. Ordered columnar scan (ReadColumnar) + top-K early stop
+  3. Server-side sort (sort_by / sort_dir) across all pages
+  4. Fast paging (skip_count: true) + on-demand Count
+  5. Phase B (ReadColumnarAt) loads payloads for final page
+  6. Enforce message:read_content + X-Access-Reason PHI gate</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- COMPARE -->
+    <section id="compare" class="band" tabindex="-1">
+      <div class="container">
+        <div class="section-divider" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h10M4 18h7"/><path d="M16 14l2 2 4-4"/></svg>
+        </div>
+        <div class="section-head">
+          <span class="section-kicker">Architecture Comparison</span>
+          <h2>How Joy Connect compares.</h2>
+          <p>Designed from first principles for secure, low-footprint hospital deployments with zero external broker or JVM tax.</p>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="compare-table-caption" class="compare-table-wrap reveal">
+          <table class="compare-table">
+            <caption id="compare-table-caption" class="sr-only">Comparison of Joy Connect with Mirth Connect / NextGen Connect, Apache Camel / Spring Integration, and Cloud Healthcare iPaaS platforms.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col" class="col-jc">Joy Connect</th>
+                <th scope="col">Mirth / NextGen Connect</th>
+                <th scope="col">Apache Camel / Spring</th>
+                <th scope="col">Cloud Healthcare iPaaS</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Runtime &amp; Footprint</th>
+                <td class="col-jc">Pure-Go static binaries (<code class="inline">CGO_ENABLED=0</code>), single-digit MB images, zero JVM</td>
+                <td>JVM + Java Web Start / launcher, higher baseline RAM</td>
+                <td>JVM + Spring/Quarkus runtime, developer-heavy setup</td>
+                <td>Managed SaaS; vendor lock-in &amp; egress/message fees</td>
+              </tr>
+              <tr>
+                <th scope="row">PHI &amp; Authoring Isolation</th>
+                <td class="col-jc">Hard split-origin BFFs (<code class="inline">Designer</code> vs. <code class="inline">Viewer</code>) + mTLS</td>
+                <td>Single admin console shares flow authoring &amp; PHI viewing</td>
+                <td>No built-in split-origin clinical ops UI</td>
+                <td>Shared cloud console; IAM policies only</td>
+              </tr>
+              <tr>
+                <th scope="row">Archive &amp; Search</th>
+                <td class="col-jc">SQLite/PG live store &rarr; Zstd Parquet + Bloom/trigram pruning (&lt; 5 ms)</td>
+                <td>SQL row tables; degrades sharply at multi-million scale</td>
+                <td>BYO database, Kafka, or Elasticsearch cluster</td>
+                <td>Proprietary cloud query tier with retention surcharges</td>
+              </tr>
+              <tr>
+                <th scope="row">Scripting &amp; Debugging</th>
+                <td class="col-jc">Sandboxed Lua/JS (<code class="inline">inprocess</code> / WASI / subprocess) + VS Code-style DAG debugger</td>
+                <td>Rhino/JavaScript with ambient JVM access; limited debugging</td>
+                <td>Full JVM code (redeploy per change)</td>
+                <td>Limited expression DSLs / serverless functions</td>
+              </tr>
+              <tr>
+                <th scope="row">Governance &amp; Audit</th>
+                <td class="col-jc">Standing Flow Grants, one-time <code class="inline">four_eyes</code> Approvals, SHA-256 hash-chained audit</td>
+                <td>Basic RBAC &amp; event log; no hash chain</td>
+                <td>DIY via external frameworks</td>
+                <td>Cloud-provider audit logs</td>
+              </tr>
+              <tr>
+                <th scope="row">Deployment &amp; GitOps</th>
+                <td class="col-jc">YAML Flow DAGs, <code class="inline">systemd</code>, Windows service, rootless Podman Quadlet</td>
+                <td>XML channel exports; JVM appliance installs</td>
+                <td>Code-first CI/CD &amp; containers</td>
+                <td>Cloud-only control plane</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- DEPLOY -->
+    <section id="deploy" class="band" tabindex="-1">
+      <div class="container">
+        <div class="section-divider" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        </div>
+        <div class="section-head">
+          <span class="section-kicker">Build &amp; Deploy</span>
+          <h2>Start in one command &mdash; or deploy isolated binaries anywhere.</h2>
+          <p>Try the complete stack in seconds with the all-in-one container, download the ready-to-run Edge MLLP Proxy zip for any OS, or roll out split-container Podman Quadlets for production.</p>
+        </div>
+
+        <article class="card deploy-featured reveal">
+          <div class="deploy-featured-grid">
+            <div>
+              <div class="arch-zone-head" style="margin-bottom:0.5rem;">
+                <h3>All-in-One Container (Fastest Quick Start)</h3>
+                <span class="zone-badge">recommended for trying it out</span>
+              </div>
+              <p>Runs <strong>Engine</strong>, <strong>Designer</strong>, and <strong>Viewer</strong> together inside one non-root distroless OCI image with zero config files required.</p>
+              <ul class="check-list">
+                <li><strong>Auto-bootstrapped security:</strong> generates an isolated <code class="inline">master.key</code> (outside <code class="inline">data/</code>) and internal mTLS CA on first start.</li>
+                <li><strong>Open Designer:</strong> visit <code class="inline">https://localhost:8444</code> to create the initial admin user (accept the self-signed cert warning once).</li>
+                <li><strong>Open Viewer:</strong> visit <code class="inline">https://localhost:8445</code> for live dashboards and message search.</li>
+                <li><strong>Demo flows optional:</strong> add <code class="inline">-e JOY_CONNECT_INSTALL_DEMOS=true</code> to pre-load sample flows on first boot.</li>
+                <li><strong>Production note:</strong> use split containers (Podman Quadlet below) to enforce separate origins, hosts, and secret custody.</li>
+              </ul>
+            </div>
+            <div>
+              <div class="code-head"><span>Docker / Podman</span><span>ghcr.io/pjlammertyn/joy-connect-all-in-one</span></div>
+              <pre class="code-block"><code># Docker (persist data, keys, TLS, and generated config)
+docker run -d --name joy-connect \
+  -p 8444:8444 -p 8445:8445 -p 6661:6661 \
+  -e JOY_CONNECT_INSTALL_DEMOS=true \
+  -v joy-connect-data:/var/lib/joy-connect \
+  ghcr.io/pjlammertyn/joy-connect-all-in-one:latest
+
+# Or with Podman
+podman run -d --name joy-connect \
+  -p 8444:8444 -p 8445:8445 -p 6661:6661 \
+  -e JOY_CONNECT_INSTALL_DEMOS=true \
+  -v joy-connect-data:/var/lib/joy-connect:Z \
+  ghcr.io/pjlammertyn/joy-connect-all-in-one:latest</code></pre>
+            </div>
+          </div>
+        </article>
+
+        <div class="card-grid-3">
+          <article class="card reveal">
+            <h3>1. Edge MLLP Proxy (.zip)</h3>
+            <p>Ready-to-run release packages for Linux (<code class="inline">amd64</code>/<code class="inline">arm64</code>), Windows (<code class="inline">amd64</code>), and macOS (<code class="inline">amd64</code>/<code class="inline">arm64</code>). Includes binary, <code class="inline">mllp-proxy.toml</code>, <code class="inline">README.txt</code>, and service installer.</p>
+            <pre class="code-block standalone"><code># Download from GitHub Releases, unzip, edit TOML, run:
+unzip joy-connect-mllp-proxy-v*-linux-amd64.zip
+cd joy-connect-mllp-proxy-v*-linux-amd64
+# Edit mllp-proxy.toml (listen, target, TLS)
+./joy-connect-mllp-proxy check --test-tls
+./joy-connect-mllp-proxy run</code></pre>
+          </article>
+
+          <article class="card reveal">
+            <h3>2. Podman Quadlet, systemd &amp; Windows</h3>
+            <p>Production split-origin containers with Podman secrets, hardened Linux <code class="inline">systemd</code> units, and Windows NTFS ACL installer.</p>
+            <pre class="code-block standalone"><code># Podman Quadlet (split containers, ReadOnly=true)
+deploy/quadlet/
+
+# Linux systemd templates (incl. mllp-proxy)
+deploy/systemd/
+
+# Windows PowerShell installer
+deploy/windows/install-service.ps1 -IncludeMLLPProxy</code></pre>
+          </article>
+
+          <article class="card reveal">
+            <h3>3. Build from Source</h3>
+            <p>Embeds Designer &amp; Viewer Lit bundles and WASI script guests directly into the static Go binaries (Go 1.26+ &amp; Node.js 22+).</p>
+            <pre class="code-block standalone"><code>npm --prefix web ci --ignore-scripts
+npm --prefix web run build
+make check-deps vet test build
+# Optional: package local proxy zip
+make package-mllp-proxy</code></pre>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- DOCS -->
+    <section id="docs" class="band" tabindex="-1">
+      <div class="container">
+        <div class="section-divider" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        </div>
+        <div class="section-head">
+          <span class="section-kicker">Documentation Hub</span>
+          <h2>Consolidated reference guides in the repository.</h2>
+          <p>Every subsystem, configuration key, operational runbook, and security boundary lives as concise living Markdown under <code class="inline">docs/</code>.</p>
+        </div>
+
+        <div class="docs-grid">
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/architecture.md</div>
+              <h3>System Architecture</h3>
+              <p>Topology, message &amp; storage lifecycle, BFF/RBAC boundaries, sandboxing, HA clustering, and package map.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/flows-and-engine.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/flows-and-engine.md</div>
+              <h3>Flows, Engine &amp; Cross-Flow Links</h3>
+              <p>DAG invariants, content stages, maps, metadata columns, persisted deployments, and GitOps Flow YAML.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/connectors-and-datatypes.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/connectors-and-datatypes.md</div>
+              <h3>Connectors &amp; Data Types</h3>
+              <p>HL7 v2, JSON, XML, FHIR, DICOM, MLLP/Proxy, File/VFS, DB, SMTP, Document Writer, Web Services &amp; Script.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/scripting-and-libraries.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/scripting-and-libraries.md</div>
+              <h3>Scripting, Libraries &amp; Debug</h3>
+              <p>Lua/JS sandbox, <code class="inline">msg</code>/<code class="inline">ctx</code> APIs, Flow Grants, <code class="inline">std.*</code> packs, lint rules <code class="inline">L001&ndash;L007</code>, and DAG debugging.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/storage-and-search.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/storage-and-search.md</div>
+              <h3>Storage, Parquet &amp; Search</h3>
+              <p>SQLite/PG live store, Zstd Parquet archives, Bloom/trigram pruning, encrypted blobs, and crash recovery.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/api-and-security.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/api-and-security.md</div>
+              <h3>API, RBAC, Security &amp; Audit</h3>
+              <p>REST/SSE conventions, AuthN, RBAC roles, Flow Grants vs. Four-Eyes Approvals, and hash-chained audit logs.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/gui.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/gui.md</div>
+              <h3>Web GUI Reference</h3>
+              <p>Designer &amp; Viewer consoles, bundle isolation, <code class="inline">&lt;jc-data-table&gt;</code>, HL7 viewer, and localization.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/configuration.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/configuration.md</div>
+              <h3>Configuration Reference</h3>
+              <p>Every parameter for <code class="inline">joy-connect.toml</code>, <code class="inline">designer.toml</code>, <code class="inline">viewer.toml</code>, and <code class="inline">mllp-proxy.toml</code>.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/operations.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/operations.md</div>
+              <h3>Operations &amp; Hardening</h3>
+              <p>Key custody, <code class="inline">secrets rekey</code>, encrypted backups, offline verification, storage CLI, and service setup.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/podman-quadlet.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/podman-quadlet.md</div>
+              <h3>Podman Quadlet Guide</h3>
+              <p>Rootful and rootless distroless container deployments with <code class="inline">systemd</code> and Podman secrets.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/development.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/development.md</div>
+              <h3>Development Guide</h3>
+              <p>Prerequisites, loopback dev mode, build tags, frontend workflow, VS Code setup, and CI gates.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+
+          <a class="doc-card reveal" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/testing-and-benchmarks.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <div class="doc-file">docs/testing-and-benchmarks.md</div>
+              <h3>Testing &amp; Benchmarks</h3>
+              <p><code class="inline">joy-connect-bench</code> scale harnesses, Go microbenchmarks, and container interop suites.</p>
+            </div>
+            <span class="doc-arrow">Read on GitHub &#8599;</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLOSING CTA -->
+    <section class="band">
+      <div class="container">
+        <div class="cta-box reveal">
+          <div>
+            <h2>Keep PHI isolated. Ship static-binary reliability.</h2>
+            <p>Explore the source code, validate a sample flow configuration, or inspect the OpenAPI schema on GitHub.</p>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:0.65rem;">
+            <a class="btn btn-primary btn-lg" href="https://github.com/pjlammertyn/joy-connect" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI 3.1 Schema</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>&copy; Joy Connect &middot; Licensed under MPL-2.0 &middot; Built with Go 1.26+ &amp; Lit 3 &middot; Zero external website runtime dependencies.</div>
+      <div class="footer-links">
+        <a href="https://github.com/pjlammertyn/joy-connect" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/pjlammertyn/joy-connect/blob/main/docs/dependencies.md" target="_blank" rel="noopener noreferrer">Dependencies</a>
+        <a href="https://github.com/pjlammertyn/joy-connect/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a>
+        <a href="#top">Back to top &uarr;</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      // 1. Architecture zone highlight toggles
+      const board = document.getElementById('arch-board');
+      const zoneBtns = Array.from(document.querySelectorAll('[data-zone-btn]'));
+      if (board && zoneBtns.length) {
+        zoneBtns.forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const zone = btn.getAttribute('data-zone-btn') || 'all';
+            board.setAttribute('data-zone', zone);
+            zoneBtns.forEach((b) => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
+          });
+        });
+      }
+
+      // 2. Accessible tabs with keyboard navigation and hidden="until-found" find-in-page sync
+      const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+      const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
+
+      function selectTab(targetTab, moveFocus = false) {
+        tabs.forEach((tab) => {
+          const active = tab === targetTab;
+          tab.setAttribute('aria-selected', active ? 'true' : 'false');
+          tab.tabIndex = active ? 0 : -1;
+        });
+        panels.forEach((panel) => {
+          const owns = panel.getAttribute('aria-labelledby') === targetTab.id;
+          if (owns) {
+            panel.removeAttribute('hidden');
+            panel.tabIndex = 0;
+          } else {
+            panel.setAttribute('hidden', 'until-found');
+            panel.removeAttribute('tabindex');
+          }
+        });
+        if (moveFocus) {
+          targetTab.focus();
+          targetTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      }
+
+      tabs.forEach((tab, idx) => {
+        tab.addEventListener('click', () => selectTab(tab, false));
+        tab.addEventListener('keydown', (e) => {
+          let nextIdx = -1;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = tabs.length - 1;
+          if (nextIdx >= 0) {
+            e.preventDefault();
+            selectTab(tabs[nextIdx], true);
+          }
+        });
+      });
+
+      panels.forEach((panel) => {
+        panel.addEventListener('beforematch', () => {
+          const ownerId = panel.getAttribute('aria-labelledby');
+          const ownerTab = ownerId ? document.getElementById(ownerId) : null;
+          if (ownerTab) selectTab(ownerTab, false);
+        });
+      });
+
+      // 3. Size-aware responsive navbar (inline when all items fit, native popover when narrow)
+      const header = document.getElementById('site-header');
+      const navInner = header ? header.querySelector('.nav-inner') : null;
+      const menu = document.getElementById('site-menu');
+      const menuBtn = header ? header.querySelector('.menu-button') : null;
+      const hasNativePopover = Object.hasOwn(HTMLElement.prototype, 'popover');
+
+      if (header && navInner && menu && menuBtn) {
+        let lastHeaderWidth = 0;
+        let rafPending = false;
+
+        function setFallbackOpen(open) {
+          menu.classList.toggle(':popover-open', open);
+          menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+
+        function updateNavLayout() {
+          const wasWide = header.classList.contains('is-wide');
+          const wasOpen = hasNativePopover
+            ? menu.matches(':popover-open')
+            : menu.classList.contains(':popover-open');
+
+          header.classList.add('is-measuring', 'is-wide');
+          menu.removeAttribute('popover');
+
+          const wide = navInner.scrollWidth <= navInner.clientWidth;
+          if (!wide) {
+            header.classList.remove('is-wide');
+            menu.setAttribute('popover', 'auto');
+            if (wasOpen && !wasWide) {
+              if (hasNativePopover && typeof menu.showPopover === 'function') {
+                try { menu.showPopover(); } catch { /* ignore */ }
+              } else {
+                setFallbackOpen(true);
+              }
+            }
+          } else if (!hasNativePopover) {
+            setFallbackOpen(false);
+          }
+
+          lastHeaderWidth = header.getBoundingClientRect().width;
+          requestAnimationFrame(() => header.classList.remove('is-measuring'));
+        }
+
+        if (!hasNativePopover) {
+          menuBtn.setAttribute('aria-expanded', 'false');
+          menuBtn.addEventListener('click', () => {
+            if (header.classList.contains('is-wide')) return;
+            setFallbackOpen(!menu.classList.contains(':popover-open'));
+          });
+          document.addEventListener('click', (e) => {
+            if (header.classList.contains('is-wide')) return;
+            if (!menu.contains(e.target) && !menuBtn.contains(e.target)) {
+              setFallbackOpen(false);
+            }
+          });
+          document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') setFallbackOpen(false);
+          });
+        }
+
+        // Close collapsed menu after choosing a section link
+        menu.querySelectorAll('a').forEach((link) => {
+          link.addEventListener('click', () => {
+            if (header.classList.contains('is-wide')) return;
+            if (hasNativePopover && menu.matches(':popover-open') && typeof menu.hidePopover === 'function') {
+              try { menu.hidePopover(); } catch { /* ignore */ }
+            } else {
+              setFallbackOpen(false);
+            }
+          });
+        });
+
+        updateNavLayout();
+
+        if (typeof ResizeObserver !== 'undefined') {
+          const ro = new ResizeObserver(() => {
+            const width = header.getBoundingClientRect().width;
+            const isWide = header.classList.contains('is-wide');
+            if (!isWide && width <= lastHeaderWidth) return;
+            if (rafPending) return;
+            rafPending = true;
+            requestAnimationFrame(() => {
+              rafPending = false;
+              updateNavLayout();
+            });
+          });
+          ro.observe(header);
+          ro.observe(menu);
+        }
+
+        // 4. Scrollspy active-section tracking
+        const navLinks = Array.from(menu.querySelectorAll('a[href^="#"]'));
+        const navTargets = navLinks
+          .map((link) => document.querySelector(link.getAttribute('href')))
+          .filter(Boolean);
+
+        if (navTargets.length && typeof IntersectionObserver !== 'undefined') {
+          const spy = new IntersectionObserver((entries) => {
+            entries.forEach((entry) => {
+              if (!entry.isIntersecting) return;
+              const id = entry.target.getAttribute('id');
+              navLinks.forEach((link) => {
+                const active = link.getAttribute('href') === `#${id}`;
+                link.classList.toggle('target-current', active);
+                link.setAttribute('aria-current', active ? 'true' : 'false');
+              });
+            });
+          }, { rootMargin: '-42% 0px -45% 0px', threshold: 0 });
+          navTargets.forEach((el) => spy.observe(el));
+        }
+      }
+
+      // 5. Gentle hero crest parallax fallback when CSS scroll-driven animations are unavailable
+      const prefersReducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const supportsScrollTimeline = CSS.supports('(animation-timeline: scroll()) and (animation-range: 0 700px)');
+      if (!supportsScrollTimeline && !prefersReducedMotion) {
+        const crest = document.getElementById('crest-stage');
+        if (crest) {
+          let pending = false;
+          const apply = () => {
+            pending = false;
+            const p = Math.max(0, Math.min(1, window.scrollY / 700));
+            crest.style.transform = `translate3d(0, ${(-18 * p).toFixed(1)}px, 0)`;
+          };
+          window.addEventListener('scroll', () => {
+            if (!pending) {
+              pending = true;
+              requestAnimationFrame(apply);
+            }
+          }, { passive: true });
+          apply();
+        }
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 # Multi-stage static OCI Containerfile (CGO_ENABLED=0, distroless/static nonroot).
-# Targets: engine, designer, viewer, mllp-proxy
+# Targets: engine, engine-slim, designer, viewer, mllp-proxy, all-in-one
 
 FROM docker.io/library/node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS web-builder
 WORKDIR /src/web
@@ -31,7 +31,9 @@ RUN MOD=$(go list -m) \
     && CGO_ENABLED=0 go build -mod=readonly -trimpath -tags slim -ldflags "${LDFLAGS}" -o /out/joy-connect-engine-slim ./cmd/joy-connect-engine \
     && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-designer ./cmd/joy-connect-designer \
     && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-viewer ./cmd/joy-connect-viewer \
-    && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-mllp-proxy ./cmd/joy-connect-mllp-proxy
+    && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-mllp-proxy ./cmd/joy-connect-mllp-proxy \
+    && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o /out/joy-connect-allinone ./cmd/joy-connect-allinone \
+    && mkdir -p /var/lib/joy-connect
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS engine
 LABEL org.opencontainers.image.title="joy-connect-engine" \
@@ -72,3 +74,18 @@ COPY --from=go-builder /out/joy-connect-mllp-proxy /usr/local/bin/joy-connect-ml
 EXPOSE 6662
 ENTRYPOINT ["/usr/local/bin/joy-connect-mllp-proxy"]
 CMD ["run", "--config", "/etc/joy-connect/mllp-proxy.toml"]
+
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS all-in-one
+LABEL org.opencontainers.image.title="joy-connect-all-in-one" \
+      org.opencontainers.image.licenses="MPL-2.0"
+COPY --from=go-builder /out/joy-connect-allinone /usr/local/bin/joy-connect-allinone
+COPY --from=go-builder /out/joy-connect-engine /usr/local/bin/joy-connect-engine
+COPY --from=go-builder /out/joy-connect-designer /usr/local/bin/joy-connect-designer
+COPY --from=go-builder /out/joy-connect-viewer /usr/local/bin/joy-connect-viewer
+COPY --from=go-builder --chown=65532:65532 /var/lib/joy-connect /var/lib/joy-connect
+VOLUME ["/var/lib/joy-connect"]
+EXPOSE 8444 8445 8443 6661 11112
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["/usr/local/bin/joy-connect-engine", "healthcheck", "--url", "https://127.0.0.1:8443/readyz", "--insecure-skip-verify"]
+ENTRYPOINT ["/usr/local/bin/joy-connect-allinone"]
+CMD ["serve"]

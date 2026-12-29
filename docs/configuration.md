@@ -583,3 +583,22 @@ ca_file = "/etc/joy-connect/tls/partner-ca.crt"
 cert_file = "/etc/joy-connect/tls/mllp-client.crt"
 key_file = "/etc/joy-connect/tls/mllp-client.key"
 ```
+
+When `--config` is omitted, `joy-connect-mllp-proxy` checks `JOY_CONNECT_PROXY_CONFIG` and then falls back to `./mllp-proxy.toml`, so release `.zip` bundles work directly after unzipping and editing the bundled TOML file.
+
+### All-in-One Container Environment Variables (`joy-connect-allinone`)
+
+The `ghcr.io/pjlammertyn/joy-connect-all-in-one` image auto-generates `joy-connect.toml`, `designer.toml`, and `viewer.toml` plus internal mTLS certs and an isolated `master.key` under `/var/lib/joy-connect` when no existing configs are mounted:
+
+- `JOY_CONNECT_ALLINONE_DIR` (default `/var/lib/joy-connect`) — base dir containing `data/`, `keys/`, `tls/`, `config/`.
+- `JOY_CONNECT_CONFIG_DIR` — path to custom `{joy-connect,designer,viewer}.toml` files (auto-detected if present in `/etc/joy-connect`).
+- `JOY_CONNECT_MASTER_KEY` — hex/base64 key setting `secrets.provider = "env"`.
+- `JOY_CONNECT_MASTER_KEY_FILE` — external key file path (e.g. `/run/secrets/master.key`).
+- `JOY_CONNECT_TLS_HOSTS` — comma-separated extra DNS names/IPs for generated TLS cert SANs.
+- `JOY_CONNECT_DESIGNER_TLS_CERT` / `JOY_CONNECT_DESIGNER_TLS_KEY` — custom Designer server cert/key pair.
+- `JOY_CONNECT_VIEWER_TLS_CERT` / `JOY_CONNECT_VIEWER_TLS_KEY` — custom Viewer server cert/key pair.
+- `JOY_CONNECT_EXPOSE_ENGINE` — `true` binds Engine on `:8443` (default `false` → `127.0.0.1:8443`).
+- `JOY_CONNECT_SCRIPT_SANDBOX` — `wasm` (default), `inprocess`, or `subprocess`.
+- `JOY_CONNECT_LOG_LEVEL` / `JOY_CONNECT_LOG_FORMAT` — `info` / `text` by default.
+- `JOY_CONNECT_INSTALL_DEMOS` — `true` installs built-in demo flows once on first boot.
+- `JOY_CONNECT_BIN_DIR` — override directory containing `joy-connect-{engine,designer,viewer}`.

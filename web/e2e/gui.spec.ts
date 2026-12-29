@@ -473,7 +473,8 @@ test("Designer gallery, CodeMirror 6 Lua editor, breakpoint gutter, rule builder
   await page.goto(`${designerServer.baseUrl}/flows/fl-1`, { waitUntil: "networkidle" });
   await expect(page.getByRole("heading", { name: /ADT Admission Intake/ })).toBeVisible();
 
-  await page.getByRole("tab", { name: /Scripts & Test/i }).first().click();
+  await page.getByRole("tab", { name: /Test & Debug/i }).first().click();
+  await page.getByRole("tab", { name: /Script & Breakpoints/i }).first().click();
 
   const cmEditor = page.locator("jc-code-editor .cm-editor");
   await expect(cmEditor).toBeVisible();
@@ -481,49 +482,55 @@ test("Designer gallery, CodeMirror 6 Lua editor, breakpoint gutter, rule builder
   // Toggle a breakpoint on line 1 in CodeMirror breakpoint gutter
   const bpGutter = page.locator("jc-code-editor .cm-breakpoint-gutter");
   await bpGutter.click({ position: { x: 10, y: 10 } });
-  await expect(page.locator("jc-code-editor .bp-summary")).toContainText("Breakpoints: 1");
-  await expect(page.getByText("Cross-DAG Breakpoints (1)")).toBeVisible();
+  await expect(page.getByRole("tab", { name: /Script & Breakpoints \(1\)/i })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Debug \(1\)/i })).toBeVisible();
 
-  // Switch DAG Script Target to out_fhir Response Transformer and toggle a second breakpoint
-  await page.getByLabel("DAG Script Target").selectOption("node:out_fhir:response_transformer");
+  // Switch Script target to out_fhir Response Transformer and toggle a second breakpoint
+  await page.getByLabel("Script target").selectOption("node:out_fhir:response_transformer");
   await bpGutter.click({ position: { x: 10, y: 10 } });
-  await expect(page.getByText("Cross-DAG Breakpoints (2)")).toBeVisible();
+  await expect(page.getByRole("tab", { name: /Script & Breakpoints \(2\)/i })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Debug \(2\)/i })).toBeVisible();
 
-  // Switch to Rule Builder and convert rules to Lua
-  await page.getByLabel("DAG Script Target").selectOption("node:tr_lua:transformer");
-  await page.getByRole("button", { name: "Rule Builder" }).click();
-  await expect(page.locator("jc-rule-builder")).toBeVisible();
-  await page.getByRole("button", { name: "Convert to Script" }).click();
-  await expect(cmEditor).toContainText("function transform(msg, ctx)");
-
-  // Expand HL7 Visual Tree and click a path to insert msg:get(...)
+  // Switch sample payload view to HL7 Tree and verify expandable tree
+  await page.getByRole("button", { name: "HL7 Tree" }).click();
   const hl7Viewer = page.locator("jc-hl7-viewer").first();
   await expect(hl7Viewer).toBeVisible();
   await hl7Viewer.getByRole("button", { name: "Expand All" }).click();
-  await hl7Viewer.getByRole("button", { name: "PID.5", exact: true }).click();
-  await expect(cmEditor).toContainText('msg:get("PID.5")');
+  await expect(hl7Viewer.getByRole("button", { name: "PID.5", exact: true })).toBeVisible();
 
   // Start DAG Simulation & Interactive Lua Debugger
-  await page.getByRole("button", { name: "Simulate & Debug DAG" }).click();
-  await expect(page.getByText("Debug: paused")).toBeVisible();
+  await page.getByRole("button", { name: /Debug \(2\)/i }).click();
+  await expect(page.getByText("Paused line 2")).toBeVisible();
   await expect(page.locator("jc-code-editor .cm-debug-active-line")).toBeVisible();
   await expect(page.getByText('"MRN100"')).toBeVisible();
 
   // Evaluate watch expression in paused frame and continue DAG simulation to completion
-  await page.getByLabel("Watch Expression").fill('mrn .. "-DBG"');
-  await page.getByRole("button", { name: "Evaluate" }).click();
+  await page.getByLabel("Watch expression").fill('mrn .. "-DBG"');
+  await page.getByRole("button", { name: "Eval", exact: true }).click();
   await expect(page.getByText("MRN100-DBG")).toBeVisible();
 
   await page.getByRole("button", { name: "Continue" }).click();
-  await expect(page.getByText("Debug: completed")).toBeVisible();
+  await expect(page.getByText("completed", { exact: true })).toBeVisible();
   await expect(page.getByText("SIMULATED_SENT")).toBeVisible();
 
-  await assertWcagAA(page, "designer /flows/fl-1 Scripts tab");
-
-  // Keyboard Command Palette shortcut
-  await page.keyboard.press("Control+k");
+  // Open an edge editor via Script & Breakpoints -> Edit in Flow, test Rule Builder -> Convert to Script
+  await page.getByRole("tab", { name: /Script & Breakpoints/i }).first().click();
+  await page.getByLabel("Script target").selectOption("edge:in_mllp->tr_lua:transformer");
+  await page.getByRole("button", { name: "Edit in Flow" }).first().click();
   await expect(page.getByRole("dialog")).toBeVisible();
-  await page.keyboard.press("Escape");
+  const edgeDialog = page.locator("jc-dialog[open]").last();
+  await edgeDialog.getByRole("button", { name: "Rules", exact: true }).click();
+  await expect(edgeDialog.locator("jc-rule-builder")).toBeVisible();
+  await edgeDialog.getByRole("button", { name: "Convert to Script" }).click();
+  await expect(edgeDialog.locator("jc-code-editor .cm-editor")).toContainText("function transform(msg, ctx)");
+  await edgeDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  await assertWcagAA(page, "designer /flows/fl-1 Test & Debug tab");
+
+  // Global keyboard shortcut (mod+1 -> /flows)
+  await page.getByRole("heading", { name: /ADT Admission Intake/ }).click();
+  await page.keyboard.press("Control+1");
+  await expect(page).toHaveURL(/\/flows$/);
 
   assertNoErrors();
 });
@@ -549,13 +556,16 @@ test("Viewer dashboard, read-only topology, workspaces, message HL7 viewer, Cros
   await assertWcagAA(page, "viewer /operations");
 
   await page.goto(`${viewerServer.baseUrl}/messages`, { waitUntil: "networkidle" });
-  await expect(page.getByRole("button", { name: "Inspect" }).first()).toBeVisible();
-  await page.getByRole("button", { name: "Inspect" }).first().click();
+  const firstMsgRow = page.locator("jc-messages-view tbody tr").first();
+  await expect(firstMsgRow).toBeVisible();
+  await firstMsgRow.click();
 
   await expect(page.getByRole("heading", { name: /Cross-Flow Trace/i })).toBeVisible();
   await expect(page.getByText("EMR Outbound")).toBeVisible();
 
-  await page.getByRole("button", { name: /Load Payload Content/i }).click();
+  // Clicking a row auto-loads content when message:read_content is granted
+  await expect(page.getByRole("button", { name: /Reload Content|Load Payload Content/i })).toBeVisible();
+  await page.getByRole("button", { name: "Tree View", exact: true }).click();
   await expect(page.locator("jc-hl7-viewer")).toBeVisible();
   await expect(page.locator("jc-hl7-viewer").getByText("Patient Name")).toBeVisible();
   await assertWcagAA(page, "viewer /messages detail");

@@ -2879,10 +2879,6 @@ func (s *Searcher) listAvailableMetadataKeys(ctx context.Context, flowID string,
 	return out
 }
 
-func matchPreds(preds []Pred, meta map[string]msglog.Value, defs map[string]msglog.FieldDef) bool {
-	return matchPredsWithLogic(preds, PredLogicAnd, meta, defs)
-}
-
 func matchPredsWithLogic(preds []Pred, logic PredLogic, meta map[string]msglog.Value, defs map[string]msglog.FieldDef) bool {
 	return matchPredsForRow(preds, logic, meta, "", defs)
 }
@@ -2905,10 +2901,6 @@ func matchPredsForRow(preds []Pred, logic PredLogic, meta map[string]msglog.Valu
 		}
 	}
 	return true
-}
-
-func matchSinglePred(p Pred, meta map[string]msglog.Value, defs map[string]msglog.FieldDef) bool {
-	return matchSinglePredForRow(p, meta, "", defs)
 }
 
 func matchSinglePredForRow(p Pred, meta map[string]msglog.Value, messageType string, defs map[string]msglog.FieldDef) bool {

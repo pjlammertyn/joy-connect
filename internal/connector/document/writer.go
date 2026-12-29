@@ -26,11 +26,11 @@ var htmlTagRe = regexp.MustCompile(`<[^>]*>`)
 // Config configures a Document Writer destination connector.
 type Config struct {
 	VFS              vfs.Config `json:"vfs"`
-	Output           string     `json:"output,omitempty"`            // file (default) | attachment | both
+	Output           string     `json:"output,omitempty"` // file (default) | attachment | both
 	Directory        string     `json:"directory,omitempty"`
 	FilenameTemplate string     `json:"filename_template,omitempty"`
-	DocumentType     string     `json:"document_type,omitempty"`     // pdf (default) | rtf | html
-	PageSize         string     `json:"page_size,omitempty"`         // Letter (default) | A4 | Legal
+	DocumentType     string     `json:"document_type,omitempty"` // pdf (default) | rtf | html
+	PageSize         string     `json:"page_size,omitempty"`     // Letter (default) | A4 | Legal
 	HTMLTemplate     string     `json:"html_template,omitempty"`
 	CreateDirs       *bool      `json:"create_dirs,omitempty"`
 }
@@ -210,7 +210,11 @@ func renderRTF(lines []string) []byte {
 				if r >= 32 && r <= 126 {
 					b.WriteRune(r)
 				} else if r > 126 && r <= 65535 {
-					fmt.Fprintf(&b, `\u%d?`, int16(r))
+					u := int(r)
+					if u > 32767 {
+						u -= 65536
+					}
+					fmt.Fprintf(&b, `\u%d?`, u)
 				} else if r > 65535 {
 					b.WriteByte('?')
 				}

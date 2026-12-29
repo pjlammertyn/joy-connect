@@ -2,7 +2,7 @@
 <!-- What does this PR change and which work package / spec section does it implement? -->
 
 ## Spec & Architecture
-- [ ] Spec files updated in the same PR if behaviour changed (`SPEC.md`, `docs/spec/*.md`)
+- [ ] Documentation updated under `docs/` in the same PR if behaviour or API changed
 - [ ] ADR added under `docs/adr/` if this affects multiple packages or dependencies
 - [ ] `docs/dependencies.md` updated if any module was added/upgraded
 

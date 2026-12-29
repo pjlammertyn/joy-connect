@@ -275,16 +275,16 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 
 	routes := []Route{
 		{
-			Method:      http.MethodPost,
-			Pattern:     "/api/v1/auth/bootstrap",
-			ID:          "authBootstrap",
-			Summary:     "Complete initial admin setup using one-time bootstrap token",
-			Tags:        []string{"auth"},
-			Public:      true,
-			Audit:       AuditNone, // Recorded synchronously fail-closed by auth.Service.CompleteBootstrap (and below on failure).
-			RateClass:   RateLogin,
-			Request:     reflect.TypeOf(BootstrapRequest{}),
-			Responses:   map[int]reflect.Type{http.StatusCreated: reflect.TypeOf(auth.User{})},
+			Method:    http.MethodPost,
+			Pattern:   "/api/v1/auth/bootstrap",
+			ID:        "authBootstrap",
+			Summary:   "Complete initial admin setup using one-time bootstrap token",
+			Tags:      []string{"auth"},
+			Public:    true,
+			Audit:     AuditNone, // Recorded synchronously fail-closed by auth.Service.CompleteBootstrap (and below on failure).
+			RateClass: RateLogin,
+			Request:   reflect.TypeOf(BootstrapRequest{}),
+			Responses: map[int]reflect.Type{http.StatusCreated: reflect.TypeOf(auth.User{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if deps.Auth == nil {
 					WriteProblem(w, r, errs.New(errs.KindInternal, "missing_auth_service", "auth service is not configured"))
@@ -320,17 +320,17 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			}),
 		},
 		{
-			Method:      http.MethodPost,
-			Pattern:     "/api/v1/auth/login",
-			ID:          "authLogin",
-			Summary:     "Authenticate local user and issue cookie session",
-			Tags:        []string{"auth"},
-			Public:      true,
-			Audit:       AuditNone, // Recorded synchronously by auth.Service.Login with real user attribution.
-			RateClass:   RateLogin,
-			Request:     reflect.TypeOf(LoginRequest{}),
-			Responses:   map[int]reflect.Type{http.StatusOK: reflect.TypeOf(LoginResponse{})},
-			Handler:     makeLoginHandler(deps, trustedPrefixes),
+			Method:    http.MethodPost,
+			Pattern:   "/api/v1/auth/login",
+			ID:        "authLogin",
+			Summary:   "Authenticate local user and issue cookie session",
+			Tags:      []string{"auth"},
+			Public:    true,
+			Audit:     AuditNone, // Recorded synchronously by auth.Service.Login with real user attribution.
+			RateClass: RateLogin,
+			Request:   reflect.TypeOf(LoginRequest{}),
+			Responses: map[int]reflect.Type{http.StatusOK: reflect.TypeOf(LoginResponse{})},
+			Handler:   makeLoginHandler(deps, trustedPrefixes),
 		},
 		{
 			Method:            http.MethodPost,

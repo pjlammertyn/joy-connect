@@ -967,8 +967,8 @@ func TestSearchMirthAdvancedFiltersAndHopMetrics(t *testing.T) {
 			MessageID: 2, NodeSeq: 1, NodeID: "out_http", NodeKind: "output", NodeName: "HTTP Out",
 			TsNs: t1 + int64(time.Second), CompletedTsNs: t1 + int64(1010*time.Millisecond), Status: "SENT", MessageType: &mtORU,
 			SendAttempts: 1, ServerID: "node-1",
-			Payloads:     [7][]byte{0: []byte("RAW_ALPHA_NEEDLE"), 2: []byte("XFORM_TWO_NEEDLE")},
-			Meta:         map[string]msglog.Value{"facility": {Type: msglog.FieldString, S: "SouthWing"}},
+			Payloads: [7][]byte{0: []byte("RAW_ALPHA_NEEDLE"), 2: []byte("XFORM_TWO_NEEDLE")},
+			Meta:     map[string]msglog.Value{"facility": {Type: msglog.FieldString, S: "SouthWing"}},
 		},
 	}
 	pf, err := codec.WriteFile(ctx, seedSchema, archiveRows, msglog.WriteOptions{

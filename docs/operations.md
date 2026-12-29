@@ -11,9 +11,10 @@ This guide summarizes deployment, security hardening, disaster recovery, and ver
 Joy Connect deploys as three pure-Go static binaries plus optional edge proxies:
 
 1. **`joy-connect-engine`** *(or `-tags slim` SQLite-only **`joy-connect-engine-slim`**)*: Headless integration engine (MLLP, HTTP/FHIR/DICOM/File listeners, Lua runtime, SQLite control plane + live store, Parquet message archives, and authenticated mTLS/Bearer API). The slim build omits external SQL database drivers (`mysql`, `pgx`, `go-mssqldb`) unless opted in via `-tags "slim db_postgres db_mysql db_mssql"`; inspect active variant and drivers via `joy-connect-engine version --json`. Distroless containers include a `HEALTHCHECK` calling `joy-connect-engine healthcheck --url https://127.0.0.1:8442/readyz --insecure-skip-verify`.
-2. **`joy-connect-designer`**: BFF & Lit web UI serving flow authoring, script testing, connection/grant administration, and admin workflows (`/admin`).
-3. **`joy-connect-viewer`**: Separate least-privilege BFF & Lit web UI for operations support, message search, audit inspection, and PHI-gated payload viewing.
+2. **`joy-connect-designer`**: BFF & Lit web UI serving flow authoring, script testing, connection/grant administration, audit log inspection, security/user management, and admin workflows (`/admin`).
+3. **`joy-connect-viewer`**: Separate least-privilege BFF & Lit web UI for operations support, message search, and PHI-gated payload viewing (Audit Log and Security are Designer-only).
 4. **`joy-connect-mllp-proxy`** *(optional)*: Forward/reverse MLLP TLS proxy at clinic/site boundaries.
+5. **`joy-connect-allinone`** *(evaluation / single-box quick start)*: Lightweight supervisor image (`ghcr.io/pjlammertyn/joy-connect-all-in-one`) that bootstraps internal mTLS + isolated `master.key` and runs Engine, Designer, and Viewer together in one distroless container (see [docs/podman-quadlet.md](podman-quadlet.md) §1).
 
 Isolation recommendations:
 - Keep `joy-connect-engine` APIs bound to private management VLANs with mutual TLS (`trusted_bff_certs`) between Designer/Viewer BFFs and Engine.
@@ -70,11 +71,36 @@ Isolation recommendations:
 
 ---
 
-## 4. Service Installation (Linux systemd, Podman Quadlet & Windows)
+## 4. Service Installation & Edge MLLP Proxy Release Packages
 
-- Linux systemd units live under `deploy/systemd/` with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=true`, `UMask=0077`, and dedicated service account `joy-connect`.
+- Linux systemd units live under `deploy/systemd/` (including `joy-connect-mllp-proxy.service`) with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=true`, `UMask=0077`, and dedicated service account `joy-connect`.
 - **Podman Quadlet** containerized `systemd` units (`deploy/quadlet/*.container`, `*.network`, `*.volume`) pair multi-stage distroless builds (`Containerfile`) with `ReadOnly=true`, `DropCapability=ALL`, `NoNewPrivileges=true`, and Podman secrets for `master.key`; see [docs/podman-quadlet.md](podman-quadlet.md).
 - Windows service setup script lives at `deploy/windows/install-service.ps1` (supports `-DataDir`, `-MasterKeyPath`, `-ServiceAccount`, `-IncludeMLLPProxy`, applying strict `icacls` NTFS ACLs enforced at startup on Windows).
+
+### Ready-to-Run `joy-connect-mllp-proxy` Packages
+
+Every tagged release publishes a self-contained `.zip` for **Linux (`amd64`, `arm64`)**, **Windows (`amd64`)**, and **macOS (`amd64`, `arm64`)**, signed via `checksums-<os>-<arch>.txt.sig` and accompanied by a CycloneDX SBOM (`sbom-mllp-proxy-<os>-<arch>.cdx.json`). Each archive contains:
+- `joy-connect-mllp-proxy` (`0755` on Unix) or `joy-connect-mllp-proxy.exe` (Windows)
+- `mllp-proxy.toml` (copied from `configs/mllp-proxy.example.toml` — picked up automatically when `--config` is omitted)
+- `README.txt` (OS-specific quick start and service install steps)
+- `LICENSE`
+- `joy-connect-mllp-proxy.service` (Linux) or `install-service.ps1` (Windows)
+
+```sh
+# 1. Verify release checksum signature (optional, recommended)
+cosign verify-blob --signature checksums-linux-amd64.txt.sig \
+  --certificate checksums-linux-amd64.txt.pem checksums-linux-amd64.txt
+sha256sum -c --ignore-missing checksums-linux-amd64.txt
+
+# 2. Unzip, edit mllp-proxy.toml, verify TLS, and start
+unzip joy-connect-mllp-proxy-v*-linux-amd64.zip
+cd joy-connect-mllp-proxy-v*-linux-amd64
+chmod 600 /path/to/mllp-client.key   # if using mTLS
+./joy-connect-mllp-proxy check --test-tls
+./joy-connect-mllp-proxy run
+```
+
+To build a local zip for your current OS/arch from source, run `make package-mllp-proxy`.
 
 ---
 

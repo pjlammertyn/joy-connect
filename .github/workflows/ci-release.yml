@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       push_containers:
-        description: "Build and push all 5 Joy Connect containers to ghcr.io"
+        description: "Build and push all 6 Joy Connect containers to ghcr.io"
         type: boolean
         default: true
 
@@ -160,6 +160,8 @@ jobs:
           check_cov "internal/connector/mllp" 85
           check_cov "internal/mllpproxy" 85
           check_cov "cmd/joy-connect-mllp-proxy" 80
+          check_cov "cmd/joy-connect-allinone" 80
+          check_cov "internal/tools/pkgproxy" 80
           check_cov "internal/script" 85
           check_cov "internal/livestore" 85
           check_cov "internal/msglog" 85
@@ -355,6 +357,8 @@ jobs:
             image_name: joy-connect-viewer
           - target: mllp-proxy
             image_name: joy-connect-mllp-proxy
+          - target: all-in-one
+            image_name: joy-connect-all-in-one
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -479,6 +483,8 @@ jobs:
           - goos: windows
             goarch: amd64
           - goos: darwin
+            goarch: amd64
+          - goos: darwin
             goarch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -523,6 +529,16 @@ jobs:
           GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 \
             go build -mod=readonly -trimpath -tags slim -ldflags "${LDFLAGS}" \
             -o "dist/joy-connect-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" ./cmd/joy-connect-engine
+          go run -mod=readonly ./internal/tools/pkgproxy \
+            -binary "dist/joy-connect-mllp-proxy-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" \
+            -config configs/mllp-proxy.example.toml \
+            -license LICENSE \
+            -systemd deploy/systemd/joy-connect-mllp-proxy.service \
+            -windows-script deploy/windows/install-service.ps1 \
+            -goos "${{ matrix.goos }}" \
+            -goarch "${{ matrix.goarch }}" \
+            -version "${VERSION}" \
+            -out "dist/joy-connect-mllp-proxy-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.zip"
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
@@ -541,6 +557,11 @@ jobs:
             -binary "dist/joy-connect-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" \
             -name joy-connect-engine-slim -version "${VERSION}" \
             -out "dist/sbom-engine-slim-${{ matrix.goos }}-${{ matrix.goarch }}.cdx.json"
+          go run -mod=readonly ./internal/tools/sbom \
+            -gomod go.mod -gosum go.sum -deps docs/dependencies.md \
+            -binary "dist/joy-connect-mllp-proxy-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}" \
+            -name joy-connect-mllp-proxy -version "${VERSION}" \
+            -out "dist/sbom-mllp-proxy-${{ matrix.goos }}-${{ matrix.goarch }}.cdx.json"
           (cd dist && sha256sum * > "checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt")
           cosign sign-blob --yes \
             --output-signature "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt.sig" \

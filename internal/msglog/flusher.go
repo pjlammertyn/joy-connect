@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -90,13 +89,18 @@ func CleanupTempFiles(dataDir string) int {
 	if strings.TrimSpace(dataDir) == "" {
 		return 0
 	}
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = root.Close() }()
 	removed := 0
-	_ = filepath.WalkDir(dataDir, func(path string, d fs.DirEntry, err error) error {
+	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
 		if strings.HasSuffix(d.Name(), ".parquet.tmp") {
-			if rmErr := os.Remove(path); rmErr == nil {
+			if rmErr := root.Remove(rel); rmErr == nil {
 				removed++
 			}
 		}

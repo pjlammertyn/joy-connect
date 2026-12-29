@@ -1,6 +1,6 @@
 # Dependencies
 
-Per `SPEC.md` §2.2, Joy Connect follows a pragmatic standard-library-first supply-chain policy:
+Joy Connect follows a pragmatic standard-library-first supply-chain policy:
 - **Allow-list gate:** Every direct Go dependency in `go.mod` must appear in the table below with its exact pinned version, written purpose, licence, transitive count, and originating work package. `make check-deps` fails on undocumented modules or version drift.
 - **No cgo:** `CGO_ENABLED=0` for all builds and releases.
 - **Module integrity:** `go.sum` committed and verified via `go mod verify`; CI runs with `-mod=readonly` (`vendor/` is gitignored).
@@ -40,7 +40,7 @@ For step-by-step upgrade procedures, see [Updating Go Modules (`go.mod`)](develo
 
 ## Extension Go Modules (Build-Tagged)
 
-Per `SPEC.md` §2.2 item 9 and §12.3, optional external database drivers are included in the default `joy-connect-engine` build and excluded from `joy-connect-engine-slim` (`-tags slim`; individual drivers can be selectively re-enabled via `-tags "slim db_postgres"` etc.):
+Optional external database drivers are included in the default `joy-connect-engine` build and excluded from `joy-connect-engine-slim` (`-tags slim`; individual drivers can be selectively re-enabled via `-tags "slim db_postgres"` etc.):
 
 | Module | Version | Purpose | Licence | Transitive | Build-Tags | Added-by |
 |---|---|---|---|---|---|---|

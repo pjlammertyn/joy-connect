@@ -165,10 +165,10 @@ func TestDemoFlowSyncEndToEnd(t *testing.T) {
 	}
 
 	var (
-		ehrAA, ehrAE        int
-		filteredCount       int
-		transformedCount    int
-		maxSenderAttempts   int
+		ehrAA, ehrAE      int
+		filteredCount     int
+		transformedCount  int
+		maxSenderAttempts int
 	)
 	for _, m := range msgs {
 		det, err := liveStore.GetMessageDetail(ctx, fl.ID, m.MessageID, true)

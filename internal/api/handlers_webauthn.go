@@ -69,16 +69,16 @@ func registerWebAuthnRoutes(reg *Registry, deps AuthRouteDeps, trusted []netip.P
 			}),
 		},
 		{
-			Method:      http.MethodPost,
-			Pattern:     "/api/v1/auth/webauthn/login/finish",
-			ID:          "authWebAuthnLoginFinish",
-			Summary:     "Finish WebAuthn / FIDO2 passkey login and issue cookie session",
-			Tags:        []string{"auth", "webauthn"},
-			Public:      true,
-			Audit:       AuditNone, // Recorded synchronously by auth.Service.FinishWebAuthnLogin with real user attribution.
-			RateClass:   RateLogin,
-			Request:     reflect.TypeOf(WebAuthnFinishRequest{}),
-			Responses:   map[int]reflect.Type{http.StatusOK: reflect.TypeOf(LoginResponse{})},
+			Method:    http.MethodPost,
+			Pattern:   "/api/v1/auth/webauthn/login/finish",
+			ID:        "authWebAuthnLoginFinish",
+			Summary:   "Finish WebAuthn / FIDO2 passkey login and issue cookie session",
+			Tags:      []string{"auth", "webauthn"},
+			Public:    true,
+			Audit:     AuditNone, // Recorded synchronously by auth.Service.FinishWebAuthnLogin with real user attribution.
+			RateClass: RateLogin,
+			Request:   reflect.TypeOf(WebAuthnFinishRequest{}),
+			Responses: map[int]reflect.Type{http.StatusOK: reflect.TypeOf(LoginResponse{})},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if deps.Auth == nil {
 					WriteProblem(w, r, errs.New(errs.KindInternal, "missing_auth_service", "auth service is not configured"))

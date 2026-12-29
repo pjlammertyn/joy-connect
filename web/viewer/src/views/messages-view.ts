@@ -32,8 +32,10 @@ import {
   getVisibleColumns,
   groupSearchRowsByMessage,
   loadFlowTablePrefs,
+  MAX_COL_WIDTH,
   mergeMessageDetailSubRows,
   metaColId,
+  MIN_COL_WIDTH,
   moveColumnBy,
   PAGE_SIZE_OPTIONS,
   removeMetadataColumn,
@@ -4003,6 +4005,9 @@ export class JcMessagesView extends SignalWatcher(LitElement) {
                           role="separator"
                           aria-orientation="vertical"
                           aria-label="Resize ${col.label} column"
+                          aria-valuemin=${MIN_COL_WIDTH}
+                          aria-valuemax=${MAX_COL_WIDTH}
+                          aria-valuenow=${this.tablePrefs.widths[col.id] ?? col.defaultWidth}
                           tabindex="0"
                           @pointerdown=${(e: PointerEvent) => this.onResizerPointerDown(e, col)}
                           @pointermove=${(e: PointerEvent) => this.onResizerPointerMove(e)}

@@ -221,10 +221,6 @@ func encodeSortCursor(cp cursorPos) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func encodeCursor(h Hit) string {
-	return encodeSortCursor(cursorPos{TsNs: h.TsNs, MessageID: h.MessageID, NodeSeq: h.NodeSeq})
-}
-
 func decodeCursor(raw string) (cursorPos, bool, error) {
 	if strings.TrimSpace(raw) == "" {
 		return cursorPos{}, false, nil
