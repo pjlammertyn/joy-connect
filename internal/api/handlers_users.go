@@ -875,14 +875,14 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Method:     http.MethodGet,
 			Pattern:    "/api/v1/approvals",
 			ID:         "listApprovals",
-			Summary:    "List pending four-eyes approval requests (scheduled M5)",
+			Summary:    "List pending four-eyes approval requests",
 			Tags:       []string{"approvals"},
 			Permission: authz.PermGrantApprove,
 			Audit:      AuditNone,
 			RateClass:  RateDefault,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if deps.Approvals == nil {
-					WriteProblem(w, r, errs.New(errs.KindNotImplemented, "approvals_not_implemented", "four-eyes approvals are scheduled for M5"))
+					WriteProblem(w, r, errs.New(errs.KindNotImplemented, "approvals_not_implemented", "approvals store is not configured"))
 					return
 				}
 				items, err := deps.Approvals.List(r.Context(), r.URL.Query().Get("status"), 100)
@@ -897,7 +897,7 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Method:      http.MethodPost,
 			Pattern:     "/api/v1/approvals/{id}/approve",
 			ID:          "approveRequest",
-			Summary:     "Approve a pending four-eyes request (scheduled M5)",
+			Summary:     "Approve a pending four-eyes request",
 			Tags:        []string{"approvals"},
 			Permission:  authz.PermGrantApprove,
 			Audit:       AuditSyncFailClosed,
@@ -909,7 +909,7 @@ func registerUserAndRoleRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Method:      http.MethodPost,
 			Pattern:     "/api/v1/approvals/{id}/reject",
 			ID:          "rejectRequest",
-			Summary:     "Reject a pending four-eyes request (scheduled M5)",
+			Summary:     "Reject a pending four-eyes request",
 			Tags:        []string{"approvals"},
 			Permission:  authz.PermGrantApprove,
 			Audit:       AuditSyncFailClosed,
@@ -991,7 +991,7 @@ type approvalDecisionRequest struct {
 func makeApprovalDecisionHandler(deps AuthRouteDeps, approve bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if deps.Approvals == nil {
-			WriteProblem(w, r, errs.New(errs.KindNotImplemented, "approvals_not_implemented", "four-eyes approvals are scheduled for M5"))
+			WriteProblem(w, r, errs.New(errs.KindNotImplemented, "approvals_not_implemented", "approvals store is not configured"))
 			return
 		}
 		var body approvalDecisionRequest

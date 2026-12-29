@@ -22,7 +22,7 @@ For exact machine-generated endpoints, parameters, and JSON schemas, see [openap
 
 - **Local accounts:** Argon2id password hashing (parameters stored per hash), password policy with embedded common-password list, dummy-hash timing protection for unknown users, lockout/backoff, and bootstrap setup token (256-bit, 15m TTL, single use).
 - **MFA & passkeys:** RFC 6238 TOTP (replay protection + recovery codes) and WebAuthn/Passkeys with step-up verification for sensitive operations (`message:read_content`, `secret:write`, approvals).
-- **Enterprise SSO:** OIDC (PKCE `S256`, optional `required_acr`, `oidc.role_map`) and LDAP/LDAPS (`StartTLS` by default, RFC 4515-escaped search, `ldap.group_map`, optional nested AD groups and JIT provisioning).
+- **Enterprise SSO:** LDAP/LDAPS (`StartTLS` by default, RFC 4515-escaped search, `ldap.group_map`, optional nested AD groups and JIT provisioning) works through `POST /api/v1/auth/login` (including Designer/Viewer login forms). OIDC (PKCE `S256`, optional `required_acr`, `oidc.role_map`, JIT provisioning) is exposed via `GET /api/v1/auth/oidc/login` and `GET /api/v1/auth/oidc/callback` (returning `501` when `auth.oidc.enabled = false`; not yet wired to a login-screen SSO button in the Web GUI, and the callback returns JSON `LoginResponse`).
 - **Sessions:** `__Host-` `HttpOnly` `SameSite=Strict` cookies rotated on login/privilege change, idle and absolute timeouts, CSRF token + `Origin`/`Sec-Fetch-Site` enforcement, and app binding (`designer` vs `viewer`).
 - **API tokens:** format `lmn_<id>_<secret>`, SHA-256 hashed at rest, explicit scopes intersected with user roles, optional expiry and IP allow-list.
 - **BFF isolation:**

@@ -1983,7 +1983,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List pending four-eyes approval requests (scheduled M5)",
+        "summary": "List pending four-eyes approval requests",
         "tags": [
           "approvals"
         ],
@@ -2026,7 +2026,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Approve a pending four-eyes request (scheduled M5)",
+        "summary": "Approve a pending four-eyes request",
         "tags": [
           "approvals"
         ],
@@ -2069,7 +2069,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Reject a pending four-eyes request (scheduled M5)",
+        "summary": "Reject a pending four-eyes request",
         "tags": [
           "approvals"
         ],
@@ -2385,7 +2385,7 @@
           }
         },
         "security": [],
-        "summary": "Complete OIDC Authorization Code + PKCE callback (scheduled M5)",
+        "summary": "Complete OIDC Authorization Code + PKCE callback",
         "tags": [
           "auth"
         ]
@@ -2410,7 +2410,7 @@
           }
         },
         "security": [],
-        "summary": "Initiate OIDC Authorization Code + PKCE login (scheduled M5)",
+        "summary": "Initiate OIDC Authorization Code + PKCE login",
         "tags": [
           "auth"
         ]

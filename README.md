@@ -21,7 +21,7 @@ Joy Connect is a pure-Go (`CGO_ENABLED=0`), static-binary healthcare integration
   - Zstd-compressed Parquet message archives with per-field Bloom filters and stage trigram indexes for fast pruned search, plus an AES-256-GCM content-addressed blob store.
   - Tamper-evident hash-chained audit database (`audit.db` or PostgreSQL) and encrypted complete backups with offline manifest verification.
 - **Healthcare Security & Governance**:
-  - Local Argon2id authentication + TOTP MFA + WebAuthn/Passkeys (with step-up auth), OIDC (PKCE), and LDAP/LDAPS (`StartTLS`).
+  - Local Argon2id authentication + TOTP MFA + WebAuthn/Passkeys (with step-up auth), OIDC (PKCE HTTP endpoints), and LDAP/LDAPS (`StartTLS`).
   - Fine-grained RBAC with six immutable built-in roles (`viewer`, `operator`, `phi-reader`, `flow-developer`, `auditor`, `admin`), `separate_phi_duty`, `require_access_reason`, and `four_eyes` dual-control approvals.
 
 ## Binaries & Default Ports

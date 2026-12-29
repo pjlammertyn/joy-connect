@@ -366,7 +366,7 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Method:    http.MethodGet,
 			Pattern:   "/api/v1/auth/oidc/login",
 			ID:        "authOIDCLogin",
-			Summary:   "Initiate OIDC Authorization Code + PKCE login (scheduled M5)",
+			Summary:   "Initiate OIDC Authorization Code + PKCE login",
 			Tags:      []string{"auth"},
 			Public:    true,
 			Audit:     AuditNone,
@@ -377,7 +377,7 @@ func RegisterAuthRoutes(reg *Registry, deps AuthRouteDeps) error {
 			Method:    http.MethodGet,
 			Pattern:   "/api/v1/auth/oidc/callback",
 			ID:        "authOIDCCallback",
-			Summary:   "Complete OIDC Authorization Code + PKCE callback (scheduled M5)",
+			Summary:   "Complete OIDC Authorization Code + PKCE callback",
 			Tags:      []string{"auth"},
 			Public:    true,
 			Audit:     AuditNone,
@@ -1060,7 +1060,7 @@ func recordOIDCAudit(r *http.Request, deps AuthRouteDeps, trusted []netip.Prefix
 func makeOIDCLoginHandler(deps AuthRouteDeps) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if deps.OIDC == nil || deps.KeyRing == nil {
-			WriteProblem(w, r, errs.New(errs.KindNotImplemented, "oidc_not_implemented", "OIDC authentication is scheduled for M5"))
+			WriteProblem(w, r, errs.New(errs.KindNotImplemented, "oidc_not_implemented", "OIDC authentication is not enabled"))
 			return
 		}
 		state, err := auth.GeneratePKCEVerifier(nil)
@@ -1119,7 +1119,7 @@ func makeOIDCLoginHandler(deps AuthRouteDeps) http.Handler {
 func makeOIDCCallbackHandler(deps AuthRouteDeps, trusted []netip.Prefix) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if deps.OIDC == nil || deps.KeyRing == nil || deps.Auth == nil {
-			WriteProblem(w, r, errs.New(errs.KindNotImplemented, "oidc_not_implemented", "OIDC authentication is scheduled for M5"))
+			WriteProblem(w, r, errs.New(errs.KindNotImplemented, "oidc_not_implemented", "OIDC authentication is not enabled"))
 			return
 		}
 		ck, err := r.Cookie(oidcStateCookieName)
