@@ -191,6 +191,14 @@ func TestMessageLifecycleQueueLeasesAndQueries(t *testing.T) {
 	if err != nil || stats.Received != 1 || stats.Sent != 1 {
 		t.Fatalf("GetFlowStats = %+v err=%v", stats, err)
 	}
+	snap := st.GetFlowStatsSnapshot("flow1")
+	if snap.Received != 1 || snap.Sent != 1 || snap.Queued != 0 {
+		t.Fatalf("GetFlowStatsSnapshot = %+v", snap)
+	}
+	allStats := st.AllFlowStats()
+	if allStats["flow1"].Received != 1 || allStats["flow1"].Sent != 1 {
+		t.Fatalf("AllFlowStats = %+v", allStats)
+	}
 
 	// Extra error/preset branches for >= 85% coverage
 	if _, err := st.GetFlowStats(ctx, "unseen_flow"); err != nil {
@@ -509,5 +517,80 @@ func TestLiveStoreCoverageEdges(t *testing.T) {
 	}
 	if _, err := st.ListMessages(ctx, ListFilter{FlowID: "no-such-flow"}); err != nil {
 		t.Errorf("ListMessages empty flow failed: %v", err)
+	}
+}
+
+func TestLiveAndLifetimeStatsHistoryAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.Unix(1700000100, 0).UTC())
+	dbPath := filepath.Join(t.TempDir(), "stats.db")
+	db, err := sqlite.Open(ctx, sqlite.Options{
+		Path:       dbPath,
+		Durability: sqlite.DurabilityNormal,
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idg := ids.NewGenerator(clk, nil)
+	st, err := New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowNs := clk.Now().UnixNano()
+	st.addFlowStats("f_stats", 3, 1, 2, 0, 2, 0, nowNs)
+	clk.Advance(2 * time.Second)
+	st.addFlowStats("f_stats", 2, 0, 2, 0, 1, 1, clk.Now().UnixNano())
+
+	live := st.GetFlowStatsSnapshot("f_stats")
+	life := st.GetLifetimeFlowStatsSnapshot("f_stats")
+	if live.Received != 5 || live.Sent != 3 || live.Errored != 1 || live.Filtered != 1 {
+		t.Fatalf("unexpected live stats: %+v", live)
+	}
+	if life.Received != 5 || life.Sent != 3 || life.Errored != 1 || life.Filtered != 1 {
+		t.Fatalf("unexpected lifetime stats: %+v", life)
+	}
+	hist := st.GetFlowStatsHistory("f_stats")
+	if len(hist) != 2 || hist[0].Received != 3 || hist[1].Received != 2 || hist[1].Errored != 1 {
+		t.Fatalf("unexpected history buckets: %+v", hist)
+	}
+
+	// Reset live stats clears live & history while preserving lifetime.
+	st.ResetLiveFlowStats("f_stats")
+	if got := st.GetFlowStatsSnapshot("f_stats"); got.Received != 0 || got.Sent != 0 {
+		t.Fatalf("expected live stats reset to 0, got %+v", got)
+	}
+	if got := st.GetFlowStatsHistory("f_stats"); len(got) != 0 {
+		t.Fatalf("expected history cleared on live reset, got %+v", got)
+	}
+	if got := st.GetLifetimeFlowStatsSnapshot("f_stats"); got.Received != 5 || got.Sent != 3 || got.Errored != 1 {
+		t.Fatalf("expected lifetime stats preserved after live reset, got %+v", got)
+	}
+
+	// Flush to SQLite, reopen DB + Store, and verify lifetime counters reload while live starts at 0.
+	if err := st.FlushLifetimeStats(ctx); err != nil {
+		t.Fatalf("FlushLifetimeStats: %v", err)
+	}
+	_ = db.Close()
+
+	db2, err := sqlite.Open(ctx, sqlite.Options{
+		Path:       dbPath,
+		Durability: sqlite.DurabilityNormal,
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	st2, err := New(db2, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st2.GetFlowStatsSnapshot("f_stats"); got.Received != 0 {
+		t.Fatalf("expected fresh live stats = 0 after restart, got %+v", got)
+	}
+	if got := st2.GetLifetimeFlowStatsSnapshot("f_stats"); got.Received != 5 || got.Sent != 3 || got.Errored != 1 {
+		t.Fatalf("expected reloaded lifetime stats after restart, got %+v", got)
 	}
 }

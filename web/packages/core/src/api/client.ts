@@ -593,6 +593,10 @@ export class ApiClient {
     return this.request<FlowRuntimeStatus>(`/api/v1/flows/${encodeURIComponent(id)}/pause`, { method: "POST" });
   }
 
+  listFlowStatuses(signal?: AbortSignal): Promise<{ items?: FlowRuntimeStatus[] }> {
+    return this.request<{ items?: FlowRuntimeStatus[] }>("/api/v1/flows/status", { signal });
+  }
+
   getFlowStatus(id: string, signal?: AbortSignal): Promise<FlowRuntimeStatus> {
     return this.request<FlowRuntimeStatus>(`/api/v1/flows/${encodeURIComponent(id)}/status`, { signal });
   }
@@ -700,10 +704,19 @@ export class ApiClient {
     return this.request<void>(`/api/v1/lookups/${encodeURIComponent(name)}`, { method: "DELETE" });
   }
 
-  searchFlowMessages(flowId: string, query: Omit<SearchQueryRequest, "flow_id">): Promise<SearchResponse> {
+  searchFlowMessages(
+    flowId: string,
+    query: Omit<SearchQueryRequest, "flow_id">,
+    opts?: { reason?: string },
+  ): Promise<SearchResponse> {
+    const headers: Record<string, string> = {};
+    if (opts?.reason?.trim()) {
+      headers["X-Access-Reason"] = opts.reason.trim();
+    }
     return this.request<SearchResponse>(`/api/v1/flows/${encodeURIComponent(flowId)}/search`, {
       method: "POST",
       body: { ...query, flow_id: flowId },
+      headers,
     });
   }
 
@@ -805,9 +818,9 @@ export class ApiClient {
     return this.request<void>(`/api/v1/alerts/rules/${encodeURIComponent(id)}`, { method: "DELETE" });
   }
 
-  listAlertEvents(status?: string): Promise<{ items?: AlertEventRecord[] }> {
+  listAlertEvents(status?: string, signal?: AbortSignal): Promise<{ items?: AlertEventRecord[] }> {
     const qs = status ? `?status=${encodeURIComponent(status)}` : "";
-    return this.request<{ items?: AlertEventRecord[] }>(`/api/v1/alerts/events${qs}`);
+    return this.request<{ items?: AlertEventRecord[] }>(`/api/v1/alerts/events${qs}`, { signal });
   }
 
   ackAlertEvent(id: string): Promise<AlertEventRecord> {
@@ -1010,6 +1023,14 @@ export interface FlowStats {
   updated_at_ns?: number;
 }
 
+export interface StatsBucket {
+  ts_ns: number;
+  received: number;
+  filtered: number;
+  sent: number;
+  errored: number;
+}
+
 export interface FlowRuntimeStatus {
   flow_id: string;
   name: string;
@@ -1019,7 +1040,27 @@ export interface FlowRuntimeStatus {
   deployed_at_ns?: number;
   started_at_ns?: number;
   stats: FlowStats;
+  lifetime_stats?: FlowStats;
+  history?: StatsBucket[];
   nodes?: Record<string, string>;
+}
+
+export interface MessageNodeEvent {
+  node_id: string;
+  node_kind: string;
+  node_seq: number;
+  status: string;
+  metadata?: Record<string, string>;
+}
+
+export interface MessageProcessedEvent {
+  flow_id: string;
+  message_id: number;
+  ts_ns: number;
+  source_node_id: string;
+  message_type?: string;
+  status: string;
+  nodes?: MessageNodeEvent[];
 }
 
 export interface MessageSummary {
@@ -1126,10 +1167,32 @@ export interface LookupTableRecord {
   updated_at_ns: number;
 }
 
+export type SearchMetaOp =
+  | "eq"
+  | "in"
+  | "gt"
+  | "ge"
+  | "lt"
+  | "le"
+  | "between"
+  | "contains"
+  | "prefix"
+  | "not_null"
+  | "is_null";
+
+export interface SearchMetaValue {
+  type: "string" | "int" | "double" | "bool" | "timestamp";
+  null?: boolean;
+  s?: string;
+  i?: number;
+  f?: number;
+}
+
 export interface SearchMetaPred {
   field: string;
-  op: "eq" | "in" | "gt" | "gte" | "lt" | "lte" | "between" | "contains" | "prefix" | "exists";
-  values?: unknown[];
+  op: SearchMetaOp;
+  values?: Array<SearchMetaValue | string | number | boolean>;
+  ignore_case?: boolean;
 }
 
 export interface SearchPayloadPred {
@@ -1143,25 +1206,44 @@ export interface SearchQueryRequest {
   from_ns?: number;
   to_ns?: number;
   status?: string[];
+  connector?: string[];
   message_type?: string[];
+  min_message_id?: number;
+  max_message_id?: number;
+  min_original_message_id?: number;
+  max_original_message_id?: number;
+  min_send_attempts?: number;
+  max_send_attempts?: number;
+  has_error?: boolean;
+  has_attachment?: boolean;
   preds?: SearchMetaPred[];
+  pred_logic?: "and" | "or";
   payload?: SearchPayloadPred;
+  payloads?: SearchPayloadPred[];
   direction?: "desc" | "asc";
   limit?: number;
   cursor?: string;
+  group_by_message?: boolean;
+  skip_count?: boolean;
   project?: string[];
 }
 
 export interface SearchResultRow {
   flow_id: string;
   message_id: number;
+  original_message_id?: number;
   node_seq: number;
   node_id: string;
   node_kind: string;
   node_name: string;
   ts_ns: number;
+  completed_ts_ns?: number;
   status: string;
   message_type?: string;
+  send_attempts?: number;
+  error_text?: string;
+  ack_code?: string;
+  has_attachment?: boolean;
   source: "live" | "archive";
   metadata?: Record<string, unknown>;
   payloads?: Record<string, string>;
@@ -1184,7 +1266,9 @@ export interface SearchStats {
 export interface SearchResponse {
   rows: SearchResultRow[];
   next_cursor?: string;
+  total_messages?: number;
   truncated?: boolean;
+  metadata_keys?: string[];
   stats: SearchStats;
 }
 

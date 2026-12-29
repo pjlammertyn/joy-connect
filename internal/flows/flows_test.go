@@ -847,3 +847,69 @@ func TestInitialStateValidationAndYAMLRoundTrip(t *testing.T) {
 		t.Fatalf("expected round-tripped initial_state=stopped, got %q", rt.Definition.InitialState)
 	}
 }
+
+func TestFlowDeploymentsPersistenceAndDeleteCleanup(t *testing.T) {
+	st, fc := openTestFlowStore(t, nil)
+	ctx := context.Background()
+
+	fl1, err := st.Create(ctx, CreateInput{Name: "dep-flow-1", Enabled: true, Definition: sampleADTDefinition()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl2, err := st.Create(ctx, CreateInput{Name: "dep-flow-2", Enabled: false, Definition: sampleADTDefinition()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok, err := st.GetDeployment(ctx, fl1.ID); err != nil || ok {
+		t.Fatalf("GetDeployment before deploy = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+
+	t1 := fc.Now().UTC().UnixNano()
+	if err := st.MarkDeployed(ctx, fl1.ID, 1, t1); err != nil {
+		t.Fatalf("MarkDeployed fl1: %v", err)
+	}
+	fc.Advance(time.Minute)
+	if err := st.MarkDeployed(ctx, fl2.ID, 1, 0); err != nil { // defaults timestamp to clock.Now
+		t.Fatalf("MarkDeployed fl2: %v", err)
+	}
+	t2 := fc.Now().UTC().UnixNano()
+
+	d1, ok, err := st.GetDeployment(ctx, fl1.ID)
+	if err != nil || !ok || d1.Revision != 1 || d1.DeployedAtNs != t1 {
+		t.Fatalf("GetDeployment fl1 = (%+v, ok=%v, err=%v)", d1, ok, err)
+	}
+
+	// Upsert updates revision and deployed_at_ns.
+	fc.Advance(time.Minute)
+	t3 := fc.Now().UTC().UnixNano()
+	if err := st.MarkDeployed(ctx, fl1.ID, 3, t3); err != nil {
+		t.Fatalf("MarkDeployed upsert fl1: %v", err)
+	}
+	d1Up, ok, err := st.GetDeployment(ctx, fl1.ID)
+	if err != nil || !ok || d1Up.Revision != 3 || d1Up.DeployedAtNs != t3 {
+		t.Fatalf("GetDeployment upserted fl1 = (%+v, ok=%v, err=%v)", d1Up, ok, err)
+	}
+
+	list, err := st.ListDeployments(ctx)
+	if err != nil || len(list) != 2 || list[0].FlowID != fl2.ID || list[1].FlowID != fl1.ID || list[0].DeployedAtNs != t2 {
+		t.Fatalf("ListDeployments order = (%+v, %v), want [fl2, fl1]", list, err)
+	}
+
+	existed, err := st.MarkUndeployed(ctx, fl2.ID)
+	if err != nil || !existed {
+		t.Fatalf("MarkUndeployed fl2 = (%v, %v), want (true, nil)", existed, err)
+	}
+	existed2, err := st.MarkUndeployed(ctx, fl2.ID)
+	if err != nil || existed2 {
+		t.Fatalf("second MarkUndeployed fl2 = (%v, %v), want (false, nil)", existed2, err)
+	}
+
+	// Deleting a flow removes its persisted deployment row in the same transaction.
+	if err := st.Delete(ctx, fl1.ID, fl1.Revision); err != nil {
+		t.Fatalf("Delete fl1: %v", err)
+	}
+	if _, ok, err := st.GetDeployment(ctx, fl1.ID); err != nil || ok {
+		t.Fatalf("GetDeployment after Delete = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+}

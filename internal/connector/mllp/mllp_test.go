@@ -780,3 +780,88 @@ func TestListenerLimitsACKModesAndSenderPolicies(t *testing.T) {
 		}
 	}
 }
+
+func TestSenderHealthDoesNotBlockDuringInFlightSend(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	frameReceived := make(chan struct{})
+	releaseACK := make(chan struct{})
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer conn.Close()
+		fr := NewFrameReader(conn, ReaderOptions{})
+		if _, rErr := fr.Next(); rErr != nil {
+			return
+		}
+		close(frameReceived)
+		<-releaseACK
+		_ = WriteFrame(conn, DefaultFraming(), []byte("MSH|^~\\&|||||2024||ACK|A1|P|2.5.1\rMSA|AA|H1|ok\r"), 0)
+	}()
+
+	snd, err := NewSender(SenderConfig{
+		Address:         ln.Addr().String(),
+		ResponseTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewSender: %v", err)
+	}
+	defer snd.Close()
+
+	sendDone := make(chan error, 1)
+	go func() {
+		_, sErr := snd.Send(context.Background(), OutboundMessage{Payload: sampleHL7("H1")})
+		sendDone <- sErr
+	}()
+
+	select {
+	case <-frameReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to receive MLLP frame")
+	}
+
+	healthCh := make(chan SenderHealth, 1)
+	go func() {
+		healthCh <- snd.Health()
+	}()
+
+	select {
+	case h := <-healthCh:
+		if !h.Connected {
+			t.Fatalf("expected Health().Connected == true during in-flight Send, got %+v", h)
+		}
+		if h.DialCount != 1 {
+			t.Fatalf("expected DialCount == 1, got %d", h.DialCount)
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(releaseACK)
+		t.Fatal("Sender.Health() blocked while Send() was awaiting ACK")
+	}
+
+	close(releaseACK)
+	select {
+	case sErr := <-sendDone:
+		if sErr != nil {
+			t.Fatalf("Send failed: %v", sErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Send to complete")
+	}
+	<-serverDone
+
+	h := snd.Health()
+	if h.LastSuccess.IsZero() {
+		t.Fatalf("expected LastSuccess populated after successful Send, got %+v", h)
+	}
+	if h.ConsecutiveFailures != 0 || h.Degraded {
+		t.Fatalf("unexpected health after success: %+v", h)
+	}
+}

@@ -132,7 +132,7 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 					return
 				}
 				q.FlowID = r.PathValue("id")
-				needsContent := q.Payload != nil || projectsAnyPayload(q.Project)
+				needsContent := q.Payload != nil || len(q.Payloads) > 0 || projectsAnyPayload(q.Project)
 				if needsContent {
 					ac, _ := AuthFromContext(r.Context())
 					reason := strings.TrimSpace(r.Header.Get("X-Access-Reason"))
@@ -177,6 +177,7 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 				}
 				if !needsContent {
 					q.Payload = nil
+					q.Payloads = nil
 					q.Project = nil
 				}
 				out, err := deps.Searcher.Search(r.Context(), q)
@@ -350,11 +351,17 @@ func RegisterSearchOpsRoutes(reg *Registry, deps SearchOpsRouteDeps) error {
 					if fid == "" {
 						continue
 					}
-					res, err := deps.Flusher.FlushFlow(r.Context(), fid, msglog.FlushOptions{
+					opts := msglog.FlushOptions{
 						ServerID:  deps.ServerID,
 						BatchSize: req.BatchSize,
 						KeyRing:   deps.KeyRing,
-					})
+					}
+					if deps.Flows != nil {
+						if fl, gErr := deps.Flows.Get(r.Context(), fid); gErr == nil {
+							opts = msglog.FlushOptionsFromFlow(fl, deps.ServerID, 0, deps.KeyRing, req.BatchSize)
+						}
+					}
+					res, err := deps.Flusher.FlushFlow(r.Context(), fid, opts)
 					if err != nil {
 						WriteProblem(w, r, err)
 						return

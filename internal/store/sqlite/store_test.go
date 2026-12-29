@@ -344,3 +344,80 @@ func TestBackgroundWALCheckpointAndMemoryDetection(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+func TestAutoVacuumConversionWalAutocheckpointAndReclaimSpace(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	// 1. Seed a legacy DB with auto_vacuum = 0 (NONE).
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "PRAGMA auto_vacuum=NONE; CREATE TABLE pad(id INTEGER PRIMARY KEY, body TEXT);"); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	// 2. Opening via sqlite.Open converts auto_vacuum -> INCREMENTAL (2) and lowers wal_autocheckpoint -> 2000.
+	st, err := Open(ctx, Options{Path: dbPath, Durability: DurabilityNormal})
+	if err != nil {
+		t.Fatalf("Open legacy DB: %v", err)
+	}
+	defer st.Close()
+
+	var autoVac, walAuto int
+	if err := st.Reader().QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVac); err != nil {
+		t.Fatal(err)
+	}
+	if autoVac != 2 {
+		t.Fatalf("auto_vacuum = %d, want 2 (INCREMENTAL)", autoVac)
+	}
+	if err := st.writerDB.QueryRowContext(ctx, "PRAGMA wal_autocheckpoint").Scan(&walAuto); err != nil {
+		t.Fatal(err)
+	}
+	if walAuto != 2000 {
+		t.Fatalf("wal_autocheckpoint = %d, want 2000", walAuto)
+	}
+
+	// 3. Insert bloat then delete it; ReclaimSpace must return freelist pages to the OS.
+	if err := st.Submit(ctx, Unit{
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			for i := 0; i < 400; i++ {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO pad(body) VALUES(zeroblob(4096))"); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Submit(ctx, Unit{
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "DELETE FROM pad")
+			return err
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var freeBefore int64
+	if err := st.Reader().QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freeBefore); err != nil {
+		t.Fatal(err)
+	}
+	if freeBefore == 0 {
+		t.Fatal("expected nonzero freelist_count before ReclaimSpace")
+	}
+	if err := st.ReclaimSpace(ctx, 1000); err != nil {
+		t.Fatalf("ReclaimSpace: %v", err)
+	}
+	var freeAfter int64
+	if err := st.Reader().QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freeAfter); err != nil {
+		t.Fatal(err)
+	}
+	if freeAfter >= freeBefore {
+		t.Fatalf("expected freelist_count to drop after ReclaimSpace: before=%d after=%d", freeBefore, freeAfter)
+	}
+}

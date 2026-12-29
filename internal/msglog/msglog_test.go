@@ -5,10 +5,13 @@ package msglog
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -518,4 +521,428 @@ func TestMsglogCoverageEdges(t *testing.T) {
 		t.Errorf("RecoverOrphans missing dir = (%d,%d,%d,%v)", a, b, c, err)
 	}
 	_ = db
+}
+
+func TestValueUnmarshalJSON(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		want    Value
+		wantErr bool
+	}{
+		{"object string", `{"type":"string","s":"MRN123"}`, Value{Type: FieldString, S: "MRN123"}, false},
+		{"object inferred int", `{"i":42}`, Value{Type: FieldInt, I: 42}, false},
+		{"object inferred double", `{"f":3.5}`, Value{Type: FieldDouble, F: 3.5}, false},
+		{"object inferred string", `{"s":"abc"}`, Value{Type: FieldString, S: "abc"}, false},
+		{"plain string", `"MRN123"`, Value{Type: FieldString, S: "MRN123"}, false},
+		{"integer", `12345`, Value{Type: FieldInt, I: 12345}, false},
+		{"negative int", `-7`, Value{Type: FieldInt, I: -7}, false},
+		{"float", `12.75`, Value{Type: FieldDouble, F: 12.75}, false},
+		{"bool true", `true`, Value{Type: FieldBool, I: 1}, false},
+		{"bool false", `false`, Value{Type: FieldBool, I: 0}, false},
+		{"null", `null`, Value{Null: true}, false},
+		{"array rejected", `[1,2]`, Value{}, true},
+		{"invalid token", `bogus`, Value{}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got Value
+			err := json.Unmarshal([]byte(tc.input), &got)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s, got %+v", tc.input, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unmarshal(%s) failed: %v", tc.input, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("Unmarshal(%s) = %+v, want %+v", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFlushOptionsFromFlowDynamicSchemaAndCleanup(t *testing.T) {
+	ctx, _, ls, cat, codec, flusher, _, clk, dataDir := openTestMsglogEnv(t)
+	flow := flows.Flow{
+		ID: "flow-dyn",
+		Definition: flows.Definition{
+			Storage: flows.StorageConfig{
+				Preset: flows.PresetDevelopment,
+				MetadataColumns: []flows.MetadataColumn{
+					{Name: "declared_int", Type: flows.MetaInt, Indexed: true},
+				},
+			},
+		},
+	}
+	opts := FlushOptionsFromFlow(flow, "srv-1", 0, nil, 100)
+	if opts.Preset != flows.PresetDevelopment || len(opts.SchemaFields) != 1 || opts.SchemaFields[0].Type != FieldInt || len(opts.TrigramStages) == 0 {
+		t.Fatalf("unexpected FlushOptionsFromFlow: %+v", opts)
+	}
+
+	// Write a message with both a declared metadata column and an undeclared dynamic metadata key.
+	if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+		FlowID: flow.ID, MessageID: 1, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+		InboundType: "hl7v2", MessageType: "ADT^A01", RawPayload: []byte("MSH|RAW"), Preset: flows.PresetDevelopment,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+		FlowID: flow.ID, MessageID: 1, Preset: flows.PresetDevelopment,
+		Source: livestore.NodeOutcome{
+			NodeID: "in1", NodeKind: "input", Status: livestore.StatusSent,
+			Metadata: map[string]string{"declared_int": "42", "patient_id": "MRN-999"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fres, err := flusher.FlushFlow(ctx, flow.ID, opts)
+	if err != nil || fres.MessagesFlushed != 1 || fres.File == nil {
+		t.Fatalf("FlushFlow failed: (%+v, %v)", fres, err)
+	}
+
+	// Confirm both declared_int (int) and dynamic patient_id (string) survived in Parquet!
+	fh, err := codec.Open(fres.File.AbsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	rows, err := fh.ReadAllRows(ctx, 0, nil)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ReadAllRows = (%d, %v)", len(rows), err)
+	}
+	if rows[0].Meta["declared_int"].I != 42 || rows[0].Meta["patient_id"].S != "MRN-999" {
+		t.Fatalf("unexpected flushed meta: %+v", rows[0].Meta)
+	}
+
+	// Confirm CleanupTempFiles removes orphan *.parquet.tmp only.
+	tmpFile := filepath.Join(dataDir, "orphan.parquet.tmp")
+	keepFile := filepath.Join(dataDir, "keep.txt")
+	if err := os.WriteFile(tmpFile, []byte("tmp"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n := CleanupTempFiles(dataDir); n != 1 {
+		t.Fatalf("CleanupTempFiles removed %d, want 1", n)
+	}
+	if _, err := os.Stat(tmpFile); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan.parquet.tmp removed")
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("expected keep.txt preserved: %v", err)
+	}
+	_ = cat
+}
+
+func TestFlushBatchingThresholdsAndTargetBytesCompaction(t *testing.T) {
+	ctx, _, ls, cat, _, flusher, compactor, clk, _ := openTestMsglogEnv(t)
+	const flowID = "flow-batch-compact"
+
+	addMsg := func(mid int64, payload string) {
+		if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+			FlowID: flowID, MessageID: mid, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+			InboundType: "hl7v2", MessageType: "ADT^A01", RawPayload: []byte(payload), Preset: flows.PresetDevelopment,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+			FlowID: flowID, MessageID: mid, Preset: flows.PresetDevelopment,
+			Source: livestore.NodeOutcome{
+				NodeID: "in1", NodeKind: "input", Status: livestore.StatusSent,
+				Metadata: map[string]string{"patient_id": "MRN"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. MinMessages=3 with only 2 fresh messages -> skip flush.
+	addMsg(1, "MSH|1")
+	addMsg(2, "MSH|2")
+	opts := FlushOptions{Preset: flows.PresetDevelopment, BatchSize: 100, MinMessages: 3, MaxAge: 2 * time.Minute}
+	res, err := flusher.FlushFlow(ctx, flowID, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MessagesFlushed != 0 || res.File != nil {
+		t.Fatalf("expected flush skipped below MinMessages before MaxAge, got %+v", res)
+	}
+
+	// 2. Advancing clock past MaxAge forces flush of the 2 messages.
+	clk.Advance(2*time.Minute + time.Second)
+	res, err = flusher.FlushFlow(ctx, flowID, opts)
+	if err != nil || res.MessagesFlushed != 2 {
+		t.Fatalf("expected forced flush after MaxAge, got (%+v, %v)", res, err)
+	}
+
+	// 3. Meeting MinMessages flushes immediately without waiting for MaxAge.
+	addMsg(3, "MSH|3")
+	addMsg(4, "MSH|4")
+	addMsg(5, "MSH|5")
+	res, err = flusher.FlushFlow(ctx, flowID, opts)
+	if err != nil || res.MessagesFlushed != 3 {
+		t.Fatalf("expected immediate flush at MinMessages, got (%+v, %v)", res, err)
+	}
+
+	// 4. Write one significantly larger file (many unique payloads so Zstd doesn't crush it below small files).
+	var bigBuf bytes.Buffer
+	for i := 0; i < 40; i++ {
+		mid := int64(100 + i)
+		bigBuf.Reset()
+		bigBuf.WriteString("MSH|BIG|")
+		for j := 0; j < 200; j++ {
+			bigBuf.WriteByte(byte('A' + ((i*17 + j*31) % 26)))
+			bigBuf.WriteByte(byte('0' + ((i*13 + j*7) % 10)))
+		}
+		addMsg(mid, bigBuf.String())
+	}
+	bigRes, err := flusher.FlushFlow(ctx, flowID, FlushOptions{Preset: flows.PresetDevelopment, BatchSize: 100})
+	if err != nil || bigRes.File == nil {
+		t.Fatalf("big flush failed: (%+v, %v)", bigRes, err)
+	}
+
+	filesBefore, err := cat.ListActiveFiles(ctx, flowID)
+	if err != nil || len(filesBefore) != 3 {
+		t.Fatalf("expected 3 active files before compaction, got %d (%v)", len(filesBefore), err)
+	}
+	var maxSmallSize int64
+	for _, fi := range filesBefore {
+		if fi.FileID != bigRes.File.FileID && fi.SizeBytes > maxSmallSize {
+			maxSmallSize = fi.SizeBytes
+		}
+	}
+	if bigRes.File.SizeBytes <= maxSmallSize {
+		t.Fatalf("expected big file (%d) larger than small files (%d)", bigRes.File.SizeBytes, maxSmallSize)
+	}
+
+	// Compact only files strictly smaller than the big file.
+	cres, err := compactor.CompactFlow(ctx, flowID, CompactOptions{TargetBytes: bigRes.File.SizeBytes})
+	if err != nil {
+		t.Fatalf("CompactFlow failed: %v", err)
+	}
+	if cres.CompactedFiles != 2 || cres.RowsKept != 5 {
+		t.Fatalf("expected 2 small files (5 rows) compacted, got %+v", cres)
+	}
+
+	filesAfter, err := cat.ListActiveFiles(ctx, flowID)
+	if err != nil || len(filesAfter) != 2 {
+		t.Fatalf("expected 2 active files after compaction (1 merged + 1 untouched big), got %d (%v)", len(filesAfter), err)
+	}
+	var sawBig bool
+	for _, fi := range filesAfter {
+		if fi.FileID == bigRes.File.FileID {
+			sawBig = true
+		}
+	}
+	if !sawBig {
+		t.Fatalf("expected large file %s to remain untouched", bigRes.File.FileID)
+	}
+}
+
+func TestFlushArchivesUnblockedErrorsHoldsPausedKeysAndPrunesObsolete(t *testing.T) {
+	ctx, db, ls, cat, _, flusher, compactor, clk, _ := openTestMsglogEnv(t)
+	const flowID = "flow-err-archive"
+
+	writeErrMsg := func(mid int64, ordKey string) {
+		if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+			FlowID: flowID, MessageID: mid, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+			InboundType: "hl7v2", MessageType: "ADT^A01", RawPayload: []byte("MSH|ERR"), Preset: flows.PresetDevelopment,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+			FlowID: flowID, MessageID: mid, Preset: flows.PresetDevelopment,
+			Source: livestore.NodeOutcome{NodeID: "in1", NodeKind: "input", Status: livestore.StatusSent},
+			Children: []livestore.NodeOutcome{{
+				NodeID: "out1", NodeKind: "output", NodeSeq: 1, Status: livestore.StatusError,
+				OrderingKey: ordKey, ErrorText: "NACK AE", ErrorTrace: "NACK AE",
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// msg 1: unblocked ERROR; msg 2: ERROR blocking a paused ordering key.
+	writeErrMsg(1, "")
+	writeErrMsg(2, "PAT-1")
+	if err := db.Submit(ctx, sqlite.Unit{
+		Flow: flowID,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO live_ordering_paused_keys(flow_id, node_id, ordering_key, message_id, reason, paused_at_ns)
+				VALUES(?, 'out1', 'PAT-1', 2, 'poison', ?)`, flowID, clk.Now().UnixNano())
+			return err
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// With ErrorHold=0, msg 1 MUST flush to Parquet immediately while msg 2 stays held in SQLite.
+	res, err := flusher.FlushFlow(ctx, flowID, FlushOptions{Preset: flows.PresetDevelopment, ErrorHold: 0})
+	if err != nil {
+		t.Fatalf("FlushFlow: %v", err)
+	}
+	if res.MessagesFlushed != 1 {
+		t.Fatalf("expected 1 unblocked ERROR message flushed, got %d", res.MessagesFlushed)
+	}
+	var stillLive int
+	if err := db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM live_messages WHERE flow_id=? AND message_id=2`, flowID).Scan(&stillLive); err != nil {
+		t.Fatal(err)
+	}
+	if stillLive != 1 {
+		t.Fatalf("expected paused ordering key message 2 to remain in SQLite, count=%d", stillLive)
+	}
+
+	// Resolving msg 2 clears the pause and allows it to flush cleanly.
+	if err := ls.ResolveNode(ctx, flowID, 2, "out1"); err != nil {
+		t.Fatalf("ResolveNode: %v", err)
+	}
+	res2, err := flusher.FlushFlow(ctx, flowID, FlushOptions{Preset: flows.PresetDevelopment, ErrorHold: 0})
+	if err != nil || res2.MessagesFlushed != 1 {
+		t.Fatalf("expected resolved message 2 flushed, got (%+v, %v)", res2, err)
+	}
+
+	// Compacting creates 2 obsolete files; PruneObsoleteFiles after grace deletes them + cascades fields/trigrams.
+	if _, err := compactor.CompactFlow(ctx, flowID, CompactOptions{}); err != nil {
+		t.Fatalf("CompactFlow: %v", err)
+	}
+	if pruned, err := cat.PruneObsoleteFiles(ctx, 10*time.Minute); err != nil || pruned != 0 {
+		t.Fatalf("expected 0 pruned within grace window, got (%d, %v)", pruned, err)
+	}
+	clk.Advance(11 * time.Minute)
+	if pruned, err := cat.PruneObsoleteFiles(ctx, 10*time.Minute); err != nil || pruned != 2 {
+		t.Fatalf("expected 2 obsolete rows pruned after grace, got (%d, %v)", pruned, err)
+	}
+	var obsRemaining, orphanFields, orphanTrigrams int
+	_ = db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM parquet_files WHERE state='obsolete'`).Scan(&obsRemaining)
+	_ = db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM parquet_file_fields WHERE file_id NOT IN (SELECT file_id FROM parquet_files)`).Scan(&orphanFields)
+	_ = db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM parquet_file_trigrams WHERE file_id NOT IN (SELECT file_id FROM parquet_files)`).Scan(&orphanTrigrams)
+	if obsRemaining != 0 || orphanFields != 0 || orphanTrigrams != 0 {
+		t.Fatalf("unexpected catalog leftovers: obs=%d fields=%d trigrams=%d", obsRemaining, orphanFields, orphanTrigrams)
+	}
+}
+
+func TestTieredAndPerDatePartitionCompaction(t *testing.T) {
+	ctx, _, ls, cat, _, flusher, compactor, clk, _ := openTestMsglogEnv(t)
+	const flowID = "flow-tiered"
+
+	addAndFlush := func(startID int64, count int, payloadPrefix string, uniqueLen int) FileInfo {
+		for i := 0; i < count; i++ {
+			mid := startID + int64(i)
+			var buf bytes.Buffer
+			buf.WriteString(payloadPrefix)
+			for j := 0; j < uniqueLen; j++ {
+				buf.WriteByte(byte('A' + ((i*17 + j*31) % 26)))
+				buf.WriteByte(byte('0' + ((i*13 + j*7) % 10)))
+			}
+			if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+				FlowID: flowID, MessageID: mid, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+				InboundType: "hl7v2", MessageType: "ADT^A01", RawPayload: buf.Bytes(), Preset: flows.PresetDevelopment,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+				FlowID: flowID, MessageID: mid, Preset: flows.PresetDevelopment,
+				Source: livestore.NodeOutcome{NodeID: "in1", NodeKind: "input", Status: livestore.StatusSent},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, err := flusher.FlushFlow(ctx, flowID, FlushOptions{Preset: flows.PresetDevelopment, BatchSize: 500})
+		if err != nil || res.File == nil {
+			t.Fatalf("FlushFlow failed: (%+v, %v)", res, err)
+		}
+		return *res.File
+	}
+
+	// Day 1 (past UTC day): 2 tiny files -> should finalize once into 1 file inside date=<day1>/.
+	day1 := clk.Now().UTC().Format("2006-01-02")
+	_ = addAndFlush(1, 1, "MSH|D1A|", 4)
+	_ = addAndFlush(2, 1, "MSH|D1B|", 4)
+
+	// Day 2 (active UTC day): 3 tiny Tier-0 files + 1 larger Tier-1 file.
+	clk.Advance(24 * time.Hour)
+	day2 := clk.Now().UTC().Format("2006-01-02")
+	if day1 == day2 {
+		t.Fatal("expected clock advance to cross UTC day boundary")
+	}
+	t0a := addAndFlush(10, 1, "MSH|T0A|", 4)
+	t0b := addAndFlush(11, 1, "MSH|T0B|", 4)
+	t0c := addAndFlush(12, 1, "MSH|T0C|", 4)
+	tier1 := addAndFlush(100, 40, "MSH|TIER1|", 200)
+
+	maxTiny := max(t0a.SizeBytes, max(t0b.SizeBytes, t0c.SizeBytes))
+	if tier1.SizeBytes <= maxTiny {
+		t.Fatalf("expected tier1 file (%d) > tiny tier0 files (%d)", tier1.SizeBytes, maxTiny)
+	}
+	tier0Cap := (maxTiny + tier1.SizeBytes) / 2
+	bigTarget := tier1.SizeBytes * 4
+
+	cres, err := compactor.CompactFlow(ctx, flowID, CompactOptions{
+		Tiered:         true,
+		MinTierFiles:   3,
+		TierBoundaries: []int64{tier0Cap},
+		TargetBytes:    bigTarget,
+	})
+	if err != nil {
+		t.Fatalf("CompactFlow(tiered): %v", err)
+	}
+	// Expect 2 batches: Day1 (2 -> 1) and Day2 Tier0 (3 -> 1). Day2 Tier1 stays untouched!
+	if cres.CompactedFiles != 5 || cres.OutputFiles != 2 {
+		t.Fatalf("unexpected tiered compaction result: %+v", cres)
+	}
+
+	active, err := cat.ListActiveFiles(ctx, flowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 3 {
+		t.Fatalf("expected 3 active files (day1 merged, day2 tier0 merged, day2 tier1 untouched), got %d", len(active))
+	}
+	var sawDay1, sawDay2Merged, sawTier1 bool
+	for _, fi := range active {
+		if fi.FileID == tier1.FileID {
+			sawTier1 = true
+		} else if strings.Contains(fi.Path, "date="+day1+"/") {
+			sawDay1 = true
+		} else if strings.Contains(fi.Path, "date="+day2+"/") {
+			sawDay2Merged = true
+		}
+	}
+	if !sawDay1 || !sawDay2Merged || !sawTier1 {
+		t.Fatalf("unexpected active partitions: day1=%v day2Merged=%v tier1Untouched=%v files=%+v", sawDay1, sawDay2Merged, sawTier1, active)
+	}
+
+	// Adding 1 more tiny file gives only 2 Tier-0 files on the active day (< MinTierFiles=3) -> no compaction.
+	_ = addAndFlush(200, 1, "MSH|WAIT1|", 4)
+	cres2, err := compactor.CompactFlow(ctx, flowID, CompactOptions{
+		Tiered:         true,
+		MinTierFiles:   3,
+		TierBoundaries: []int64{tier0Cap},
+		TargetBytes:    bigTarget,
+	})
+	if err != nil || cres2.CompactedFiles != 0 {
+		t.Fatalf("expected no compaction below MinTierFiles, got (%+v, %v)", cres2, err)
+	}
+
+	// Tombstone inside untouched tier1 rewrites ONLY tier1 (1 -> 1) and purges the erased row.
+	if err := cat.AddTombstone(ctx, flowID, 105, "", "gdpr"); err != nil {
+		t.Fatal(err)
+	}
+	cres3, err := compactor.CompactFlow(ctx, flowID, CompactOptions{
+		Tiered:         true,
+		MinTierFiles:   3,
+		TierBoundaries: []int64{tier0Cap},
+		TargetBytes:    bigTarget,
+	})
+	if err != nil {
+		t.Fatalf("CompactFlow(tombstone): %v", err)
+	}
+	if cres3.CompactedFiles != 1 || cres3.OutputFiles != 1 || cres3.RowsPurged != 1 || cres3.RowsKept != 39 {
+		t.Fatalf("expected only tier1 rewritten with 1 purged / 39 kept, got %+v", cres3)
+	}
 }

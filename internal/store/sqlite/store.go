@@ -119,9 +119,16 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	writerDB.SetMaxOpenConns(1)
 	writerDB.SetMaxIdleConns(1)
 
-	if err := execWithBusyRetry(ctx, writerDB, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=10000;"); err != nil {
+	if err := execWithBusyRetry(ctx, writerDB, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=2000;"); err != nil {
 		_ = writerDB.Close()
 		return nil, errs.Wrap(errs.KindInternal, "sqlite_pragma_wal", "configure WAL mode", err)
+	}
+
+	if !opts.SkipMigrations && !isMemorySQLite(opts.Path) {
+		var pageCount int64
+		if err := writerDB.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err == nil && pageCount <= 2 {
+			_ = execWithBusyRetry(ctx, writerDB, "PRAGMA auto_vacuum = INCREMENTAL;")
+		}
 	}
 
 	if !opts.SkipMigrations {
@@ -145,6 +152,15 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		if _, err := MigrateFS(ctx, writerDB, fsys); err != nil {
 			_ = writerDB.Close()
 			return nil, err
+		}
+		if !isMemorySQLite(opts.Path) {
+			var autoVac int
+			if err := writerDB.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVac); err == nil && autoVac == 0 {
+				if err := execWithBusyRetry(ctx, writerDB, "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"); err != nil {
+					_ = writerDB.Close()
+					return nil, errs.Wrap(errs.KindInternal, "sqlite_auto_vacuum", "enable incremental auto_vacuum and vacuum", err)
+				}
+			}
 		}
 		// Start with a clean WAL after initial schema migrations.
 		_ = execWithBusyRetry(ctx, writerDB, "PRAGMA wal_checkpoint(TRUNCATE)")
@@ -227,6 +243,8 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 
 func (s *Store) checkpointLoop(ctx context.Context) {
 	defer close(s.ckptDone)
+	truncTicker := time.NewTicker(60 * time.Second)
+	defer truncTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -235,6 +253,12 @@ func (s *Store) checkpointLoop(ctx context.Context) {
 			s.ckptMu.Lock()
 			if ctx.Err() == nil {
 				_, _ = s.ckptDB.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+			}
+			s.ckptMu.Unlock()
+		case <-truncTicker.C:
+			s.ckptMu.Lock()
+			if ctx.Err() == nil {
+				_, _ = s.ckptDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 			}
 			s.ckptMu.Unlock()
 		}
@@ -354,6 +378,26 @@ func (s *Store) Checkpoint(ctx context.Context) error {
 	_, err := s.writerDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	if err != nil {
 		return errs.Wrap(errs.KindInternal, "sqlite_checkpoint_failed", "checkpoint WAL", err)
+	}
+	return nil
+}
+
+// ReclaimSpace returns freed SQLite pages to the OS via incremental_vacuum and truncates the WAL.
+// It is a no-op on PostgreSQL and in-memory SQLite databases.
+func (s *Store) ReclaimSpace(ctx context.Context, maxPages int) error {
+	if s == nil || s.IsPostgres() || isMemorySQLite(s.path) {
+		return nil
+	}
+	if maxPages <= 0 {
+		maxPages = 500
+	}
+	s.ckptMu.Lock()
+	defer s.ckptMu.Unlock()
+	if _, err := s.writerDB.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages)); err != nil {
+		return errs.Wrap(errs.KindInternal, "sqlite_incremental_vacuum_failed", "run incremental vacuum", err)
+	}
+	if _, err := s.writerDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		return errs.Wrap(errs.KindInternal, "sqlite_checkpoint_failed", "truncate WAL after vacuum", err)
 	}
 	return nil
 }

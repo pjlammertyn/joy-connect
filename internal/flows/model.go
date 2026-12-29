@@ -224,6 +224,13 @@ func (d Definition) EffectiveInitialState() InitialState {
 	return InitialStateStarted
 }
 
+// Deployment records a flow's persisted deployed revision so engine restarts restore it.
+type Deployment struct {
+	FlowID       string `json:"flow_id"`
+	Revision     int    `json:"revision"`
+	DeployedAtNs int64  `json:"deployed_at_ns"`
+}
+
 // Flow represents a persisted Flow container in SQLite.
 type Flow struct {
 	ID             string          `json:"id"`

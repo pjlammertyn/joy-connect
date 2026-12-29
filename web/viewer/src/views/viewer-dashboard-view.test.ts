@@ -21,11 +21,39 @@ import "./viewer-dashboard-view.js";
 
 function makeViewerServices(
   permissions: string[],
-  opts: { failStatus?: boolean } = {},
-): { services: AppServices; navigateSpy: ReturnType<typeof vi.fn> } {
+  opts: { failStatus?: boolean; slowHealth?: boolean } = {},
+): { services: AppServices; navigateSpy: ReturnType<typeof vi.fn>; calls: string[] } {
+  const calls: string[] = [];
+  const f1Status = {
+    flow_id: "f1",
+    name: "ADT In",
+    revision: 2,
+    state: "STARTED",
+    deployed_at_ns: Date.UTC(2026, 11, 28, 12, 30, 0) * 1_000_000,
+    started_at_ns: Date.UTC(2026, 11, 28, 12, 30, 5) * 1_000_000,
+    stats: { flow_id: "f1", received: 120, filtered: 10, queued: 3, sent: 105, errored: 2 },
+    lifetime_stats: { flow_id: "f1", received: 1200, filtered: 100, queued: 3, sent: 1080, errored: 17 },
+    history: [
+      { ts_ns: (Math.floor(Date.now() / 1000) - 2) * 1_000_000_000, received: 12, filtered: 1, sent: 10, errored: 1 },
+    ],
+    nodes: { mllp_in: "LISTENING", mllp_out: "CONNECTED" },
+  };
+  const f2Status = {
+    flow_id: "f2",
+    name: "Lab Out",
+    revision: 1,
+    state: "STOPPED",
+    deployed_at_ns: 0,
+    started_at_ns: 0,
+    stats: { flow_id: "f2", received: 25, filtered: 5, queued: 0, sent: 20, errored: 0 },
+    lifetime_stats: { flow_id: "f2", received: 250, filtered: 50, queued: 0, sent: 200, errored: 0 },
+    history: [],
+    nodes: {},
+  };
   const api = new ApiClient({
     fetchFn: async (input) => {
       const url = String(input);
+      calls.push(url);
       if (url.endsWith("/api/v1/system/info")) {
         return new Response(
           JSON.stringify({ server_id: "node-1", component: "engine", version: "1.0.0" }),
@@ -33,6 +61,9 @@ function makeViewerServices(
         );
       }
       if (url.endsWith("/api/v1/system/health")) {
+        if (opts.slowHealth) {
+          return new Promise<Response>(() => {});
+        }
         return new Response(
           JSON.stringify({ status: "ok", sqlite: "ok", audit: "ok" }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -48,41 +79,32 @@ function makeViewerServices(
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
+      if (url.endsWith("/api/v1/flows/status")) {
+        if (opts.failStatus) {
+          return new Response("error", { status: 500 });
+        }
+        return new Response(JSON.stringify({ items: [f1Status, f2Status] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (url.endsWith("/api/v1/flows/f1/status")) {
         if (opts.failStatus) {
           return new Response("error", { status: 500 });
         }
-        return new Response(
-          JSON.stringify({
-            flow_id: "f1",
-            name: "ADT In",
-            revision: 2,
-            state: "STARTED",
-            deployed_at_ns: Date.UTC(2026, 11, 28, 12, 30, 0) * 1_000_000,
-            started_at_ns: Date.UTC(2026, 11, 28, 12, 30, 5) * 1_000_000,
-            stats: { flow_id: "f1", received: 120, filtered: 10, queued: 3, sent: 105, errored: 2 },
-            nodes: { mllp_in: "LISTENING", mllp_out: "CONNECTED" },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
+        return new Response(JSON.stringify(f1Status), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       if (url.endsWith("/api/v1/flows/f2/status")) {
         if (opts.failStatus) {
           return new Response("error", { status: 500 });
         }
-        return new Response(
-          JSON.stringify({
-            flow_id: "f2",
-            name: "Lab Out",
-            revision: 1,
-            state: "STOPPED",
-            deployed_at_ns: 0,
-            started_at_ns: 0,
-            stats: { flow_id: "f2", received: 25, filtered: 5, queued: 0, sent: 20, errored: 0 },
-            nodes: {},
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
+        return new Response(JSON.stringify(f2Status), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       if (url.includes("/api/v1/flows")) {
         return new Response(
@@ -116,6 +138,7 @@ function makeViewerServices(
 
   return {
     navigateSpy,
+    calls,
     services: {
       app: "viewer",
       api,
@@ -251,6 +274,7 @@ describe("jc-viewer-dashboard-view", () => {
       "Queued",
       "Sent",
       "Errored",
+      "Activity",
       "Connection",
     ]);
 
@@ -390,16 +414,16 @@ describe("jc-viewer-dashboard-view", () => {
     rows = Array.from(view.shadowRoot!.querySelectorAll(".stats-table tbody tr"));
     expect(rows[0].textContent).toContain("No flows match your filter.");
 
-    // Toggle Auto: 5s -> Auto: Off -> Auto: 5s
+    // Toggle Auto-refresh: 5s -> Auto-update: Paused -> Auto-refresh: 5s (SSE disconnected in unit fixture)
     const buttons = Array.from(view.shadowRoot!.querySelectorAll<HTMLElement>("jc-button"));
-    const autoBtn = buttons.find((b) => b.textContent?.includes("Auto:"))!;
-    expect(autoBtn.textContent).toContain("Auto: 5s");
+    const autoBtn = buttons.find((b) => b.classList.contains("live-toggle-btn"))!;
+    expect(autoBtn.textContent).toContain("Auto-refresh: 5s");
     autoBtn.click();
     await view.updateComplete;
-    expect(autoBtn.textContent).toContain("Auto: Off");
+    expect(autoBtn.textContent).toContain("Auto-update: Paused");
     autoBtn.click();
     await view.updateComplete;
-    expect(autoBtn.textContent).toContain("Auto: 5s");
+    expect(autoBtn.textContent).toContain("Auto-refresh: 5s");
 
     // Manual refresh button re-fetches flows & statuses
     const refreshBtn = buttons.find((b) => b.textContent?.includes("Refresh"))!;
@@ -438,6 +462,12 @@ describe("jc-viewer-dashboard-view", () => {
           d5: { flow_id: "d5", name: "Paused", revision: 1, state: "PAUSED", stats: { flow_id: "d5", received: 2, filtered: 0, queued: 2, sent: 0, errored: 0 }, nodes: {} },
           d6: { flow_id: "d6", name: "DegNoNodes", revision: 1, state: "DEGRADED", stats: { flow_id: "d6", received: 0, filtered: 0, queued: 0, sent: 0, errored: 0 }, nodes: {} },
         };
+        if (url.endsWith("/api/v1/flows/status")) {
+          return new Response(JSON.stringify({ items: Object.values(statusMap) }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         for (const [id, payload] of Object.entries(statusMap)) {
           if (url.endsWith(`/api/v1/flows/${id}/status`)) {
             return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -565,5 +595,239 @@ describe("jc-viewer-dashboard-view", () => {
     await view.updateComplete;
     expect(view.shadowRoot!.textContent).toContain("Status: ok");
     expect(view.shadowRoot!.querySelector(".stats-table")?.textContent).toContain("ADT In");
+  });
+
+  it("uses bulk /flows/status, keeps Refresh visible when health hangs, and ignores message.processed polling", async () => {
+    const { services, calls } = makeViewerServices(["system:read", "flow:read"], { slowHealth: true });
+    const host = document.createElement("jc-dashboard-test-host") as DashboardTestHost;
+    host.services = services;
+    document.body.appendChild(host);
+    await host.updateComplete;
+
+    const view = host.shadowRoot!.querySelector("jc-viewer-dashboard-view") as LitElement;
+    await flush();
+    await view.updateComplete;
+
+    // Bulk status endpoint loaded even though getSystemHealth() never resolves
+    expect(calls.some((u) => u.endsWith("/api/v1/flows/status"))).toBe(true);
+    expect(view.shadowRoot!.querySelector("jc-skeleton")).toBeNull();
+    expect(view.shadowRoot!.querySelector(".stats-table")?.textContent).toContain("120");
+
+    const refreshBtn = view.shadowRoot!.querySelector<HTMLElement>(".refresh-btn");
+    expect(refreshBtn).toBeTruthy();
+
+    const beforeRefreshCount = calls.filter((u) => u.endsWith("/api/v1/flows/status")).length;
+    refreshBtn!.click();
+    await flush();
+    await view.updateComplete;
+
+    // Refresh button stays mounted and triggers another bulk status request without freezing
+    expect(view.shadowRoot!.querySelector(".refresh-btn")).toBeTruthy();
+    expect(view.shadowRoot!.querySelector("jc-skeleton")).toBeNull();
+    const afterRefreshCount = calls.filter((u) => u.endsWith("/api/v1/flows/status")).length;
+    expect(afterRefreshCount).toBe(beforeRefreshCount + 1);
+
+    // message.processed SSE must NOT trigger redundant HTTP status polling
+    const dispatch = (services.events as unknown as { listeners: Map<string, Set<(p?: unknown) => void>> }).listeners;
+    for (const fn of dispatch.get("message.processed") ?? []) {
+      fn({ flow_id: "f1" });
+    }
+    await new Promise((r) => setTimeout(r, 260));
+    await view.updateComplete;
+    expect(calls.filter((u) => u.endsWith("/api/v1/flows/status")).length).toBe(afterRefreshCount);
+  });
+
+  it("switches between Live and Lifetime stats, renders OPNsense charts and Activity sparklines, and scopes charts to selected flow", async () => {
+    const { services } = makeViewerServices(["system:read", "flow:read", "message:read_meta"]);
+    const host = document.createElement("jc-dashboard-test-host") as DashboardTestHost;
+    host.services = services;
+    document.body.appendChild(host);
+    await host.updateComplete;
+
+    const view = host.shadowRoot!.querySelector("jc-viewer-dashboard-view") as LitElement;
+    await flush();
+    await view.updateComplete;
+
+    expect(view.shadowRoot!.querySelector("svg.traffic-svg")).toBeTruthy();
+    expect(view.shadowRoot!.querySelector("svg.donut-svg")).toBeTruthy();
+    expect(view.shadowRoot!.querySelectorAll(".stats-table tbody svg.mini-spark-svg").length).toBe(2);
+
+    // Default Live totals: 120 + 25 = 145
+    expect(view.shadowRoot!.querySelector(".stats-table tfoot")?.textContent).toContain("145");
+
+    // Toggle to Lifetime -> 1200 + 250 = 1450
+    const modeBtns = Array.from(view.shadowRoot!.querySelectorAll<HTMLButtonElement>(".mode-btn"));
+    const lifetimeBtn = modeBtns.find((b) => b.textContent?.trim() === "Lifetime")!;
+    lifetimeBtn.click();
+    await view.updateComplete;
+    expect(lifetimeBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(view.shadowRoot!.querySelector(".stats-table tfoot")?.textContent).toContain("1,450");
+    expect(view.shadowRoot!.querySelector(".donut-sub")?.textContent).toBe("Lifetime");
+
+    // Toggle back to Live mode
+    const liveBtn = modeBtns.find((b) => b.textContent?.trim() === "Live")!;
+    liveBtn.click();
+    await view.updateComplete;
+    expect(liveBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(view.shadowRoot!.querySelector(".donut-sub")?.textContent).toBe("Live");
+
+    // Selecting a flow row scopes charts to that flow; All Flows clears scope.
+    const firstRow = view.shadowRoot!.querySelector(".stats-table tbody tr") as HTMLElement;
+    firstRow.click();
+    await view.updateComplete;
+    expect(view.shadowRoot!.querySelector(".chart-card")?.textContent).toContain("Scoped: ADT In");
+
+    const allFlowsBtn = Array.from(view.shadowRoot!.querySelectorAll<HTMLElement>(".chart-card jc-button")).find(
+      (b) => b.textContent?.trim() === "All Flows",
+    )!;
+    allFlowsBtn.click();
+    await view.updateComplete;
+    expect(view.shadowRoot!.querySelector(".chart-card")?.textContent).not.toContain("Scoped: ADT In");
+
+    // Hover / leave on traffic SVG updates hoverIndex cleanly.
+    const trafficSvg = view.shadowRoot!.querySelector("svg.traffic-svg") as SVGSVGElement;
+    trafficSvg.getBoundingClientRect = () => ({ left: 0, top: 0, right: 640, bottom: 184, width: 640, height: 184, x: 0, y: 0, toJSON: () => ({}) });
+    trafficSvg.dispatchEvent(new MouseEvent("pointermove", { clientX: 500, bubbles: true }));
+    await view.updateComplete;
+    trafficSvg.dispatchEvent(new MouseEvent("pointerleave", { bubbles: true }));
+    await view.updateComplete;
+  });
+
+  it("coalesces overlapping manual Refresh requests instead of aborting the in-flight status fetch", async () => {
+    const signals: AbortSignal[] = [];
+    let resolveFirst!: (res: Response) => void;
+    const api = new ApiClient({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/flows/status")) {
+          if (init?.signal) signals.push(init.signal);
+          if (signals.length === 1) {
+            return new Promise<Response>((r) => {
+              resolveFirst = r;
+            });
+          }
+          return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (url.includes("/api/v1/flows")) {
+          return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    });
+    const session = new SessionStore(api);
+    session.me.set({
+      principal_id: "u1",
+      username: "viewer",
+      principal_type: "user",
+      auth_method: "session",
+      restricted: false,
+      csrf_token: "csrf",
+      local_auth_enabled: true,
+      permissions: ["flow:read"],
+    });
+    session.permissions.set(["flow:read"]);
+    const services: AppServices = {
+      app: "viewer",
+      api,
+      events: new EventStream(),
+      session,
+      flows: new FlowsStore(api),
+      toasts: new ToastStore(),
+      theme: new ThemeStore(),
+      i18n: new I18nService(),
+      shortcuts: new ShortcutsRegistry(),
+      router: new Router([]),
+    };
+
+    const host = document.createElement("jc-dashboard-test-host") as DashboardTestHost;
+    host.services = services;
+    document.body.appendChild(host);
+    await host.updateComplete;
+    const view = host.shadowRoot!.querySelector("jc-viewer-dashboard-view") as LitElement;
+    await Promise.resolve();
+
+    const refreshBtn = view.shadowRoot!.querySelector<HTMLElement>(".refresh-btn")!;
+    refreshBtn.click();
+    await Promise.resolve();
+
+    // First request must NOT be aborted when Refresh is clicked while in-flight.
+    expect(signals.length).toBe(1);
+    expect(signals[0].aborted).toBe(false);
+
+    resolveFirst(new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await flush();
+    await view.updateComplete;
+    expect(signals.length).toBe(2);
+    expect(signals[0].aborted).toBe(false);
+  });
+
+  it("uses SSE-first Live mode without 5s HTTP polling while connected, rehydrates on resync/reconnect, and falls back when disconnected", async () => {
+    vi.useFakeTimers();
+    try {
+      const { services, calls } = makeViewerServices(["system:read", "flow:read"]);
+      services.events.state.set("connected");
+      const host = document.createElement("jc-dashboard-test-host") as DashboardTestHost;
+      host.services = services;
+      document.body.appendChild(host);
+      await host.updateComplete;
+      const view = host.shadowRoot!.querySelector("jc-viewer-dashboard-view") as LitElement;
+      await Promise.resolve();
+      await Promise.resolve();
+      await view.updateComplete;
+
+      const statusCalls = () => calls.filter((u) => u.endsWith("/api/v1/flows/status")).length;
+      const liveBtn = view.shadowRoot!.querySelector<HTMLElement>(".live-toggle-btn")!;
+      expect(liveBtn.textContent).toContain("Auto-update: On");
+
+      const afterInitial = statusCalls();
+      // Advance 12s while SSE is connected: ZERO redundant HTTP polls.
+      await vi.advanceTimersByTimeAsync(12000);
+      await view.updateComplete;
+      expect(statusCalls()).toBe(afterInitial);
+
+      // resync event triggers a single rehydration fetch.
+      const dispatch = (services.events as unknown as { listeners: Map<string, Set<(p?: unknown) => void>> }).listeners;
+      for (const fn of dispatch.get("resync") ?? []) fn({});
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(statusCalls()).toBe(afterInitial + 1);
+
+      // Pausing Live mode ignores incoming flow.status pushes.
+      liveBtn.click();
+      await view.updateComplete;
+      expect(liveBtn.textContent).toContain("Auto-update: Paused");
+      for (const fn of dispatch.get("flow.status") ?? []) {
+        fn({
+          flow_id: "f1",
+          name: "ADT In",
+          revision: 2,
+          state: "STARTED",
+          stats: { flow_id: "f1", received: 7777, filtered: 0, queued: 0, sent: 7777, errored: 0 },
+        });
+      }
+      await view.updateComplete;
+      expect(view.shadowRoot!.querySelector(".stats-table")?.textContent).not.toContain("7,777");
+      liveBtn.click();
+      await view.updateComplete;
+
+      // Disconnected SSE falls back to 5s polling and rehydrates on reconnect.
+      services.events.state.set("reconnecting");
+      await view.updateComplete;
+      expect(liveBtn.textContent).toContain("Auto-refresh: 5s");
+      const beforePoll = statusCalls();
+      await vi.advanceTimersByTimeAsync(5100);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(statusCalls()).toBeGreaterThan(beforePoll);
+
+      const beforeReconnect = statusCalls();
+      services.events.state.set("connected");
+      await view.updateComplete;
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(statusCalls()).toBe(beforeReconnect + 1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

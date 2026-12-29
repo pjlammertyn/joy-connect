@@ -33,7 +33,7 @@ func TestControlPlaneMigrationsAndIdempotency(t *testing.T) {
 	wantTables := []string{
 		"users", "roles", "role_bindings", "sessions", "api_tokens",
 		"user_recovery_codes", "bootstrap_tokens",
-		"flows", "flow_revisions", "connection_profiles", "config_map",
+		"flows", "flow_revisions", "flow_deployments", "connection_profiles", "config_map",
 		"secrets", "operations", "idempotency_keys", "settings", "goose_db_version",
 		"flow_sequences", "flow_stats", "live_messages", "live_node_messages",
 		"live_content", "live_maps", "live_metadata", "libraries", "lookup_tables",
@@ -77,6 +77,13 @@ func TestControlPlaneMigrationsAndIdempotency(t *testing.T) {
 			t.Fatalf("expected parquet_files.%s column: %v", col, err)
 		}
 	}
+	for _, idx := range []string{"idx_live_messages_flow_ts_id", "idx_live_node_messages_flow_status_msg"} {
+		var found string
+		if err := st.Reader().QueryRowContext(ctx,
+			"SELECT name FROM sqlite_master WHERE type='index' AND name=?", idx).Scan(&found); err != nil {
+			t.Fatalf("expected index %q: %v", idx, err)
+		}
+	}
 
 	// Re-running migrations is idempotent (0 applied).
 	cpFS, err := ControlPlaneMigrationsFS()
@@ -91,22 +98,22 @@ func TestControlPlaneMigrationsAndIdempotency(t *testing.T) {
 		t.Fatalf("replay applied = %d, want 0", applied)
 	}
 
-	// Applying v14 succeeds; attempting out-of-order v13 behind v14 is rejected by goose.
-	fs14, err := MigrationsFS([]Migration{
-		{Version: 14, Name: "fourteen", SQL: "CREATE TABLE t14(x INT);"},
+	// Applying v16 succeeds; attempting out-of-order v15 behind v16 is rejected by goose.
+	fs16, err := MigrationsFS([]Migration{
+		{Version: 16, Name: "sixteen", SQL: "CREATE TABLE t16(x INT);"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := MigrateFS(ctx, st.writerDB, fs14); err != nil || n != 1 {
-		t.Fatalf("apply v14 = (%d, %v), want (1, nil)", n, err)
+	if n, err := MigrateFS(ctx, st.writerDB, fs16); err != nil || n != 1 {
+		t.Fatalf("apply v16 = (%d, %v), want (1, nil)", n, err)
 	}
 
 	fsOutOfOrder := fstest.MapFS{
-		"0013_thirteen.sql": {Data: []byte("-- +goose Up\nCREATE TABLE t13(x INT);\n")},
+		"0015_fifteen.sql": {Data: []byte("-- +goose Up\nCREATE TABLE t15(x INT);\n")},
 	}
 	if _, err := MigrateFS(ctx, st.writerDB, fsOutOfOrder); !errs.HasKind(err, errs.KindConflict) {
-		t.Fatalf("expected conflict for out-of-order v13 behind v14, got %v", err)
+		t.Fatalf("expected conflict for out-of-order v15 behind v16, got %v", err)
 	}
 }
 

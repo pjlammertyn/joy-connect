@@ -28,6 +28,7 @@ import (
 
 	"github.com/pjlammertyn/joy-connect/internal/auth"
 	"github.com/pjlammertyn/joy-connect/internal/config"
+	"github.com/pjlammertyn/joy-connect/internal/logging"
 )
 
 func testAssets() fstest.MapFS {
@@ -499,5 +500,86 @@ func TestBFFProxyRewritesSameOriginHeaderForCSRF(t *testing.T) {
 
 	if sameOriginMatchesHost("http://127.0.0.1:8444", "") {
 		t.Fatal("expected sameOriginMatchesHost to return false for empty targetHost")
+	}
+}
+
+func TestBFFRequestPolicyAndErrorLogging(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger, err := logging.New(logging.Options{Level: "info", Format: "json", Output: &logBuf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultBFFConfig("viewer")
+	cfg.Engine.URL = "http://127.0.0.1:19999"
+
+	var shouldFail bool
+	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if shouldFail {
+			return nil, errors.New("dial refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+			Request:    req,
+		}, nil
+	})
+	h, err := NewHandler(Options{
+		Config:            cfg,
+		Assets:            testAssets(),
+		UpstreamTransport: tr,
+		Logger:            logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Proxied GET API request with sensitive query/cookie that must not appear in logs.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8445/api/v1/flows?token=CANARY_BFF_TOK", nil)
+	req.Header.Set("Cookie", "jc_session=CANARY_BFF_COOKIE")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows = %d, want 200", rec.Code)
+	}
+
+	// 2. SPA route request.
+	recSPA := httptest.NewRecorder()
+	h.ServeHTTP(recSPA, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8445/flows", nil))
+	if recSPA.Code != http.StatusOK {
+		t.Fatalf("GET /flows = %d, want 200", recSPA.Code)
+	}
+
+	// 3. Viewer policy blocks mutating POST /api/v1/flows.
+	recBlk := httptest.NewRecorder()
+	h.ServeHTTP(recBlk, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8445/api/v1/flows", strings.NewReader(`{}`)))
+	if recBlk.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/v1/flows = %d, want 403", recBlk.Code)
+	}
+
+	// 4. Upstream proxy failure logs error.
+	shouldFail = true
+	recErr := httptest.NewRecorder()
+	h.ServeHTTP(recErr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8445/api/v1/flows", nil))
+	if recErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed upstream = %d, want 503", recErr.Code)
+	}
+
+	out := logBuf.String()
+	for _, want := range []string{
+		`"msg":"bff request"`,
+		`"kind":"api"`,
+		`"kind":"spa"`,
+		`"msg":"bff route blocked by policy"`,
+		`"msg":"bff upstream proxy error"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %s in BFF logs, got:\n%s", want, out)
+		}
+	}
+	for _, leak := range []string{"CANARY_BFF_TOK", "CANARY_BFF_COOKIE"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("secret %s leaked in BFF logs:\n%s", leak, out)
+		}
 	}
 }

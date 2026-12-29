@@ -3,12 +3,15 @@
 package msglog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/blob"
@@ -22,6 +25,10 @@ import (
 // CompactOptions controls compaction merging, tombstone stripping, and target file sizes.
 type CompactOptions struct {
 	MaxSourceFiles  int
+	TargetBytes     int64   // when > 0 and no tombstones exist, skip files >= TargetBytes
+	Tiered          bool    // when true, group candidates by size tier and UTC date partition to avoid write amplification
+	MinTierFiles    int     // minimum files in a size tier before compacting an active-day partition (default 6)
+	TierBoundaries  []int64 // ascending size tier upper bounds in bytes (default [4 MiB, 32 MiB]; TargetBytes caps top tier)
 	EncryptContent  bool
 	EncryptMetadata bool
 	KeyRing         *secrets.KeyRing
@@ -31,6 +38,7 @@ type CompactOptions struct {
 // CompactResult summarizes a compaction run.
 type CompactResult struct {
 	CompactedFiles int       `json:"compacted_files"`
+	OutputFiles    int       `json:"output_files,omitempty"`
 	RowsKept       int       `json:"rows_kept"`
 	RowsPurged     int       `json:"rows_purged"`
 	Replacement    *FileInfo `json:"replacement,omitempty"`
@@ -82,7 +90,218 @@ func NewCompactor(cat *Catalog, w Writer, r Reader, clk clock.Clock, idg *ids.Ge
 	return &Compactor{catalog: cat, writer: w, reader: r, clk: clk, idg: idg}, nil
 }
 
-// CompactFlow merges active files for flowID, permanently purging tombstoned rows and removing obsolete files.
+type compactionBatch struct {
+	dateUTC string
+	files   []FileInfo
+}
+
+func fileDatePartition(fi FileInfo, fallback time.Time) string {
+	norm := strings.ReplaceAll(fi.Path, "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if strings.HasPrefix(seg, "date=") {
+			d := strings.TrimPrefix(seg, "date=")
+			if len(d) == 10 {
+				if _, err := time.Parse("2006-01-02", d); err == nil {
+					return d
+				}
+			}
+		}
+	}
+	if fi.MinTs > 0 {
+		return time.Unix(0, fi.MinTs).UTC().Format("2006-01-02")
+	}
+	return fallback.UTC().Format("2006-01-02")
+}
+
+func fileHasTombstone(fi FileInfo, tombstones map[int64]map[string]struct{}) bool {
+	if len(tombstones) == 0 {
+		return false
+	}
+	if fi.MinMessageID == 0 && fi.MaxMessageID == 0 {
+		return true
+	}
+	for msgID := range tombstones {
+		if msgID >= fi.MinMessageID && msgID <= fi.MaxMessageID {
+			return true
+		}
+	}
+	return false
+}
+
+func tierIndexForSize(size int64, bounds []int64) int {
+	for i, b := range bounds {
+		if size < b {
+			return i
+		}
+	}
+	return len(bounds)
+}
+
+func packBatches(dateUTC string, files []FileInfo, maxSrc int, targetBytes int64, minFilesPerBatch int) []compactionBatch {
+	if len(files) < minFilesPerBatch {
+		return nil
+	}
+	var out []compactionBatch
+	for start := 0; start < len(files); {
+		end := start
+		var totalBytes int64
+		for end < len(files) {
+			if maxSrc > 0 && end-start >= maxSrc {
+				break
+			}
+			if targetBytes > 0 && end-start >= minFilesPerBatch && totalBytes >= targetBytes {
+				break
+			}
+			totalBytes += files[end].SizeBytes
+			end++
+		}
+		if end-start < minFilesPerBatch {
+			break
+		}
+		out = append(out, compactionBatch{
+			dateUTC: dateUTC,
+			files:   files[start:end],
+		})
+		start = end
+	}
+	return out
+}
+
+func selectCompactionBatches(files []FileInfo, tombstones map[int64]map[string]struct{}, now time.Time, opts CompactOptions) []compactionBatch {
+	if len(files) == 0 {
+		return nil
+	}
+	todayUTC := now.UTC().Format("2006-01-02")
+	byDate := make(map[string][]FileInfo)
+	for _, fi := range files {
+		d := fileDatePartition(fi, now)
+		byDate[d] = append(byDate[d], fi)
+	}
+	dates := make([]string, 0, len(byDate))
+	for d := range byDate {
+		dates = append(dates, d)
+	}
+	slices.Sort(dates)
+
+	target := opts.TargetBytes
+	if opts.Tiered && target <= 0 {
+		target = 256 << 20
+	}
+	minTierFiles := opts.MinTierFiles
+	if minTierFiles <= 0 {
+		minTierFiles = 6
+	}
+	maxSrc := opts.MaxSourceFiles
+	if opts.Tiered && maxSrc <= 0 {
+		maxSrc = 64
+	}
+
+	rawBounds := opts.TierBoundaries
+	if len(rawBounds) == 0 {
+		rawBounds = []int64{4 << 20, 32 << 20}
+	}
+	var bounds []int64
+	for _, b := range rawBounds {
+		if b > 0 && (target <= 0 || b < target) {
+			bounds = append(bounds, b)
+		}
+	}
+	slices.Sort(bounds)
+	bounds = slices.Compact(bounds)
+
+	var batches []compactionBatch
+	for _, d := range dates {
+		part := byDate[d]
+		slices.SortFunc(part, func(a, b FileInfo) int {
+			if c := cmp.Compare(a.MinTs, b.MinTs); c != 0 {
+				return c
+			}
+			return strings.Compare(a.FileID, b.FileID)
+		})
+
+		// Tombstone path: purge matching files (even single-file batches).
+		if len(tombstones) > 0 {
+			var affected []FileInfo
+			if opts.Tiered {
+				for _, fi := range part {
+					if fileHasTombstone(fi, tombstones) {
+						affected = append(affected, fi)
+					}
+				}
+			} else {
+				affected = part
+			}
+			if len(affected) > 0 {
+				batches = append(batches, packBatches(d, affected, maxSrc, 0, 1)...)
+			}
+			continue
+		}
+
+		if !opts.Tiered {
+			candidates := part
+			if target > 0 {
+				filtered := make([]FileInfo, 0, len(part))
+				for _, fi := range part {
+					if fi.SizeBytes < target {
+						filtered = append(filtered, fi)
+					}
+				}
+				candidates = filtered
+			}
+			if len(candidates) <= 1 {
+				continue
+			}
+			if maxSrc > 0 && len(candidates) > maxSrc {
+				candidates = candidates[:maxSrc]
+			}
+			batches = append(batches, compactionBatch{dateUTC: d, files: candidates})
+			continue
+		}
+
+		// Tiered mode: skip already-sealed files >= target.
+		candidates := make([]FileInfo, 0, len(part))
+		for _, fi := range part {
+			if fi.SizeBytes < target {
+				candidates = append(candidates, fi)
+			}
+		}
+		if len(candidates) <= 1 {
+			continue
+		}
+
+		// Past UTC day partition: finalize once into minimal <= target files.
+		if d < todayUTC {
+			batches = append(batches, packBatches(d, candidates, maxSrc, target, 2)...)
+			continue
+		}
+
+		// Active day partition: bucket by size tier so small flushes never rewrite larger files.
+		numTiers := len(bounds) + 1
+		tiers := make([][]FileInfo, numTiers)
+		for _, fi := range candidates {
+			ti := tierIndexForSize(fi.SizeBytes, bounds)
+			tiers[ti] = append(tiers[ti], fi)
+		}
+		for ti, bucket := range tiers {
+			if len(bucket) <= 1 {
+				continue
+			}
+			var totalBytes int64
+			for _, fi := range bucket {
+				totalBytes += fi.SizeBytes
+			}
+			topTierMerge := ti == len(bounds) && len(bucket) >= 2 && totalBytes >= target/2
+			if len(bucket) < minTierFiles && !topTierMerge {
+				continue
+			}
+			batches = append(batches, packBatches(d, bucket, maxSrc, target, 2)...)
+		}
+	}
+	return batches
+}
+
+// CompactFlow merges active files for flowID per UTC date partition (and per size tier when
+// opts.Tiered is true), permanently purging tombstoned rows and removing obsolete files.
 func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts CompactOptions) (CompactResult, error) {
 	if flowID == "" {
 		return CompactResult{}, errs.New(errs.KindValidation, "invalid_flow_id", "flow_id is required")
@@ -95,11 +314,9 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 	if err != nil {
 		return CompactResult{}, err
 	}
-	if len(files) <= 1 && len(tombstones) == 0 {
+	batches := selectCompactionBatches(files, tombstones, c.clk.Now().UTC(), opts)
+	if len(batches) == 0 {
 		return CompactResult{}, nil
-	}
-	if opts.MaxSourceFiles > 0 && len(files) > opts.MaxSourceFiles {
-		files = files[:opts.MaxSourceFiles]
 	}
 
 	schema, err := c.catalog.GetSchema(ctx, flowID)
@@ -108,6 +325,35 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 	}
 	schema.FlowID = flowID
 
+	var agg CompactResult
+	for _, batch := range batches {
+		if ctx.Err() != nil {
+			return agg, ctx.Err()
+		}
+		res, bErr := c.compactBatch(ctx, flowID, schema, batch, tombstones, opts)
+		if bErr != nil {
+			return agg, bErr
+		}
+		agg.CompactedFiles += res.CompactedFiles
+		agg.OutputFiles += res.OutputFiles
+		agg.RowsKept += res.RowsKept
+		agg.RowsPurged += res.RowsPurged
+		if res.Replacement != nil {
+			agg.Replacement = res.Replacement
+		}
+	}
+	return agg, nil
+}
+
+func (c *Compactor) compactBatch(
+	ctx context.Context,
+	flowID string,
+	schema Schema,
+	batch compactionBatch,
+	tombstones map[int64]map[string]struct{},
+	opts CompactOptions,
+) (CompactResult, error) {
+	files := batch.files
 	type rowKey struct {
 		msgID  int64
 		nodeID string
@@ -174,6 +420,7 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 	}
 
 	var replacement *FileInfo
+	outputFiles := 0
 	if len(merged) > 0 {
 		trigrams := opts.TrigramStages
 		if trigrams == nil && !opts.EncryptContent {
@@ -189,6 +436,7 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 			TrigramStages:             trigrams,
 			Clock:                     c.clk,
 			IDGen:                     c.idg,
+			OverrideDateUTC:           batch.dateUTC,
 		})
 		if err != nil {
 			return CompactResult{}, err
@@ -199,6 +447,7 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 		}
 		infoCopy := pending.Info
 		replacement = &infoCopy
+		outputFiles = 1
 	}
 
 	if err := c.catalog.ReplaceFilesAndDeleteObsolete(ctx, flowID, replacement, oldIDs); err != nil {
@@ -213,6 +462,7 @@ func (c *Compactor) CompactFlow(ctx context.Context, flowID string, opts Compact
 	}
 	return CompactResult{
 		CompactedFiles: len(oldIDs),
+		OutputFiles:    outputFiles,
 		RowsKept:       len(merged),
 		RowsPurged:     purged,
 		Replacement:    replacement,

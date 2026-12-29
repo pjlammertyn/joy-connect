@@ -17,12 +17,14 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/livestore"
 	"github.com/pjlammertyn/joy-connect/internal/logging"
 	"github.com/pjlammertyn/joy-connect/internal/script"
+	"github.com/pjlammertyn/joy-connect/internal/search"
 )
 
 // RuntimeRouteDeps configures M1 + M2 runtime control, message browser, scripts, libraries, and lookup routes.
 type RuntimeRouteDeps struct {
 	Flows          *flows.Store
 	Live           *livestore.Store
+	Searcher       *search.Searcher
 	Engine         *engine.Manager
 	Authz          *authz.Evaluator
 	Audit          *audit.Store
@@ -71,6 +73,11 @@ type LookupsListResponse struct {
 type UpsertLookupRequest struct {
 	Description string            `json:"description,omitempty"`
 	Entries     map[string]string `json:"entries"`
+}
+
+// FlowStatusesListResponse wraps bulk in-memory runtime statuses across deployed flows.
+type FlowStatusesListResponse struct {
+	Items []engine.FlowRuntimeStatus `json:"items"`
 }
 
 // RegisterRuntimeRoutes registers M1 + M2 flow runtime, message browser, script sandbox, library, and lookup routes.
@@ -196,6 +203,38 @@ func RegisterRuntimeRoutes(reg *Registry, deps RuntimeRouteDeps) error {
 					return
 				}
 				WriteJSON(w, http.StatusOK, st)
+			}),
+		},
+		{
+			Method:       http.MethodGet,
+			Pattern:      "/api/v1/flows/status",
+			ID:           "listFlowStatuses",
+			Summary:      "Fetch in-memory runtime status and counters for all deployed flows",
+			Tags:         []string{"flows", "runtime"},
+			Permission:   authz.PermFlowRead,
+			ResourceKind: authz.ResourceFlow,
+			Audit:        AuditNone,
+			RateClass:    RateDefault,
+			Responses:    map[int]reflect.Type{http.StatusOK: reflect.TypeOf(FlowStatusesListResponse{})},
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				entries := deps.Engine.AllDeployedStatuses(r.Context())
+				items := make([]engine.FlowRuntimeStatus, 0, len(entries))
+				ac, hasAuth := AuthFromContext(r.Context())
+				for _, e := range entries {
+					if deps.Authz != nil && hasAuth && e.Flow != nil {
+						res := authz.Resource{
+							Kind:      authz.ResourceFlow,
+							FlowID:    e.Flow.ID,
+							FlowGroup: e.Flow.Group,
+							FlowTags:  e.Flow.Tags,
+						}
+						if err := deps.Authz.Authorize(ac.Principal, authz.PermFlowRead, res); err != nil {
+							continue
+						}
+					}
+					items = append(items, e.Status)
+				}
+				WriteJSON(w, http.StatusOK, FlowStatusesListResponse{Items: items})
 			}),
 		},
 		{
@@ -336,6 +375,9 @@ func RegisterRuntimeRoutes(reg *Registry, deps RuntimeRouteDeps) error {
 					}
 				}
 				det, err := deps.Live.GetMessageDetail(r.Context(), flowID, mid, includeContent)
+				if err != nil && errs.HasKind(err, errs.KindNotFound) && deps.Searcher != nil {
+					det, err = deps.Searcher.GetMessageDetail(r.Context(), flowID, mid, includeContent)
+				}
 				if err != nil {
 					WriteProblem(w, r, err)
 					return

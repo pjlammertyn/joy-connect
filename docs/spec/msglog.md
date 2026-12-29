@@ -214,7 +214,7 @@ When `encrypt_content` is on for a flow: each non-NULL payload value is stored a
 
 ### 4.1 Trigger and selection
 
-Per flow, the flusher wakes every `flush_interval` (default 10 s) and whenever the live store signals ≥ `flush_max_bytes` of flush-eligible content. It selects **whole messages** (SPEC §8.3) in ascending `(received_ts, message_id)` order up to `flush_max_bytes` (uncompressed payload) or `flush_max_rows` (default 500,000):
+Per flow, the flusher wakes every `flush_interval` (default 10 s) and whenever the live store signals ≥ `flush_max_bytes` of flush-eligible content. To avoid tiny fragmented Parquet files on low-throughput flows, the background loop configures `MinMessages` (1,000 eligible messages) and `MaxAge` (2 min oldest eligible message age): a periodic flush proceeds only once either threshold is reached (manual `POST /api/v1/storage/flush` leaves `MinMessages=0` and flushes immediately). It selects **whole messages** (SPEC §8.3) in ascending `(received_ts, message_id)` order up to `flush_max_bytes` (uncompressed payload) or `flush_max_rows` (default 500,000):
 
 ```sql
 -- message m is flush-eligible iff all its connector messages are eligible
@@ -223,7 +223,11 @@ WHERE m.flow_id = ? AND NOT EXISTS (
   SELECT 1 FROM live_connector_messages c
   WHERE c.flow_id = m.flow_id AND c.message_id = m.message_id
     AND NOT ( c.status IN ('SENT','FILTERED')
-              OR (c.status = 'ERROR' AND (c.resolved = 1 OR c.updated_at_ns < :now_ns - :error_hold_ns)) ) )
+              OR (c.status = 'ERROR'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM live_ordering_paused_keys pk
+                    WHERE pk.flow_id = c.flow_id AND pk.node_id = c.node_id AND pk.message_id = c.message_id )
+                  AND (c.resolved = 1 OR :error_hold_ns <= 0 OR c.updated_at_ns < :now_ns - :error_hold_ns)) ) )
 ORDER BY m.received_ts_ns, m.message_id LIMIT :batch;
 ```
 
@@ -479,6 +483,11 @@ Search(q):
   P4 for matching rows only (per row group): if q.Payload != nil -> ReadPayload(stage, rows) and test;
         then read remaining projected columns for rows that passed
   merge P0 + P4 streams in (ts_ns, message_id, connector_id) order (§8.4); apply Limit and Cursor
+  // Implementation note: when SkipCount=true, live scanning streams message-aligned chunks with bulk
+  // metadata/stage loaders (no N+1) and stops at Limit+1 matches; archive scanning stops opening files
+  // once Limit+1 matches are strictly ahead of the next file's watermark. Covering index 0014
+  // idx_live_messages_flow_ts_id backs time-ordered live scans, and a recursive CTE skip-scan fetches
+  // distinct live_metadata keys.
 ```
 
 ### 8.4 Ordering, watermark and pagination
@@ -513,7 +522,7 @@ Optional small in-memory caches, all invalidated by a catalog generation counter
 
 ### 9.1 Compaction selection
 
-Per flow and `date=` partition, files in state `active` with `file_size_bytes < target_bytes/2` are candidates when either (a) their total size ≥ `target_bytes/2` or (b) there are ≥ `compaction.min_files` (default 8) or (c) the partition is older than 1 day (final compaction). Output files target `target_bytes` (default 256 MiB). Runs only inside `compaction.window` (if set), at low priority (§12).
+Per flow and `date=` partition, `CompactFlow` with `Tiered: true` groups active files with `file_size_bytes < target_bytes` into size tiers (`< 4 MiB`, `4–32 MiB`, `32 MiB–target_bytes`, configurable via `CompactOptions.TierBoundaries`) so small recent flushes never repeatedly rewrite larger files. On the active UTC day, a tier compacts once it has ≥ `MinTierFiles` (default 6; or the top tier has ≥ 2 files totaling ≥ `target_bytes/2`). Past UTC day partitions finalize once into minimal `≤ target_bytes` files and stay untouched thereafter. Tombstone purges rewrite only the affected files inside their original `date=` partition. The background loop runs on startup and every 1 min (config `compaction.target_bytes`, default 256 MiB / fallback 64 MiB). Runs only inside `compaction.window` (if set), at low priority (§12).
 
 ### 9.2 Procedure
 
@@ -525,7 +534,7 @@ Per flow and `date=` partition, files in state `active` with `file_size_bytes < 
    any input has them AND removal is not yet 'purged').
 3. Write outputs (same WriteFile path as flush) ; compute stats, metadata Bloom, and payload trigram Bloom (§6.7) from the merged data ; Commit() each.
 4. ★ One SQLite transaction: INSERT outputs' catalog rows (incl. `parquet_file_trigrams`); UPDATE inputs SET state='obsolete', obsolete_at=now, replaced_by=<first output id>.
-5. After `grace` (default 10 min, and no running search holds a reference — tracked by a reader-count per file), delete obsolete files from disk, then their catalog rows.
+5. After `grace` (default 10 min, and no running search holds a reference — tracked by a reader-count per file), delete obsolete files from disk, then prune their catalog rows (`Catalog.PruneObsoleteFiles`, cascading to `parquet_file_fields` and `parquet_file_trigrams`).
 ```
 
 Crash points: before step 4 → outputs are orphans (adopt-or-delete at startup would *wrongly adopt* them while inputs are still active). Therefore outputs of compaction carry footer key `joyconnect.compaction_of = <comma-separated input file_ids>`; adoption **refuses** files with this key unless **all** listed inputs are missing or obsolete, in which case the adoption transaction also marks any still-active inputs obsolete (so the output is the winner) only if the output passes `verify`. Otherwise the output is deleted.

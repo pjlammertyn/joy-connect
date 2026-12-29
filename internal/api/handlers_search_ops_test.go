@@ -131,7 +131,7 @@ func TestSearchOpsSecretsApprovalsAlertsAndOIDCRoutes(t *testing.T) {
 		DefaultApp: auth.AppDesigner, OIDC: oidcStub, OIDCConfig: defCfg.Auth.OIDC, KeyRing: kr, Approvals: approvals,
 	})
 	_ = RegisterFlowRoutes(reg, FlowRouteDeps{Store: flStore, Authz: eval, SSE: hub})
-	_ = RegisterRuntimeRoutes(reg, RuntimeRouteDeps{Flows: flStore, Live: liveStore, Engine: mgr, Authz: eval, Audit: aud, SSE: hub})
+	_ = RegisterRuntimeRoutes(reg, RuntimeRouteDeps{Flows: flStore, Live: liveStore, Searcher: searcher, Engine: mgr, Authz: eval, Audit: aud, SSE: hub})
 	if err := RegisterSearchOpsRoutes(reg, SearchOpsRouteDeps{
 		Flows: flStore, Catalog: cat, Flusher: flusher, Compactor: compactor, Reader: codec,
 		Searcher: searcher, Secrets: secStore, KeyRing: kr, Approvals: approvals, Alerts: alerts,
@@ -257,11 +257,16 @@ func TestSearchOpsSecretsApprovalsAlertsAndOIDCRoutes(t *testing.T) {
 		t.Fatalf("GET schema = %d", r.Code)
 	}
 
-	// Viewer without message:read_content MUST be denied 403 on payload search, allowed on metadata-only search
+	// Viewer without message:read_content MUST be denied 403 on payload search (single and multi-stage), allowed on metadata-only search
 	if r := call(tokMeta.Plaintext, http.MethodPost, "/api/v1/flows/"+fl.ID+"/search", search.Query{
 		Payload: &search.PayloadPred{Stage: "raw", Contains: "PAT_M5"},
 	}); r.Code != http.StatusForbidden {
 		t.Fatalf("payload search without perm = %d, want 403", r.Code)
+	}
+	if r := call(tokMeta.Plaintext, http.MethodPost, "/api/v1/flows/"+fl.ID+"/search", search.Query{
+		Payloads: []search.PayloadPred{{Stage: "raw", Contains: "PAT_M5"}},
+	}); r.Code != http.StatusForbidden {
+		t.Fatalf("multi-stage payloads search without perm = %d, want 403", r.Code)
 	}
 	if r := call(tokMeta.Plaintext, http.MethodPost, "/api/v1/flows/"+fl.ID+"/search", search.Query{Limit: 10}); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"source":"live"`) {
 		t.Fatalf("metadata live search = %d %s", r.Code, r.Body.String())
@@ -278,6 +283,17 @@ func TestSearchOpsSecretsApprovalsAlertsAndOIDCRoutes(t *testing.T) {
 		Payload: &search.PayloadPred{Stage: "raw", Contains: "PAT_M5"},
 	}); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"source":"archive"`) {
 		t.Fatalf("archive payload search = %d %s", r.Code, r.Body.String())
+	}
+	// Archived message detail fallback: metadata-only user allowed without content, blocked with content; admin allowed with content.
+	msgPath := "/api/v1/flows/" + fl.ID + "/messages/" + strconv.FormatInt(sub.MessageID, 10)
+	if r := call(tokMeta.Plaintext, http.MethodGet, msgPath+"?include_content=false", nil); r.Code != http.StatusOK || strings.Contains(r.Body.String(), `"content"`) || strings.Contains(r.Body.String(), "MSH|") || !strings.Contains(r.Body.String(), `"envelope"`) {
+		t.Fatalf("archived message detail (meta) = %d %s", r.Code, r.Body.String())
+	}
+	if r := call(tokMeta.Plaintext, http.MethodGet, msgPath+"?include_content=true&reason=inc-1", nil); r.Code != http.StatusForbidden {
+		t.Fatalf("archived message detail (meta user, include_content=true) = %d, want 403", r.Code)
+	}
+	if r := call(tok1.Plaintext, http.MethodGet, msgPath+"?include_content=true&reason=inc-1", nil); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "PAT_M5") || !strings.Contains(r.Body.String(), `"RAW"`) {
+		t.Fatalf("archived message detail (include_content=true) = %d %s", r.Code, r.Body.String())
 	}
 	if r := call(tok1.Plaintext, http.MethodPost, "/api/v1/flows/"+fl.ID+"/messages/"+strconv.FormatInt(sub.MessageID, 10)+"/tombstone", TombstoneRequest{Reason: "gdpr"}); r.Code != http.StatusOK {
 		t.Fatalf("tombstone = %d %s", r.Code, r.Body.String())

@@ -64,7 +64,7 @@ The writer groups units from the same flush window into one SQLite transaction (
 
 | From | Operation | To | Notes |
 |---|---|---|---|
-| `UNDEPLOYED` | deploy | `DEPLOYING` → `STOPPED` or `STARTED` | Validate, compile scripts, create runtime, run `on_deploy`, recover (§12); auto-starts when `initial_state` is `started` (default), stays `STOPPED` when `stopped` |
+| `UNDEPLOYED` | deploy | `DEPLOYING` → `STOPPED` or `STARTED` | Validate, compile scripts, create runtime, run `on_deploy`, persist deployment revision in `flow_deployments`, recover (§12); auto-starts when `initial_state` is `started` (default), stays `STOPPED` when `stopped` |
 | `STOPPED` | start | `STARTED` | start destinations' workers first, then the source |
 | `STARTED` | pause | `PAUSED` | source stops accepting (listener closed / polling stopped); processing and queues **continue** until drained |
 | `PAUSED` | resume | `STARTED` | |
@@ -83,7 +83,8 @@ Operations are serialized per flow (a mutex + operation queue); a new operation 
 4. Create script pools, connectors, queues; allocate the message-ID counter (§4).
 5. Run `on_deploy`; error → deploy fails (pools closed).
 6. Recovery (§12) is performed here so queues are ready before the source starts.
-7. State → `STARTED` when `initial_state` is `started` (default) or `STOPPED` when `initial_state` is `stopped` (undeployed flows remain hidden from Viewer via `GET /flows?deployed=true`).
+7. Persist `(flow_id, revision, deployed_at_ns)` in `flow_deployments` so engine restarts restore the deployed revision (un-deployed draft revisions are not promoted; only `UndeployFlow` or flow deletion removes the row).
+8. State → `STARTED` when `initial_state` is `started` (default) or `STOPPED` when `initial_state` is `stopped` (undeployed flows remain hidden from Viewer via `GET /flows?deployed=true`).
 
 ### 3.3 Graceful stop / drain
 
@@ -416,9 +417,9 @@ The waiter completes with an `Outcome{Code, Text, Response}`:
 
 ## 10. Statistics and completion
 
-### 10.1 Counters (persisted in `flow_stats`, updated in the same units as the transitions)
+### 10.1 Counters (maintained strictly in memory, updated after committed transitions)
 
-`received` (T1), `filtered` (source or destination rows → FILTERED), `sent` (rows → SENT), `errored` (rows → ERROR; decremented on operator retry), `queued` (gauge, rows in `QUEUED`). Counters are per **connector row** for `filtered/sent/errored` and per message for `received`; per-connector breakdown in `connector_stats`. A maintenance job (`joy-connect check stats`) recomputes counters from the live store + catalog and reports drift (tests require zero drift).
+`received` (T1), `filtered` (source or destination rows → FILTERED), `transformed`, `sent` (rows → SENT), `errored` (rows → ERROR), `queued` (gauge, rows in `QUEUED`, clamped to `>= 0`). Both **live** counters (`stats`, reset on every deploy) and **lifetime** counters (`lifetime_stats`, preserved across deploys and engine restarts), plus a rolling **60-second** per-second throughput ring buffer (`history`), live strictly in memory inside `livestore.Store` (protected by `RWMutex`) and are never read from SQLite or Parquet when serving `GET /flows/status`, `GET /flows/{id}/status`, or `flow.status` SSE events. Lifetime counters are seeded once from `flow_stats` on startup and flushed asynchronously on the 10s housekeeping ticker and on flow stop/undeploy/shutdown. `flow.status` SSE events omit `history` to keep frames compact while delivering both live and lifetime counters. Per-node health is read in memory from active listeners/senders. `mllp.Sender.Health()` reads a dedicated `healthMu`-protected snapshot updated on connection/outcome transitions so status polling and `flow.status` SSE publishing never block on in-flight `Send()` network I/O (preventing circular deadlocks in loopback MLLP flows).
 
 ### 10.2 Message completion
 
@@ -455,9 +456,11 @@ The writer takes units from per-flow FIFO queues round-robin (weighted by `flow.
 
 ---
 
-## 12. Startup recovery (per flow, during deploy, before the source starts)
+## 12. Startup recovery (engine restart + per flow, before sources start)
 
-Executed in a single pass over `live_*` tables for the flow, ascending `message_id`:
+On engine startup (`RestoreDeployedFlows`), every row in `flow_deployments` is reloaded at its persisted `revision` (preserving `deployed_at_ns`; `Shutdown` does **not** undeploy flows). Flows are compiled first (isolating per-flow errors so one broken flow never blocks others; `UndeployFlow` can still remove a failed persisted deployment). Non-poller flows are started before poller flows so local listeners bind first: flows with effective `initial_state = started` (the default) auto-start to `STARTED`, while `initial_state = stopped` flows remain deployed in `STOPPED` state.
+
+Per flow during deploy, executed in a single pass over `live_*` tables for the flow, ascending `message_id`:
 
 | Found | Action |
 |---|---|
@@ -486,7 +489,7 @@ Per-flow log ring buffer (SPEC §13) receives structured events: state changes, 
 
 `flow.source`: `queue_capacity` (1000), `queue_bytes` (256 MiB), `processing_threads` (1), `ack_policy`, `ack_timeout` (30 s), `ack_on_queued` (AA), `response_from`, `processing_retry`.
 `flow.destination[*]`: §7.1.
-`engine`: `max_inflight_bytes`, `stop_grace` 30 s, `processing_grace` 30 s, `send_grace` 30 s, `operation_timeout` 60 s, `auto_restart` true, `db_retry`, `unit_slow_ms` 200, `lease_reaper_interval` 10 s, `error_hold` 168 h (shared with msglog).
+`engine`: `max_inflight_bytes`, `stop_grace` 30 s, `processing_grace` 30 s, `send_grace` 30 s, `operation_timeout` 60 s, `auto_restart` true, `db_retry`, `unit_slow_ms` 200, `lease_reaper_interval` 10 s, `error_hold` 0 s default (optional hold window; paused ordering keys always stay in SQLite until resolved/retried).
 
 ---
 

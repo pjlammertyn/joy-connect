@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -86,6 +87,7 @@ type SSEHub struct {
 	heartbeat time.Duration
 
 	mu             sync.Mutex
+	logger         *slog.Logger
 	clusterPub     func(topic, eventType, flowID, payloadJSON string)
 	clusterPubMeta func(ev SSEEvent, payloadJSON string)
 	validatorFn    func(sessionHash, tokenID, principalID string) bool
@@ -271,6 +273,20 @@ func (h *SSEHub) publishInternal(ev SSEEvent) (uint64, string, func(topic, event
 	return ev.ID, string(dataBytes), pub, pubMeta
 }
 
+// SetLogger configures structured connect/disconnect logging for SSE streams.
+func (h *SSEHub) SetLogger(l *slog.Logger) {
+	h.mu.Lock()
+	h.logger = l
+	h.mu.Unlock()
+}
+
+func (h *SSEHub) getLogger() *slog.Logger {
+	h.mu.Lock()
+	l := h.logger
+	h.mu.Unlock()
+	return l
+}
+
 // ServeHTTP streams SSE events to principal filtered by topics and Last-Event-ID resume.
 func (h *SSEHub) ServeHTTP(w http.ResponseWriter, r *http.Request, principal authz.Principal, topics []string) error {
 	flusher, ok := w.(http.Flusher)
@@ -305,7 +321,29 @@ func (h *SSEHub) ServeHTTP(w http.ResponseWriter, r *http.Request, principal aut
 	if err != nil {
 		return err
 	}
-	defer h.unsubscribe(sub)
+	start := time.Now()
+	disconnectReason := "client_closed"
+	if log := h.getLogger(); log != nil {
+		log.InfoContext(r.Context(), "sse client connected",
+			"principal", principal.Name,
+			"principal_id", principal.ID,
+			"topics", strings.Join(topics, ","),
+			"last_event_id", lastID,
+			"active_connections", h.ActiveConnections(),
+		)
+	}
+	defer func() {
+		h.unsubscribe(sub)
+		if log := h.getLogger(); log != nil {
+			log.InfoContext(r.Context(), "sse client disconnected",
+				"principal", principal.Name,
+				"principal_id", principal.ID,
+				"reason", disconnectReason,
+				"duration_ms", float64(time.Since(start).Microseconds())/1000.0,
+				"active_connections", h.ActiveConnections(),
+			)
+		}
+	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -329,8 +367,10 @@ func (h *SSEHub) ServeHTTP(w http.ResponseWriter, r *http.Request, principal aut
 	for {
 		select {
 		case <-ctx.Done():
+			disconnectReason = "client_closed"
 			return nil
 		case <-sub.dropCh:
+			disconnectReason = "session_dropped"
 			return nil
 		case item := <-sub.ch:
 			writeSSEFrame(w, item)
@@ -340,6 +380,7 @@ func (h *SSEHub) ServeHTTP(w http.ResponseWriter, r *http.Request, principal aut
 			valFn := h.validatorFn
 			h.mu.Unlock()
 			if valFn != nil && !valFn(sub.sessionHash, sub.tokenID, sub.principalID) {
+				disconnectReason = "session_invalid"
 				return nil
 			}
 			_, _ = fmt.Fprint(w, ":\n\n")

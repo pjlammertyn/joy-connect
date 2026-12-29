@@ -7,6 +7,8 @@
 package msglog
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -110,6 +112,70 @@ type Value struct {
 	S    string    `json:"s,omitempty"`
 	I    int64     `json:"i,omitempty"` // Int, Timestamp (ns since UTC epoch), Bool (0/1)
 	F    float64   `json:"f,omitempty"`
+}
+
+// UnmarshalJSON accepts either the structured {type,null,s,i,f} object form or
+// scalar JSON literals (string, integer, float, boolean, null).
+func (v *Value) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("msglog.Value: empty JSON input")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		*v = Value{Null: true}
+		return nil
+	}
+	switch trimmed[0] {
+	case '{':
+		type valueAlias Value
+		var a valueAlias
+		if err := json.Unmarshal(trimmed, &a); err != nil {
+			return err
+		}
+		if a.Type == "" && !a.Null {
+			switch {
+			case a.I != 0:
+				a.Type = FieldInt
+			case a.F != 0:
+				a.Type = FieldDouble
+			default:
+				a.Type = FieldString
+			}
+		}
+		*v = Value(a)
+		return nil
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*v = Value{Type: FieldString, S: s}
+		return nil
+	case 't', 'f':
+		var b bool
+		if err := json.Unmarshal(trimmed, &b); err != nil {
+			return err
+		}
+		var iv int64
+		if b {
+			iv = 1
+		}
+		*v = Value{Type: FieldBool, I: iv}
+		return nil
+	default:
+		if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+			raw := string(trimmed)
+			if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				*v = Value{Type: FieldInt, I: i}
+				return nil
+			}
+			if f, err := strconv.ParseFloat(raw, 64); err == nil {
+				*v = Value{Type: FieldDouble, F: f}
+				return nil
+			}
+		}
+		return fmt.Errorf("msglog.Value: cannot unmarshal %s", string(trimmed))
+	}
 }
 
 // FieldDef defines one dynamic metadata field in a flow schema.

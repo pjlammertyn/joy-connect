@@ -219,6 +219,9 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
       if (url.endsWith("/alerts/events") && method === "GET") {
         return jsonResp(200, { items: [{ id: "e1", rule_id: "r1", rule_name: "err", severity: "warning", message: "hi", value: 6, status: "open", fired_at_ns: 1 }] });
       }
+      if (url.endsWith("/api/v1/flows/status") && method === "GET") {
+        return jsonResp(200, { items: [{ flow_id: "f1", name: "ADT In", revision: 1, state: "STARTED", stats: { flow_id: "f1", received: 10, filtered: 0, transformed: 10, queued: 0, sent: 10, errored: 0, updated_at_ns: 1 } }] });
+      }
       if (url.endsWith("/alerts/events/e1/ack")) {
         return jsonResp(200, { id: "e1", rule_id: "r1", rule_name: "err", severity: "warning", message: "hi", value: 6, status: "acked", fired_at_ns: 1 });
       }
@@ -282,6 +285,7 @@ test("ApiClient supports M3-M5 search, storage, secrets, approvals, alerts and E
   await client.listAlertRules();
   await client.deleteAlertRule("r1");
   expect((await client.listAlertEvents()).items?.[0]?.status).toBe("open");
+  expect((await client.listFlowStatuses()).items?.[0]?.flow_id).toBe("f1");
   expect((await client.ackAlertEvent("e1")).status).toBe("acked");
   expect((await client.listConnections()).items?.[0]?.name).toBe("hisdb");
   await client.deleteLibraryVersion("acme.helpers", "1.0.0");

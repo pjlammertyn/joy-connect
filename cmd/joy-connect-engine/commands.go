@@ -84,6 +84,13 @@ func runServe(args []string, stdout, stderr io.Writer, opts runOptions) int {
 		fmt.Fprintf(stderr, "logger init failed: %v\n", err)
 		return 1
 	}
+	logger = logger.With("component", "engine", "server_id", cfg.Server.ID)
+	logger.Info("starting joy-connect-engine",
+		"version", version.Version,
+		"log_level", cfg.Logging.Level,
+		"log_format", cfg.Logging.Format,
+		"data_dir", cfg.Storage.DataDir,
+	)
 
 	cpDB, audStore, azStore, idg, err := openControlStores(cfg, opts)
 	if err != nil {
@@ -174,6 +181,12 @@ func runServe(args []string, stdout, stderr io.Writer, opts runOptions) int {
 		fmt.Fprintf(stderr, "init alerts store: %v\n", err)
 		return 1
 	}
+	logger.Info("control plane initialized",
+		"db_backend", cpDB.Dialect(),
+		"roles", len(roles),
+		"ldap_enabled", cfg.Auth.LDAP.Enabled,
+		"oidc_enabled", cfg.Auth.OIDC.Enabled,
+	)
 
 	handler, cleanupRuntime, err := buildServeHTTPHandler(cfg, opts, stderr, cpDB, audStore, azStore, eval, secStore, authSvc, ring, oidcProv, approvals, alerts, idg, logger)
 	if err != nil {
@@ -199,15 +212,18 @@ func runServe(args []string, stdout, stderr io.Writer, opts runOptions) int {
 	})
 
 	fmt.Fprintf(stdout, "joy-connect-engine listening on %s\n", cfg.Server.HTTP.Listen)
+	logger.Info("engine http server listening", "listen", cfg.Server.HTTP.Listen, "tls", srv.UseTLS())
 	if opts.listener != nil {
 		err = srv.Serve(sigCtx, opts.listener)
 	} else {
 		err = srv.ListenAndServe(sigCtx)
 	}
 	if err != nil {
+		logger.Error("engine http server exited with error", "err", err)
 		fmt.Fprintf(stderr, "server error: %v\n", err)
 		return 1
 	}
+	logger.Info("joy-connect-engine stopped")
 	return 0
 }
 
@@ -253,6 +269,7 @@ func buildServeHTTPHandler(
 		return nil, cleanup, fmt.Errorf("init opentelemetry provider: %w", err)
 	}
 	sseHub := api.NewSSEHub(cfg.API.SSE, eval, opts.clock, 15*time.Second)
+	sseHub.SetLogger(logger)
 	sseHub.SetValidator(func(sessionHash, tokenID, principalID string) bool {
 		if principalID == "" {
 			return false
@@ -493,16 +510,30 @@ func buildServeHTTPHandler(
 		MaxScriptMemoryMB: cfg.Engine.MaxScriptMemoryMB,
 		Registry:          mreg,
 		Telemetry:         otelProv,
+		Logger:            logger,
 		SSEPublish: func(event string, payload any) {
 			topic := "runtime"
-			if event == "flow.status" {
+			reqPerm := authz.PermFlowRead
+			resKind := authz.ResourceFlow
+			switch event {
+			case "flow.status":
 				topic = "flow.status"
+			case "message.processed":
+				topic = "messages"
+				reqPerm = authz.PermMessageReadMeta
+				resKind = authz.ResourceMessage
 			}
 			var flowID string
 			switch v := payload.(type) {
 			case engine.FlowRuntimeStatus:
 				flowID = v.FlowID
 			case *engine.FlowRuntimeStatus:
+				if v != nil {
+					flowID = v.FlowID
+				}
+			case engine.MessageProcessedEvent:
+				flowID = v.FlowID
+			case *engine.MessageProcessedEvent:
 				if v != nil {
 					flowID = v.FlowID
 				}
@@ -515,8 +546,8 @@ func buildServeHTTPHandler(
 				Topic:        topic,
 				EventType:    event,
 				FlowID:       flowID,
-				RequiredPerm: authz.PermFlowRead,
-				ResourceKind: authz.ResourceFlow,
+				RequiredPerm: reqPerm,
+				ResourceKind: resKind,
 				Data:         payload,
 			})
 		},
@@ -529,6 +560,7 @@ func buildServeHTTPHandler(
 		return nil, cleanup, fmt.Errorf("init flow engine: %w", err)
 	}
 	cleanup = func() {
+		logger.Info("shutting down engine runtime")
 		_ = mgr.Shutdown(context.Background())
 		stopCluster()
 		sseHub.Close()
@@ -551,11 +583,30 @@ func buildServeHTTPHandler(
 		return nil, func() {}, fmt.Errorf("init msglog compactor: %w", err)
 	}
 	compactor.SetBlobStore(blStore)
+	if removedTmp := msglog.CleanupTempFiles(cat.DataDir()); removedTmp > 0 {
+		logger.Info("removed orphaned parquet temp files on startup", "count", removedTmp)
+	}
 	searcher, err := search.NewSearcher(cpDB, cat, codec, ring)
 	if err != nil {
 		cleanup()
 		return nil, func() {}, fmt.Errorf("init msglog searcher: %w", err)
 	}
+	mgr.SetArchiveLoader(searcher)
+
+	// Background Parquet flusher & compactor loop (msglog.md §4).
+	flushEvery := cfg.Storage.MessageLog.FlushInterval.Std()
+	if flushEvery <= 0 {
+		flushEvery = 10 * time.Second
+	} else if flushEvery < time.Second {
+		flushEvery = time.Second
+	}
+	errHold := cfg.Storage.ErrorHold.Std()
+	compactionEnabled := cfg.Storage.MessageLog.Compaction.Enabled
+	compactTargetBytes := int64(cfg.Storage.MessageLog.Compaction.TargetBytes)
+	if compactTargetBytes <= 0 {
+		compactTargetBytes = 64 << 20
+	}
+	go runBackgroundMsglogLoop(bgCtx, cpDB, flowStore, cat, flusher, compactor, cfg.Server.ID, flushEvery, errHold, compactionEnabled, compactTargetBytes, ring, logger)
 
 	reg := api.NewRegistry()
 	readyFn := func(ctx context.Context) error { return cpDB.Reader().PingContext(ctx) }
@@ -589,7 +640,7 @@ func buildServeHTTPHandler(
 		}},
 		{"runtime", func() error {
 			return api.RegisterRuntimeRoutes(reg, api.RuntimeRouteDeps{
-				Flows: flowStore, Live: liveStore, Engine: mgr, Authz: eval, Audit: audStore, SSE: sseHub, MaxBodySize: int64(cfg.API.MaxBody),
+				Flows: flowStore, Live: liveStore, Searcher: searcher, Engine: mgr, Authz: eval, Audit: audStore, SSE: sseHub, MaxBodySize: int64(cfg.API.MaxBody),
 				TrustedProxies: cfg.Server.HTTP.TrustedProxies,
 			})
 		}},
@@ -621,6 +672,7 @@ func buildServeHTTPHandler(
 			return nil, func() {}, fmt.Errorf("register %s routes: %w", st.name, err)
 		}
 	}
+	logger.Info("api routes registered", "groups", len(routeSteps))
 
 	handler, err := api.BuildHandler(reg, api.Dependencies{
 		Auth: authSvc, Authz: eval, Audit: audStore, Approvals: approvals, Idempotency: idem, Logger: logger, Metrics: mreg, Telemetry: otelProv,
@@ -631,7 +683,165 @@ func buildServeHTTPHandler(
 		cleanup()
 		return nil, func() {}, fmt.Errorf("build http handler: %w", err)
 	}
+	restoreRep, restoreErr := mgr.RestoreDeployedFlows(opts.ctx)
+	if restoreErr != nil {
+		logger.Error("restore deployed flows failed", "err", restoreErr)
+	} else {
+		for fid, msg := range restoreRep.Errors {
+			logger.Error("restore deployed flow failed", "flow_id", fid, "err", msg)
+		}
+		if len(restoreRep.Restored) > 0 || len(restoreRep.Errors) > 0 {
+			logger.Info("restored deployed flows on startup",
+				"restored", len(restoreRep.Restored),
+				"started", len(restoreRep.Started),
+				"errors", len(restoreRep.Errors),
+			)
+		}
+	}
 	return handler, cleanup, nil
+}
+
+func runBackgroundMsglogLoop(
+	ctx context.Context,
+	cpDB *sqlite.Store,
+	flowStore *flows.Store,
+	cat *msglog.Catalog,
+	flusher *msglog.Flusher,
+	compactor *msglog.Compactor,
+	serverID string,
+	flushEvery time.Duration,
+	errorHold time.Duration,
+	compactionEnabled bool,
+	compactTargetBytes int64,
+	ring *secrets.KeyRing,
+	logger *slog.Logger,
+) {
+	const (
+		flushBatchSize    = 5000
+		flushMinMessages  = 1000
+		flushMaxAge       = 2 * time.Minute
+		maxBatchesPerFlow = 4
+		compactMinFiles   = 6
+		compactInterval   = 1 * time.Minute
+	)
+	var lastCompact time.Time
+
+	runPass := func() {
+		passCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		allFlows, err := flowStore.List(passCtx, flows.ListFilter{}, authz.AllFlowsScope())
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Warn("background parquet flush failed to list flows", "err", err)
+			}
+			return
+		}
+		doCompact := compactionEnabled && time.Since(lastCompact) >= compactInterval
+		if doCompact {
+			lastCompact = time.Now()
+		}
+		var flushedAny, compactedAny bool
+		for _, fl := range allFlows {
+			if passCtx.Err() != nil {
+				return
+			}
+			opts := msglog.FlushOptionsFromFlow(fl, serverID, errorHold, ring, flushBatchSize)
+			opts.MinMessages = flushMinMessages
+			opts.MaxAge = flushMaxAge
+			totalMsgs := 0
+			totalRows := 0
+			lastFile := ""
+			for batch := 0; batch < maxBatchesPerFlow; batch++ {
+				if passCtx.Err() != nil {
+					return
+				}
+				res, fErr := flusher.FlushFlow(passCtx, fl.ID, opts)
+				if fErr != nil {
+					if ctx.Err() == nil {
+						logger.Warn("background parquet flush failed", "flow_id", fl.ID, "err", fErr)
+					}
+					break
+				}
+				totalMsgs += res.MessagesFlushed
+				totalRows += res.RowsWritten
+				if res.File != nil {
+					lastFile = res.File.Path
+				}
+				if res.MessagesFlushed < flushBatchSize {
+					break
+				}
+			}
+			if totalMsgs > 0 {
+				flushedAny = true
+				logger.Info("flushed messages to parquet",
+					"flow_id", fl.ID,
+					"messages", totalMsgs,
+					"rows", totalRows,
+					"file", lastFile,
+				)
+			}
+			if doCompact && compactor != nil {
+				cres, cErr := compactor.CompactFlow(passCtx, fl.ID, msglog.CompactOptions{
+					TargetBytes:     compactTargetBytes,
+					Tiered:          true,
+					MinTierFiles:    compactMinFiles,
+					EncryptContent:  opts.EncryptContent,
+					EncryptMetadata: opts.EncryptMetadata,
+					KeyRing:         ring,
+					TrigramStages:   opts.TrigramStages,
+				})
+				if cErr != nil {
+					if ctx.Err() == nil {
+						logger.Warn("background parquet compaction failed", "flow_id", fl.ID, "err", cErr)
+					}
+				} else if cres.CompactedFiles > 0 {
+					compactedAny = true
+					logger.Info("compacted parquet files",
+						"flow_id", fl.ID,
+						"compacted_files", cres.CompactedFiles,
+						"output_files", cres.OutputFiles,
+						"rows_kept", cres.RowsKept,
+						"rows_purged", cres.RowsPurged,
+					)
+				}
+			}
+		}
+		if doCompact {
+			if pruned, pErr := cat.PruneObsoleteFiles(passCtx, 10*time.Minute); pErr != nil {
+				if ctx.Err() == nil {
+					logger.Warn("background obsolete parquet catalog prune failed", "err", pErr)
+				}
+			} else if pruned > 0 {
+				logger.Info("pruned obsolete parquet catalog rows", "count", pruned)
+			}
+		}
+		if (flushedAny || compactedAny || doCompact) && cpDB != nil {
+			if rErr := cpDB.ReclaimSpace(passCtx, 1000); rErr != nil && ctx.Err() == nil {
+				logger.Warn("background sqlite space reclamation failed", "err", rErr)
+			}
+		}
+	}
+
+	// Drain any existing live backlog promptly after startup, then follow flush_interval.
+	startupTimer := time.NewTimer(2 * time.Second)
+	defer startupTimer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-startupTimer.C:
+		runPass()
+	}
+
+	ticker := time.NewTicker(flushEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runPass()
+		}
+	}
 }
 
 func runMigrate(args []string, stdout, stderr io.Writer, opts runOptions) int {

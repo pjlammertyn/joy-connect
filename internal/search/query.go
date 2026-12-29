@@ -32,6 +32,54 @@ const (
 	OpNotNull  Op = "not_null"
 )
 
+// PredLogic selects how multiple metadata predicates are combined.
+type PredLogic string
+
+const (
+	PredLogicAnd PredLogic = "and"
+	PredLogicOr  PredLogic = "or"
+)
+
+func normalizeOp(op Op) (Op, bool) {
+	switch Op(strings.ToLower(strings.TrimSpace(string(op)))) {
+	case OpEq:
+		return OpEq, true
+	case OpIn:
+		return OpIn, true
+	case OpLt:
+		return OpLt, true
+	case OpLe, "lte":
+		return OpLe, true
+	case OpGt:
+		return OpGt, true
+	case OpGe, "gte":
+		return OpGe, true
+	case OpBetween:
+		return OpBetween, true
+	case OpPrefix:
+		return OpPrefix, true
+	case OpContains:
+		return OpContains, true
+	case OpIsNull:
+		return OpIsNull, true
+	case OpNotNull, "exists":
+		return OpNotNull, true
+	default:
+		return "", false
+	}
+}
+
+func normalizePredLogic(l PredLogic) (PredLogic, error) {
+	switch PredLogic(strings.ToLower(strings.TrimSpace(string(l)))) {
+	case "", PredLogicAnd:
+		return PredLogicAnd, nil
+	case PredLogicOr:
+		return PredLogicOr, nil
+	default:
+		return "", errs.New(errs.KindValidation, "invalid_pred_logic", "pred_logic must be 'and' or 'or'")
+	}
+}
+
 // Dir selects result ordering across (TsNs, MessageID, NodeSeq).
 type Dir string
 
@@ -42,9 +90,10 @@ const (
 
 // Pred defines a single typed metadata filter predicate.
 type Pred struct {
-	Field  string         `json:"field"`
-	Op     Op             `json:"op"`
-	Values []msglog.Value `json:"values,omitempty"`
+	Field      string         `json:"field"`
+	Op         Op             `json:"op"`
+	Values     []msglog.Value `json:"values,omitempty"`
+	IgnoreCase bool           `json:"ignore_case,omitempty"`
 }
 
 // PayloadPred filters rows by byte-substring match on a stored payload stage column.
@@ -63,19 +112,31 @@ type Budget struct {
 
 // Query specifies a unified live + Parquet search request.
 type Query struct {
-	FlowID      string       `json:"flow_id"`
-	From        int64        `json:"from_ns,omitempty"` // inclusive
-	To          int64        `json:"to_ns,omitempty"`   // exclusive (0 = unbounded)
-	Status      []string     `json:"status,omitempty"`
-	Connector   []string     `json:"connector,omitempty"`
-	MessageType []string     `json:"message_type,omitempty"`
-	Preds       []Pred       `json:"preds,omitempty"`
-	Payload     *PayloadPred `json:"payload,omitempty"`
-	Direction   Dir          `json:"direction,omitempty"`
-	Limit       int          `json:"limit,omitempty"`
-	Cursor      string       `json:"cursor,omitempty"`
-	Project     []string     `json:"project,omitempty"`
-	Budget      Budget       `json:"budget,omitempty"`
+	FlowID               string        `json:"flow_id"`
+	From                 int64         `json:"from_ns,omitempty"` // inclusive
+	To                   int64         `json:"to_ns,omitempty"`   // exclusive (0 = unbounded)
+	Status               []string      `json:"status,omitempty"`
+	Connector            []string      `json:"connector,omitempty"`
+	MessageType          []string      `json:"message_type,omitempty"`
+	MinMessageID         *int64        `json:"min_message_id,omitempty"`
+	MaxMessageID         *int64        `json:"max_message_id,omitempty"`
+	MinOriginalMessageID *int64        `json:"min_original_message_id,omitempty"`
+	MaxOriginalMessageID *int64        `json:"max_original_message_id,omitempty"`
+	MinSendAttempts      *int32        `json:"min_send_attempts,omitempty"`
+	MaxSendAttempts      *int32        `json:"max_send_attempts,omitempty"`
+	HasError             bool          `json:"has_error,omitempty"`
+	HasAttachment        bool          `json:"has_attachment,omitempty"`
+	Preds                []Pred        `json:"preds,omitempty"`
+	PredLogic            PredLogic     `json:"pred_logic,omitempty"`
+	Payload              *PayloadPred  `json:"payload,omitempty"`
+	Payloads             []PayloadPred `json:"payloads,omitempty"`
+	Direction            Dir           `json:"direction,omitempty"`
+	Limit                int           `json:"limit,omitempty"`
+	Cursor               string        `json:"cursor,omitempty"`
+	GroupByMessage       bool          `json:"group_by_message,omitempty"`
+	SkipCount            bool          `json:"skip_count,omitempty"`
+	Project              []string      `json:"project,omitempty"`
+	Budget               Budget        `json:"budget,omitempty"`
 }
 
 // Hit represents one matched row (live or archived).
@@ -91,6 +152,10 @@ type Hit struct {
 	CompletedTsNs     int64                   `json:"completed_ts_ns"`
 	Status            string                  `json:"status"`
 	MessageType       string                  `json:"message_type,omitempty"`
+	SendAttempts      int32                   `json:"send_attempts,omitempty"`
+	ErrorText         string                  `json:"error_text,omitempty"`
+	AckCode           string                  `json:"ack_code,omitempty"`
+	HasAttachment     bool                    `json:"has_attachment,omitempty"`
 	Source            string                  `json:"source"` // "live" | "archive"
 	Meta              map[string]msglog.Value `json:"metadata,omitempty"`
 	Payloads          map[string]string       `json:"payloads,omitempty"`
@@ -117,10 +182,12 @@ type Stats struct {
 
 // Result holds matched rows, pagination cursor, budget truncation status, and pruning stats.
 type Result struct {
-	Rows       []Hit  `json:"rows"`
-	NextCursor string `json:"next_cursor,omitempty"`
-	Truncated  bool   `json:"truncated,omitempty"`
-	Stats      Stats  `json:"stats"`
+	Rows          []Hit    `json:"rows"`
+	NextCursor    string   `json:"next_cursor,omitempty"`
+	TotalMessages int      `json:"total_messages,omitempty"`
+	Truncated     bool     `json:"truncated,omitempty"`
+	MetadataKeys  []string `json:"metadata_keys,omitempty"`
+	Stats         Stats    `json:"stats"`
 }
 
 type cursorPos struct {

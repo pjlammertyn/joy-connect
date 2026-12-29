@@ -79,6 +79,12 @@ type Store struct {
 
 	seqMu sync.Mutex
 	seqs  map[string]*idBlock
+
+	statsMu       sync.RWMutex
+	stats         map[string]FlowStats
+	lifetimeStats map[string]FlowStats
+	dirtyLifetime map[string]bool
+	history       map[string][]StatsBucket
 }
 
 // SetEncryption configures optional AES-256-GCM encryption at rest for live_content.payload
@@ -152,7 +158,9 @@ func (s *Store) sealLiveBytes(table, flowID string, msgID int64, nodeID, kind st
 	return out, nil
 }
 
-func (s *Store) openLiveBytes(table, flowID string, msgID int64, nodeID, kind string, data []byte) ([]byte, error) {
+// OpenLiveBytes decrypts an AES-256-GCM encrypted livestore blob using kr and AAD bound to
+// (table, flowID, msgID, nodeID, kind). Legacy unencrypted rows pass through unchanged.
+func OpenLiveBytes(kr *secrets.KeyRing, table, flowID string, msgID int64, nodeID, kind string, data []byte) ([]byte, error) {
 	if len(data) < len(liveEncMagic) || string(data[:len(liveEncMagic)]) != liveEncMagic {
 		return data, nil // legacy unencrypted row
 	}
@@ -160,7 +168,6 @@ func (s *Store) openLiveBytes(table, flowID string, msgID int64, nodeID, kind st
 	if len(data) < hdrLen+16 {
 		return nil, errs.New(errs.KindValidation, "invalid_livestore_ciphertext", "corrupt encrypted livestore payload")
 	}
-	kr, _ := s.encryptionState()
 	if kr == nil {
 		return nil, errs.New(errs.KindForbidden, "livestore_key_unavailable", "keyring is required to decrypt livestore payload")
 	}
@@ -194,6 +201,28 @@ func (s *Store) openLiveBytes(table, flowID string, msgID int64, nodeID, kind st
 	return plain, nil
 }
 
+// OpenLiveMapJSON decrypts an encrypted live_maps.data_json value using kr.
+// Legacy unencrypted JSON text passes through unchanged.
+func OpenLiveMapJSON(kr *secrets.KeyRing, flowID string, msgID int64, nodeID, mapKind, stored string) (string, error) {
+	if !strings.HasPrefix(stored, liveEncTextPrefix) {
+		return stored, nil // legacy unencrypted row
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, liveEncTextPrefix))
+	if err != nil {
+		return "", errs.Wrap(errs.KindValidation, "invalid_livestore_map_ciphertext", "decode encrypted livestore map", err)
+	}
+	plain, err := OpenLiveBytes(kr, "live_maps", flowID, msgID, nodeID, mapKind, raw)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+func (s *Store) openLiveBytes(table, flowID string, msgID int64, nodeID, kind string, data []byte) ([]byte, error) {
+	kr, _ := s.encryptionState()
+	return OpenLiveBytes(kr, table, flowID, msgID, nodeID, kind, data)
+}
+
 func (s *Store) sealLiveMapJSON(flowID string, msgID int64, nodeID, mapKind string, plainJSON []byte) (string, error) {
 	_, enc := s.encryptionState()
 	if !enc {
@@ -207,18 +236,8 @@ func (s *Store) sealLiveMapJSON(flowID string, msgID int64, nodeID, mapKind stri
 }
 
 func (s *Store) openLiveMapJSON(flowID string, msgID int64, nodeID, mapKind, stored string) (string, error) {
-	if !strings.HasPrefix(stored, liveEncTextPrefix) {
-		return stored, nil // legacy unencrypted row
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, liveEncTextPrefix))
-	if err != nil {
-		return "", errs.Wrap(errs.KindValidation, "invalid_livestore_map_ciphertext", "decode encrypted livestore map", err)
-	}
-	plain, err := s.openLiveBytes("live_maps", flowID, msgID, nodeID, mapKind, raw)
-	if err != nil {
-		return "", err
-	}
-	return string(plain), nil
+	kr, _ := s.encryptionState()
+	return OpenLiveMapJSON(kr, flowID, msgID, nodeID, mapKind, stored)
 }
 
 type idBlock struct {
@@ -239,12 +258,18 @@ func New(db *sqlite.Store, clk clock.Clock, idg *ids.Generator) (*Store, error) 
 	if idg == nil {
 		idg = ids.NewGenerator(clk, nil)
 	}
-	return &Store{
-		db:   db,
-		clk:  clk,
-		idg:  idg,
-		seqs: make(map[string]*idBlock),
-	}, nil
+	s := &Store{
+		db:            db,
+		clk:           clk,
+		idg:           idg,
+		seqs:          make(map[string]*idBlock),
+		stats:         make(map[string]FlowStats),
+		lifetimeStats: make(map[string]FlowStats),
+		dirtyLifetime: make(map[string]bool),
+		history:       make(map[string][]StatsBucket),
+	}
+	s.loadLifetimeStats(context.Background())
+	return s, nil
 }
 
 // NextMessageID allocates the next strictly increasing int64 message_id for flowID.
@@ -364,16 +389,13 @@ func (s *Store) RecordReceiptT1(ctx context.Context, in ReceiptInput) error {
 					return err
 				}
 			}
-			_, err := tx.ExecContext(ctx, `
-				INSERT INTO flow_stats(flow_id, received, updated_at_ns) VALUES(?, 1, ?)
-				ON CONFLICT(flow_id) DO UPDATE SET received = received + 1, updated_at_ns = excluded.updated_at_ns`,
-				in.FlowID, nowNs)
-			return err
+			return nil
 		},
 	})
 	if err != nil {
 		return errs.Wrap(errs.KindInternal, "record_t1_failed", "record message receipt T1", err)
 	}
+	s.addFlowStats(in.FlowID, 1, 0, 0, 0, 0, 0, nowNs)
 	return nil
 }
 
@@ -419,10 +441,12 @@ func (s *Store) CommitFanoutT2(ctx context.Context, in FanoutInput) error {
 		}
 	}
 
+	var deltaFiltered, deltaTransformed, deltaQueued, deltaErrored int64
 	err := s.db.Submit(ctx, sqlite.Unit{
 		Flow: in.FlowID,
 		Prio: sqlite.PrioNormal,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			deltaFiltered, deltaTransformed, deltaQueued, deltaErrored = 0, 0, 0, 0
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE live_messages SET message_type=CASE WHEN ? != '' THEN ? ELSE message_type END, status=?, error_summary=?, processed=1
 				WHERE flow_id=? AND message_id=?`,
@@ -442,7 +466,6 @@ func (s *Store) CommitFanoutT2(ctx context.Context, in FanoutInput) error {
 				return err
 			}
 
-			var deltaFiltered, deltaTransformed, deltaQueued, deltaErrored int
 			switch in.Source.Status {
 			case StatusFiltered:
 				deltaFiltered++
@@ -490,22 +513,13 @@ func (s *Store) CommitFanoutT2(ctx context.Context, in FanoutInput) error {
 				}
 			}
 
-			_, err := tx.ExecContext(ctx, `
-				INSERT INTO flow_stats(flow_id, filtered, transformed, queued, errored, updated_at_ns)
-				VALUES(?, ?, ?, ?, ?, ?)
-				ON CONFLICT(flow_id) DO UPDATE SET
-				  filtered = filtered + excluded.filtered,
-				  transformed = transformed + excluded.transformed,
-				  queued = queued + excluded.queued,
-				  errored = errored + excluded.errored,
-				  updated_at_ns = excluded.updated_at_ns`,
-				in.FlowID, deltaFiltered, deltaTransformed, deltaQueued, deltaErrored, nowNs)
-			return err
+			return nil
 		},
 	})
 	if err != nil {
 		return errs.Wrap(errs.KindInternal, "commit_t2_failed", "commit fanout T2", err)
 	}
+	s.addFlowStats(in.FlowID, 0, deltaFiltered, deltaTransformed, deltaQueued, 0, deltaErrored, nowNs)
 	return nil
 }
 
@@ -778,11 +792,14 @@ type OutcomeInput struct {
 func (s *Store) RecordOutcome(ctx context.Context, in OutcomeInput) (bool, error) {
 	nowNs := s.clk.Now().UnixNano()
 	var applied bool
+	var dSent, dErr, dQueued int64
 
 	err := s.db.Submit(ctx, sqlite.Unit{
 		Flow: in.FlowID,
 		Prio: sqlite.PrioNormal,
 		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			applied = false
+			dSent, dErr, dQueued = 0, 0, 0
 			var qState, leaseTok sql.NullString
 			var nextAtt sql.NullInt64
 			if in.Status == StatusQueued {
@@ -839,7 +856,6 @@ func (s *Store) RecordOutcome(ctx context.Context, in OutcomeInput) (bool, error
 				return err
 			}
 
-			var dSent, dErr, dQueued int
 			switch in.Status {
 			case StatusSent:
 				dSent = 1
@@ -848,19 +864,14 @@ func (s *Store) RecordOutcome(ctx context.Context, in OutcomeInput) (bool, error
 				dErr = 1
 				dQueued = -1
 			}
-			if dSent != 0 || dErr != 0 {
-				_, err = tx.ExecContext(ctx, `
-					UPDATE flow_stats
-					SET sent = sent + ?, errored = errored + ?, queued = MAX(0, queued + ?), updated_at_ns=?
-					WHERE flow_id=?`,
-					dSent, dErr, dQueued, nowNs, in.FlowID)
-				return err
-			}
 			return nil
 		},
 	})
 	if err != nil {
 		return false, errs.Wrap(errs.KindInternal, "record_outcome_failed", "record output delivery outcome", err)
+	}
+	if applied && (dSent != 0 || dErr != 0) {
+		s.addFlowStats(in.FlowID, 0, 0, 0, dQueued, dSent, dErr, nowNs)
 	}
 	return applied, nil
 }
@@ -1325,7 +1336,18 @@ func (s *Store) loadContent(ctx context.Context, flowID string, msgID int64, nod
 	return out, rows.Err()
 }
 
-// FlowStats returns persisted counters for flowID.
+const statsHistoryWindowSec = 60
+
+// StatsBucket captures per-second message counts for live throughput graphs.
+type StatsBucket struct {
+	TsNs     int64 `json:"ts_ns"`
+	Received int64 `json:"received"`
+	Filtered int64 `json:"filtered"`
+	Sent     int64 `json:"sent"`
+	Errored  int64 `json:"errored"`
+}
+
+// FlowStats returns in-memory live or lifetime counters for flowID.
 type FlowStats struct {
 	FlowID      string `json:"flow_id"`
 	Received    int64  `json:"received"`
@@ -1337,20 +1359,263 @@ type FlowStats struct {
 	UpdatedAtNs int64  `json:"updated_at_ns"`
 }
 
-// GetFlowStats loads flow counters (zeroed if no traffic yet).
-func (s *Store) GetFlowStats(ctx context.Context, flowID string) (FlowStats, error) {
-	fs := FlowStats{FlowID: flowID}
-	err := s.db.Reader().QueryRowContext(ctx, `
-		SELECT received, filtered, transformed, queued, sent, errored, updated_at_ns
-		FROM flow_stats WHERE flow_id=?`, flowID).
-		Scan(&fs.Received, &fs.Filtered, &fs.Transformed, &fs.Queued, &fs.Sent, &fs.Errored, &fs.UpdatedAtNs)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fs, nil
+func (s *Store) loadLifetimeStats(ctx context.Context) {
+	if s == nil || s.db == nil || s.db.Reader() == nil {
+		return
 	}
+	rows, err := s.db.Reader().QueryContext(ctx, `
+		SELECT flow_id, received, filtered, transformed, queued, sent, errored, updated_at_ns
+		FROM flow_stats
+	`)
 	if err != nil {
-		return fs, errs.Wrap(errs.KindInternal, "get_flow_stats_failed", "load flow stats", err)
+		return
 	}
-	return fs, nil
+	defer rows.Close()
+	loaded := make(map[string]FlowStats)
+	for rows.Next() {
+		var fs FlowStats
+		if scanErr := rows.Scan(
+			&fs.FlowID, &fs.Received, &fs.Filtered, &fs.Transformed,
+			&fs.Queued, &fs.Sent, &fs.Errored, &fs.UpdatedAtNs,
+		); scanErr != nil {
+			continue
+		}
+		if fs.Queued < 0 {
+			fs.Queued = 0
+		}
+		loaded[fs.FlowID] = fs
+	}
+	if len(loaded) > 0 {
+		s.statsMu.Lock()
+		for k, v := range loaded {
+			s.lifetimeStats[k] = v
+		}
+		s.statsMu.Unlock()
+	}
+}
+
+func (s *Store) addFlowStats(flowID string, dReceived, dFiltered, dTransformed, dQueued, dSent, dErrored, nowNs int64) {
+	if s == nil || flowID == "" {
+		return
+	}
+	s.statsMu.Lock()
+	if s.stats == nil {
+		s.stats = make(map[string]FlowStats)
+	}
+	if s.lifetimeStats == nil {
+		s.lifetimeStats = make(map[string]FlowStats)
+	}
+	if s.dirtyLifetime == nil {
+		s.dirtyLifetime = make(map[string]bool)
+	}
+	if s.history == nil {
+		s.history = make(map[string][]StatsBucket)
+	}
+
+	fs := s.stats[flowID]
+	fs.FlowID = flowID
+	fs.Received += dReceived
+	fs.Filtered += dFiltered
+	fs.Transformed += dTransformed
+	fs.Queued += dQueued
+	if fs.Queued < 0 {
+		fs.Queued = 0
+	}
+	fs.Sent += dSent
+	fs.Errored += dErrored
+	fs.UpdatedAtNs = nowNs
+	s.stats[flowID] = fs
+
+	lf := s.lifetimeStats[flowID]
+	lf.FlowID = flowID
+	lf.Received += dReceived
+	lf.Filtered += dFiltered
+	lf.Transformed += dTransformed
+	lf.Queued += dQueued
+	if lf.Queued < 0 {
+		lf.Queued = 0
+	}
+	lf.Sent += dSent
+	lf.Errored += dErrored
+	lf.UpdatedAtNs = nowNs
+	s.lifetimeStats[flowID] = lf
+	s.dirtyLifetime[flowID] = true
+
+	if dReceived != 0 || dFiltered != 0 || dSent != 0 || dErrored != 0 {
+		sec := nowNs / int64(time.Second)
+		bucketTs := sec * int64(time.Second)
+		cutoffTs := (sec - statsHistoryWindowSec + 1) * int64(time.Second)
+		hist := s.history[flowID]
+		if n := len(hist); n > 0 && hist[n-1].TsNs == bucketTs {
+			hist[n-1].Received += dReceived
+			hist[n-1].Filtered += dFiltered
+			hist[n-1].Sent += dSent
+			hist[n-1].Errored += dErrored
+		} else {
+			hist = append(hist, StatsBucket{
+				TsNs:     bucketTs,
+				Received: dReceived,
+				Filtered: dFiltered,
+				Sent:     dSent,
+				Errored:  dErrored,
+			})
+		}
+		drop := 0
+		for drop < len(hist) && hist[drop].TsNs < cutoffTs {
+			drop++
+		}
+		if drop > 0 {
+			hist = append([]StatsBucket(nil), hist[drop:]...)
+		} else if len(hist) > statsHistoryWindowSec {
+			hist = append([]StatsBucket(nil), hist[len(hist)-statsHistoryWindowSec:]...)
+		}
+		s.history[flowID] = hist
+	}
+	s.statsMu.Unlock()
+}
+
+// ResetLiveFlowStats clears live counters and the rolling 60s history for flowID
+// while preserving cumulative lifetime statistics.
+func (s *Store) ResetLiveFlowStats(flowID string) {
+	if s == nil || flowID == "" {
+		return
+	}
+	s.statsMu.Lock()
+	if s.stats != nil {
+		delete(s.stats, flowID)
+	}
+	if s.history != nil {
+		delete(s.history, flowID)
+	}
+	s.statsMu.Unlock()
+}
+
+// GetFlowStatsSnapshot returns live flow counters purely from memory (zeroed if no traffic yet).
+func (s *Store) GetFlowStatsSnapshot(flowID string) FlowStats {
+	fs := FlowStats{FlowID: flowID}
+	if s == nil {
+		return fs
+	}
+	s.statsMu.RLock()
+	if cur, ok := s.stats[flowID]; ok {
+		fs = cur
+	}
+	s.statsMu.RUnlock()
+	return fs
+}
+
+// GetLifetimeFlowStatsSnapshot returns cumulative lifetime counters purely from memory.
+func (s *Store) GetLifetimeFlowStatsSnapshot(flowID string) FlowStats {
+	fs := FlowStats{FlowID: flowID}
+	if s == nil {
+		return fs
+	}
+	s.statsMu.RLock()
+	if cur, ok := s.lifetimeStats[flowID]; ok {
+		fs = cur
+	}
+	s.statsMu.RUnlock()
+	return fs
+}
+
+// GetFlowStatsHistory returns a copy of rolling 60-second per-second throughput buckets for flowID.
+func (s *Store) GetFlowStatsHistory(flowID string) []StatsBucket {
+	if s == nil || flowID == "" {
+		return nil
+	}
+	nowSec := s.clk.Now().UnixNano() / int64(time.Second)
+	cutoffTs := (nowSec - statsHistoryWindowSec + 1) * int64(time.Second)
+	s.statsMu.RLock()
+	hist := s.history[flowID]
+	if len(hist) == 0 {
+		s.statsMu.RUnlock()
+		return nil
+	}
+	var out []StatsBucket
+	for _, b := range hist {
+		if b.TsNs >= cutoffTs {
+			out = append(out, b)
+		}
+	}
+	s.statsMu.RUnlock()
+	return out
+}
+
+// FlushLifetimeStats persists dirty cumulative lifetime counters to flow_stats in a single low-priority batch.
+func (s *Store) FlushLifetimeStats(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	s.statsMu.Lock()
+	if len(s.dirtyLifetime) == 0 {
+		s.statsMu.Unlock()
+		return nil
+	}
+	batch := make([]FlowStats, 0, len(s.dirtyLifetime))
+	for fid := range s.dirtyLifetime {
+		if fs, ok := s.lifetimeStats[fid]; ok {
+			batch = append(batch, fs)
+		}
+		delete(s.dirtyLifetime, fid)
+	}
+	s.statsMu.Unlock()
+	if len(batch) == 0 {
+		return nil
+	}
+	err := s.db.Submit(ctx, sqlite.Unit{
+		Flow: "_stats",
+		Prio: sqlite.PrioLow,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			for _, fs := range batch {
+				if _, qErr := tx.ExecContext(ctx, `
+					INSERT INTO flow_stats(flow_id, received, filtered, transformed, queued, sent, errored, updated_at_ns)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(flow_id) DO UPDATE SET
+						received = excluded.received,
+						filtered = excluded.filtered,
+						transformed = excluded.transformed,
+						queued = excluded.queued,
+						sent = excluded.sent,
+						errored = excluded.errored,
+						updated_at_ns = excluded.updated_at_ns
+				`, fs.FlowID, fs.Received, fs.Filtered, fs.Transformed, fs.Queued, fs.Sent, fs.Errored, fs.UpdatedAtNs); qErr != nil {
+					return qErr
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		s.statsMu.Lock()
+		if s.dirtyLifetime == nil {
+			s.dirtyLifetime = make(map[string]bool)
+		}
+		for _, fs := range batch {
+			s.dirtyLifetime[fs.FlowID] = true
+		}
+		s.statsMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// AllFlowStats returns a shallow copy of all in-memory flow counters.
+func (s *Store) AllFlowStats() map[string]FlowStats {
+	out := make(map[string]FlowStats)
+	if s == nil {
+		return out
+	}
+	s.statsMu.RLock()
+	for k, v := range s.stats {
+		out[k] = v
+	}
+	s.statsMu.RUnlock()
+	return out
+}
+
+// GetFlowStats returns flow counters purely from memory (zeroed if no traffic yet).
+func (s *Store) GetFlowStats(_ context.Context, flowID string) (FlowStats, error) {
+	return s.GetFlowStatsSnapshot(flowID), nil
 }
 
 // Library represents a versioned, publishable Lua code library (docs/spec/libraries.md).

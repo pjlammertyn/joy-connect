@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/audit"
 	"github.com/pjlammertyn/joy-connect/internal/auth"
@@ -240,9 +241,95 @@ func buildRouteChain(rt Route, deps Dependencies, trusted []netip.Prefix) http.H
 	h = wrapRateLimit(rt, deps, trusted, h)
 	h = wrapSecurityHeaders(deps, h)
 	h = wrapTracing(rt, deps, h)
+	h = wrapAccessLog(rt, deps, trusted, h)
 	h = wrapRequestID(deps, h)
 	h = wrapRecover(deps, h)
 	return h
+}
+
+type accessLogMetaKey struct{}
+
+type accessLogMeta struct {
+	principalID   string
+	principalName string
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += int64(n)
+	return n, err
+}
+
+func (w *statusCaptureWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func wrapAccessLog(rt Route, deps Dependencies, trusted []netip.Prefix, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if deps.Logger == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		meta := &accessLogMeta{}
+		sw := &statusCaptureWriter{ResponseWriter: w}
+		ctx := context.WithValue(r.Context(), accessLogMetaKey{}, meta)
+		next.ServeHTTP(sw, r.WithContext(ctx))
+
+		code := sw.status
+		if code == 0 {
+			code = http.StatusOK
+		}
+		durMs := float64(time.Since(start).Microseconds()) / 1000.0
+		clientIP := extractClientIP(r, trusted)
+		attrs := []any{
+			"method", r.Method,
+			"path", r.URL.Path,
+			"route", rt.ID,
+			"status", code,
+			"bytes", sw.bytes,
+			"duration_ms", durMs,
+			"client_ip", clientIP,
+		}
+		if meta.principalName != "" {
+			attrs = append(attrs, "principal", meta.principalName)
+		}
+		if meta.principalID != "" {
+			attrs = append(attrs, "principal_id", meta.principalID)
+		}
+		switch {
+		case code >= 500:
+			deps.Logger.ErrorContext(ctx, "http request", attrs...)
+		case code >= 400:
+			deps.Logger.WarnContext(ctx, "http request", attrs...)
+		case rt.Pattern == "/livez" || rt.Pattern == "/readyz" || rt.Pattern == "/metrics":
+			deps.Logger.DebugContext(ctx, "http request", attrs...)
+		default:
+			deps.Logger.InfoContext(ctx, "http request", attrs...)
+		}
+	})
 }
 
 type tracingResponseWriter struct {
@@ -496,6 +583,10 @@ func wrapAuthentication(rt Route, deps Dependencies, trusted []netip.Prefix, nex
 		}
 
 		ctx := WithAuthContext(r.Context(), ac)
+		if meta, ok := r.Context().Value(accessLogMetaKey{}).(*accessLogMeta); ok && meta != nil {
+			meta.principalID = ac.Principal.ID
+			meta.principalName = ac.Principal.Name
+		}
 		ctx = logging.WithPrincipal(ctx, logging.PrincipalInfo{
 			ID:   ac.Principal.ID,
 			Name: ac.Principal.Name,

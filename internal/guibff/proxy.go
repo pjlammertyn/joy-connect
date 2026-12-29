@@ -17,6 +17,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/api"
 	"github.com/pjlammertyn/joy-connect/internal/config"
@@ -139,46 +140,166 @@ func NewHandler(opts Options) (http.Handler, error) {
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, pErr error) {
 		if opts.Logger != nil {
-			opts.Logger.Error("bff upstream proxy error", "method", r.Method, "path", r.URL.Path, "err", pErr.Error())
+			opts.Logger.Error("bff upstream proxy error",
+				"app", app,
+				"upstream", targetURL.Host,
+				"method", r.Method,
+				"path", path.Clean("/"+r.URL.Path),
+				"err", pErr.Error(),
+			)
 		}
 		api.WriteProblem(w, r, errs.New(errs.KindBusy, "engine_unavailable", "upstream engine is unreachable"))
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		applyBFFSecurityHeaders(w.Header(), r)
+		start := time.Now()
+		bw := &bffResponseWriter{ResponseWriter: w}
+		remoteIP := remoteHostIP(r.RemoteAddr)
+		applyBFFSecurityHeaders(bw.Header(), r)
 
 		if hasUnsafePath(r.URL.Path) || (r.URL.RawPath != "" && hasUnsafePath(r.URL.RawPath)) || hasUnsafePath(r.RequestURI) {
-			api.WriteProblem(w, r, errs.New(errs.KindBadRequest, "invalid_path", "malformed or unsafe request path"))
+			if opts.Logger != nil {
+				opts.Logger.Warn("bff rejected unsafe path", "app", app, "method", r.Method, "remote_ip", remoteIP)
+			}
+			api.WriteProblem(bw, r, errs.New(errs.KindBadRequest, "invalid_path", "malformed or unsafe request path"))
 			return
 		}
 		cleanPath := path.Clean("/" + r.URL.Path)
+		kind := classifyBFFPath(cleanPath)
+
+		defer func() {
+			if opts.Logger == nil {
+				return
+			}
+			code := bw.status
+			if code == 0 {
+				code = http.StatusOK
+			}
+			durMs := float64(time.Since(start).Microseconds()) / 1000.0
+			if kind == "sse" {
+				opts.Logger.Info("bff sse stream closed",
+					"app", app,
+					"path", cleanPath,
+					"status", code,
+					"bytes", bw.bytes,
+					"duration_ms", durMs,
+					"remote_ip", remoteIP,
+				)
+				return
+			}
+			attrs := []any{
+				"app", app,
+				"kind", kind,
+				"method", r.Method,
+				"path", cleanPath,
+				"status", code,
+				"bytes", bw.bytes,
+				"duration_ms", durMs,
+				"remote_ip", remoteIP,
+			}
+			switch {
+			case code >= 500:
+				opts.Logger.Error("bff request", attrs...)
+			case code >= 400:
+				opts.Logger.Warn("bff request", attrs...)
+			case kind == "asset" || kind == "health":
+				opts.Logger.Debug("bff request", attrs...)
+			default:
+				opts.Logger.Info("bff request", attrs...)
+			}
+		}()
 
 		switch cleanPath {
 		case "/livez", "/readyz":
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				api.WriteProblem(w, r, errs.New(errs.KindMethodNotAllowed, "method_not_allowed", "only GET/HEAD allowed"))
+				api.WriteProblem(bw, r, errs.New(errs.KindMethodNotAllowed, "method_not_allowed", "only GET/HEAD allowed"))
 				return
 			}
-			api.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "app": app})
+			api.WriteJSON(bw, http.StatusOK, map[string]string{"status": "ok", "app": app})
 			return
 		}
 
 		if isAPIProxyPath(cleanPath) {
 			if !IsRouteAllowed(app, r.Method, cleanPath) {
-				api.WriteProblem(w, r, errs.New(errs.KindForbidden, app+"_route_forbidden", fmt.Sprintf("%s %s is not permitted by %s BFF", r.Method, cleanPath, app)))
+				if opts.Logger != nil {
+					opts.Logger.Warn("bff route blocked by policy",
+						"app", app,
+						"method", r.Method,
+						"path", cleanPath,
+						"remote_ip", remoteIP,
+					)
+				}
+				api.WriteProblem(bw, r, errs.New(errs.KindForbidden, app+"_route_forbidden", fmt.Sprintf("%s %s is not permitted by %s BFF", r.Method, cleanPath, app)))
 				return
 			}
-			proxy.ServeHTTP(w, r)
+			if kind == "sse" && opts.Logger != nil {
+				opts.Logger.Info("bff sse stream opened", "app", app, "path", cleanPath, "remote_ip", remoteIP)
+			}
+			proxy.ServeHTTP(bw, r)
 			return
 		}
 
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			api.WriteProblem(w, r, errs.New(errs.KindMethodNotAllowed, "method_not_allowed", "only GET/HEAD allowed on UI routes"))
+			api.WriteProblem(bw, r, errs.New(errs.KindMethodNotAllowed, "method_not_allowed", "only GET/HEAD allowed on UI routes"))
 			return
 		}
 
-		serveSPA(w, r, opts.Assets, cleanPath)
+		serveSPA(bw, r, opts.Assets, cleanPath)
 	}), nil
+}
+
+type bffResponseWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *bffResponseWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *bffResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += int64(n)
+	return n, err
+}
+
+func (w *bffResponseWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *bffResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func classifyBFFPath(cleanPath string) string {
+	switch {
+	case cleanPath == "/livez" || cleanPath == "/readyz":
+		return "health"
+	case cleanPath == "/api/v1/events":
+		return "sse"
+	case isAPIProxyPath(cleanPath):
+		return "api"
+	case strings.HasPrefix(cleanPath, "/assets/") || path.Ext(cleanPath) != "":
+		return "asset"
+	default:
+		return "spa"
+	}
+}
+
+func remoteHostIP(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
 }
 
 func serveSPA(w http.ResponseWriter, r *http.Request, assets fs.FS, cleanPath string) {

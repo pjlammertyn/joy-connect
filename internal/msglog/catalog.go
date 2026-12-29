@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
@@ -692,6 +693,74 @@ func (c *Catalog) RescanFiles(ctx context.Context, rdr Reader, flowID string, tr
 		return 0, errs.Wrap(errs.KindInternal, "rescan_failed", "rebuild catalog during rescan", txErr)
 	}
 	return len(infos), nil
+}
+
+// PruneObsoleteFiles removes obsolete catalog entries older than grace (cascading to
+// parquet_file_fields and parquet_file_trigrams) and deletes any leftover files on disk.
+func (c *Catalog) PruneObsoleteFiles(ctx context.Context, grace time.Duration) (int64, error) {
+	if grace < 0 {
+		grace = 0
+	}
+	cutoffNs := c.clk.Now().Add(-grace).UnixNano()
+	rows, err := c.db.Reader().QueryContext(ctx, `
+		SELECT file_id, file_path
+		FROM parquet_files
+		WHERE state='obsolete' AND obsolete_at IS NOT NULL AND obsolete_at <= ?`, cutoffNs)
+	if err != nil {
+		return 0, errs.Wrap(errs.KindInternal, "list_obsolete_parquet_failed", "list obsolete parquet files", err)
+	}
+	defer rows.Close()
+
+	type obsFile struct {
+		id   string
+		path string
+	}
+	var obsolete []obsFile
+	for rows.Next() {
+		var f obsFile
+		if sErr := rows.Scan(&f.id, &f.path); sErr != nil {
+			return 0, sErr
+		}
+		obsolete = append(obsolete, f)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(obsolete) == 0 {
+		return 0, nil
+	}
+
+	// Best-effort cleanup of any leftover physical files under dataDir.
+	for _, f := range obsolete {
+		if f.path == "" {
+			continue
+		}
+		abs := filepath.Join(c.dataDir, filepath.FromSlash(f.path))
+		if contained, cErr := ensureContainedPath(c.dataDir, abs); cErr == nil {
+			if rmErr := os.Remove(contained); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				// Ignore transient removal error so catalog cleanup can proceed cleanly.
+				_ = rmErr
+			}
+		}
+	}
+
+	var deleted int64
+	if err := c.db.Submit(ctx, sqlite.Unit{
+		Prio: sqlite.PrioLow,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			res, dErr := tx.ExecContext(ctx, `
+				DELETE FROM parquet_files
+				WHERE state='obsolete' AND obsolete_at IS NOT NULL AND obsolete_at <= ?`, cutoffNs)
+			if dErr != nil {
+				return dErr
+			}
+			deleted, _ = res.RowsAffected()
+			return nil
+		},
+	}); err != nil {
+		return 0, errs.Wrap(errs.KindInternal, "prune_obsolete_parquet_failed", "delete obsolete parquet catalog rows", err)
+	}
+	return deleted, nil
 }
 
 func boolToInt(b bool) int {

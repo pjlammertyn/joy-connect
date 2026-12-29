@@ -384,10 +384,95 @@ func (s *Store) Delete(ctx context.Context, id string, expectedRev int) error {
 			if curRev != expectedRev {
 				return errs.New(errs.KindPreconditionFailed, "revision_mismatch", "flow revision conflict on delete")
 			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM flow_deployments WHERE flow_id = ?`, id); err != nil {
+				return err
+			}
 			_, err = tx.ExecContext(ctx, `DELETE FROM flows WHERE id = ?`, id)
 			return err
 		},
 	})
+}
+
+// MarkDeployed persists the flow's deployed revision and timestamp across engine restarts.
+func (s *Store) MarkDeployed(ctx context.Context, flowID string, revision int, deployedAtNs int64) error {
+	if deployedAtNs <= 0 {
+		deployedAtNs = s.clk.Now().UTC().UnixNano()
+	}
+	return s.db.Submit(ctx, sqlite.Unit{
+		Flow: "_flows",
+		Prio: sqlite.PrioHigh,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO flow_deployments(flow_id, revision, deployed_at_ns)
+				VALUES (?, ?, ?)
+				ON CONFLICT(flow_id) DO UPDATE SET
+					revision = excluded.revision,
+					deployed_at_ns = excluded.deployed_at_ns
+			`, flowID, revision, deployedAtNs)
+			if err != nil {
+				return errs.Wrap(errs.KindInternal, "flow_deploy_persist_failed", "persist flow deployment", err)
+			}
+			return nil
+		},
+	})
+}
+
+// MarkUndeployed removes the persisted deployment row for flowID and reports whether one existed.
+func (s *Store) MarkUndeployed(ctx context.Context, flowID string) (bool, error) {
+	var existed bool
+	err := s.db.Submit(ctx, sqlite.Unit{
+		Flow: "_flows",
+		Prio: sqlite.PrioHigh,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, `DELETE FROM flow_deployments WHERE flow_id = ?`, flowID)
+			if err != nil {
+				return errs.Wrap(errs.KindInternal, "flow_undeploy_persist_failed", "remove flow deployment", err)
+			}
+			if n, rErr := res.RowsAffected(); rErr == nil && n > 0 {
+				existed = true
+			}
+			return nil
+		},
+	})
+	return existed, err
+}
+
+// GetDeployment fetches the persisted deployment row for flowID, if present.
+func (s *Store) GetDeployment(ctx context.Context, flowID string) (Deployment, bool, error) {
+	var d Deployment
+	err := s.db.Reader().QueryRowContext(ctx, `
+		SELECT flow_id, revision, deployed_at_ns
+		FROM flow_deployments WHERE flow_id = ?
+	`, flowID).Scan(&d.FlowID, &d.Revision, &d.DeployedAtNs)
+	if err == sql.ErrNoRows {
+		return Deployment{}, false, nil
+	}
+	if err != nil {
+		return Deployment{}, false, errs.Wrap(errs.KindInternal, "flow_deployment_get_failed", "get flow deployment", err)
+	}
+	return d, true, nil
+}
+
+// ListDeployments returns all persisted flow deployments ordered by deployment timestamp and flow ID.
+func (s *Store) ListDeployments(ctx context.Context) ([]Deployment, error) {
+	rows, err := s.db.Reader().QueryContext(ctx, `
+		SELECT flow_id, revision, deployed_at_ns
+		FROM flow_deployments ORDER BY deployed_at_ns ASC, flow_id ASC
+	`)
+	if err != nil {
+		return nil, errs.Wrap(errs.KindInternal, "flow_deployments_list_failed", "list flow deployments", err)
+	}
+	defer rows.Close()
+
+	var out []Deployment
+	for rows.Next() {
+		var d Deployment
+		if err := rows.Scan(&d.FlowID, &d.Revision, &d.DeployedAtNs); err != nil {
+			return nil, errs.Wrap(errs.KindInternal, "flow_deployment_scan_failed", "scan flow deployment", err)
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
 }
 
 // ListRevisions returns historical revisions for flowID ordered newest first.

@@ -3,10 +3,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/connector/mllp"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
 	"github.com/pjlammertyn/joy-connect/internal/flows"
+	"github.com/pjlammertyn/joy-connect/internal/logging"
 	"github.com/pjlammertyn/joy-connect/internal/script"
 	"github.com/pjlammertyn/joy-connect/internal/telemetry"
 )
@@ -322,5 +326,96 @@ func TestTelemetryPipelineAndDispatcherAndStartInputErrors(t *testing.T) {
 	}
 	if err := mgr.startInputNode(ctx, df, flows.Node{ID: "mvirt", Type: "mllp"}); err != nil {
 		t.Fatalf("virtual mllp input should succeed, got %v", err)
+	}
+}
+
+type syncLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestManagerLifecycleLogging(t *testing.T) {
+	ctx, flStore, liveStore, clk := setupEngineEnv(t)
+	var logBuf syncLogBuf
+	logger, err := logging.New(logging.Options{Level: "debug", Format: "json", Output: &logBuf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		Flows:  flStore,
+		Live:   liveStore,
+		Clock:  clk,
+		Logger: logger,
+		MemorySend: func(ctx context.Context, flowID, nodeID string, payload []byte) ([]byte, bool, error) {
+			return []byte("OK"), false, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fl, err := flStore.Create(ctx, flows.CreateInput{
+		Name:    "log-flow",
+		Enabled: true,
+		ActorID: "u-1",
+		Definition: flows.Definition{
+			InitialState: flows.InitialStateStopped,
+			Storage:      flows.StorageConfig{Preset: flows.PresetProduction},
+			Nodes: []flows.Node{
+				{ID: "in1", Name: "In", Kind: flows.NodeInput, Type: "noop", InboundType: "hl7v2", OutboundType: "hl7v2"},
+				{ID: "out1", Name: "Out", Kind: flows.NodeOutput, Type: "memory", InboundType: "hl7v2", OutboundType: "hl7v2"},
+			},
+			Edges: []flows.Edge{{From: "in1", To: "out1"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.DeployFlow(ctx, fl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.StartFlow(ctx, fl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.PauseFlow(ctx, fl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.StopFlow(ctx, fl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.UndeployFlow(ctx, fl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	out := logBuf.String()
+	for _, want := range []string{
+		`"msg":"flow deployed"`,
+		`"msg":"flow starting"`,
+		`"msg":"connector started"`,
+		`"msg":"flow started"`,
+		`"msg":"flow paused"`,
+		`"msg":"flow stopped"`,
+		`"msg":"flow undeployed"`,
+		`"msg":"engine manager shutting down"`,
+		`"msg":"engine manager shutdown complete"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %s in manager logs, got:\n%s", want, out)
+		}
 	}
 }

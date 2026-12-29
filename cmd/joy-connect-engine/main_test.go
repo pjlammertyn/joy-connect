@@ -888,3 +888,204 @@ func TestStorageCLISubcommands(t *testing.T) {
 		t.Fatalf("serve file-as-datadir = %d, want 1", code)
 	}
 }
+
+func TestServeRestoresDeployedFlowsAcrossRestart(t *testing.T) {
+	cfgPath, _, _ := writeCLITestEnv(t)
+	fc := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+
+	// Create an admin user up front (MFA optional so password login works directly in test).
+	var out, errBuf bytes.Buffer
+	if code := runWithOptions([]string{
+		"user", "create", "--config", cfgPath,
+		"--username", "restart-admin",
+		"--password", "Restart-Admin-Strong-99!",
+		"--role", "admin",
+	}, &out, &errBuf, runOptions{clock: fc, argon2Override: &cliFastArgon2}); code != 0 {
+		t.Fatalf("user create failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	startServe := func() (*cliMemListener, context.CancelFunc, chan int, *bytes.Buffer) {
+		ln := newCLIMemListener()
+		srvCtx, cancel := context.WithCancel(context.Background())
+		var srvOut, srvErr bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			done <- runWithOptions([]string{"serve", "--config", cfgPath}, &srvOut, &srvErr, runOptions{
+				ctx:            srvCtx,
+				listener:       ln,
+				clock:          fc,
+				argon2Override: &cliFastArgon2,
+			})
+		}()
+		// Wait until /readyz responds 200.
+		client := ln.httpClient()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := client.Get("http://mem/readyz")
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return ln, cancel, done, &srvErr
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancel()
+		_ = ln.Close()
+		t.Fatalf("serve did not become ready: stderr=%s", srvErr.String())
+		return nil, nil, nil, nil
+	}
+
+	login := func(client *http.Client) (string, string) {
+		body := `{"username":"restart-admin","password":"Restart-Admin-Strong-99!"}`
+		req, _ := http.NewRequest(http.MethodPost, "http://mem/api/v1/auth/login", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("login request: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("login status = %d", resp.StatusCode)
+		}
+		var out struct {
+			CSRFToken string `json:"csrf_token"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode login: %v", err)
+		}
+		var cookies []string
+		for _, c := range resp.Cookies() {
+			cookies = append(cookies, c.Name+"="+c.Value)
+		}
+		return strings.Join(cookies, "; "), out.CSRFToken
+	}
+
+	doJSON := func(client *http.Client, cookie, csrf, method, url string, payload any) (int, []byte) {
+		var rdr *bytes.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req, _ := http.NewRequest(method, url, rdr)
+		req.Header.Set("Cookie", cookie)
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, url, err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes()
+	}
+
+	// Instance 1: create and deploy started + stopped flows, plus one undeployed flow.
+	ln1, cancel1, done1, err1 := startServe()
+	client1 := ln1.httpClient()
+	cookie1, csrf1 := login(client1)
+
+	makeFlowPayload := func(name, initState string) map[string]any {
+		return map[string]any{
+			"name":    name,
+			"enabled": true,
+			"spec": map[string]any{
+				"initial_state": initState,
+				"storage":       map[string]any{"preset": "production"},
+				"nodes": []map[string]any{
+					{"id": "in1", "kind": "input", "type": "memory"},
+					{"id": "out1", "kind": "output", "type": "memory"},
+				},
+				"edges": []map[string]any{{"from": "in1", "to": "out1"}},
+			},
+		}
+	}
+
+	createFlow := func(name, initState string) string {
+		code, body := doJSON(client1, cookie1, csrf1, http.MethodPost, "http://mem/api/v1/flows", makeFlowPayload(name, initState))
+		if code != http.StatusCreated {
+			t.Fatalf("create flow %s = %d %s", name, code, string(body))
+		}
+		var out struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.ID
+	}
+
+	idStarted := createFlow("srv-started", "started")
+	idStopped := createFlow("srv-stopped", "stopped")
+	idUndeployed := createFlow("srv-undeployed", "started")
+
+	for _, fid := range []string{idStarted, idStopped} {
+		code, body := doJSON(client1, cookie1, csrf1, http.MethodPost, "http://mem/api/v1/flows/"+fid+"/deploy", nil)
+		if code != http.StatusOK {
+			t.Fatalf("deploy flow %s = %d %s", fid, code, string(body))
+		}
+	}
+
+	cancel1()
+	if code := <-done1; code != 0 {
+		_ = ln1.Close()
+		t.Fatalf("instance 1 exit = %d, stderr=%s", code, err1.String())
+	}
+	_ = ln1.Close()
+
+	// Instance 2: restart against the same config/DB and verify deployments & initial_state autostart.
+	ln2, cancel2, done2, err2 := startServe()
+	defer func() {
+		cancel2()
+		code := <-done2
+		_ = ln2.Close()
+		if code != 0 {
+			t.Fatalf("instance 2 exit = %d, stderr=%s", code, err2.String())
+		}
+	}()
+	client2 := ln2.httpClient()
+	cookie2, _ := login(client2)
+
+	code, depBody := doJSON(client2, cookie2, "", http.MethodGet, "http://mem/api/v1/flows?deployed=true", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows?deployed=true = %d %s", code, string(depBody))
+	}
+	depStr := string(depBody)
+	if !strings.Contains(depStr, idStarted) || !strings.Contains(depStr, idStopped) || strings.Contains(depStr, idUndeployed) {
+		t.Fatalf("unexpected deployed flows after restart: %s", depStr)
+	}
+
+	code, stBody := doJSON(client2, cookie2, "", http.MethodGet, "http://mem/api/v1/flows/status", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows/status = %d %s", code, string(stBody))
+	}
+	var stResp struct {
+		Items []struct {
+			FlowID string `json:"flow_id"`
+			State  string `json:"state"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(stBody, &stResp); err != nil {
+		t.Fatal(err)
+	}
+	states := make(map[string]string, len(stResp.Items))
+	for _, it := range stResp.Items {
+		states[it.FlowID] = it.State
+	}
+	if states[idStarted] != "STARTED" {
+		t.Fatalf("idStarted state after restart = %q, want STARTED (all=%+v)", states[idStarted], states)
+	}
+	if states[idStopped] != "STOPPED" {
+		t.Fatalf("idStopped state after restart = %q, want STOPPED (all=%+v)", states[idStopped], states)
+	}
+	if _, found := states[idUndeployed]; found {
+		t.Fatalf("idUndeployed must not be present in deployed statuses after restart: %+v", states)
+	}
+}

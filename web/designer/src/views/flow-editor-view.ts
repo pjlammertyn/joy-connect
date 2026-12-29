@@ -2199,6 +2199,9 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
   private applyLoadedFlow(fl: Flow) {
     const isDifferentFlow = this.flow?.id !== fl.id;
     this.flow = fl;
+    if (isDifferentFlow) {
+      this.runtimeStatus = null;
+    }
     this.name = fl.name;
     this.description = fl.description ?? "";
     this.group = fl.group ?? "";
@@ -2264,7 +2267,7 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
     try {
       this.runtimeStatus = await s.api.getFlowStatus(this.flowId);
     } catch {
-      this.runtimeStatus = null;
+      // Preserve last known runtime status on transient errors/timeouts so UI doesn't falsely show NOT DEPLOYED.
     }
   }
 

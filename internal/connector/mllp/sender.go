@@ -116,6 +116,9 @@ type Sender struct {
 	currentBackoff      time.Duration
 	dialCount           int64
 	lastPeer            PeerInfo
+
+	healthMu   sync.RWMutex
+	healthSnap SenderHealth
 }
 
 // SenderMetrics exposes MLLP sender counters and histograms.
@@ -199,11 +202,8 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 	}, nil
 }
 
-// Health returns connection and backoff state.
-func (s *Sender) Health() SenderHealth {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return SenderHealth{
+func (s *Sender) updateHealthLocked() {
+	snap := SenderHealth{
 		Connected:           s.conn != nil,
 		Degraded:            s.consecutiveFailures >= 3,
 		LastSuccess:         s.lastSuccess,
@@ -212,6 +212,17 @@ func (s *Sender) Health() SenderHealth {
 		CurrentBackoff:      s.currentBackoff,
 		DialCount:           s.dialCount,
 	}
+	s.healthMu.Lock()
+	s.healthSnap = snap
+	s.healthMu.Unlock()
+}
+
+// Health returns connection and backoff state without blocking on in-flight Send I/O.
+func (s *Sender) Health() SenderHealth {
+	s.healthMu.RLock()
+	snap := s.healthSnap
+	s.healthMu.RUnlock()
+	return snap
 }
 
 // Close closes any pooled idle connection.
@@ -222,6 +233,7 @@ func (s *Sender) Close() error {
 		err := s.conn.Close()
 		s.conn = nil
 		s.reader = nil
+		s.updateHealthLocked()
 		return err
 	}
 	return nil
@@ -252,6 +264,7 @@ func (s *Sender) Send(ctx context.Context, msg OutboundMessage) (SendResult, err
 		_ = s.conn.Close()
 		s.conn = nil
 		s.reader = nil
+		s.updateHealthLocked()
 	}
 
 	if err := s.ensureConnected(ctx); err != nil {
@@ -265,6 +278,7 @@ func (s *Sender) Send(ctx context.Context, msg OutboundMessage) (SendResult, err
 				_ = s.conn.Close()
 				s.conn = nil
 				s.reader = nil
+				s.updateHealthLocked()
 			}
 		}()
 	}
@@ -281,6 +295,7 @@ func (s *Sender) Send(ctx context.Context, msg OutboundMessage) (SendResult, err
 		s.consecutiveFailures = 0
 		s.currentBackoff = 0
 		s.lastSuccess = s.clk.Now()
+		s.updateHealthLocked()
 		return SendResult{Status: "SENT", TLS: s.lastPeer}, nil
 	}
 
@@ -306,6 +321,7 @@ func (s *Sender) Send(ctx context.Context, msg OutboundMessage) (SendResult, err
 		var se *SendError
 		if errors.As(err, &se) {
 			s.lastError = se.Error()
+			s.updateHealthLocked()
 		}
 		// Close connection on strict correlation mismatch to avoid reading stale frames next send
 		if strings.Contains(err.Error(), "MSA-2") {
@@ -318,6 +334,7 @@ func (s *Sender) Send(ctx context.Context, msg OutboundMessage) (SendResult, err
 	s.currentBackoff = 0
 	s.lastError = ""
 	s.lastSuccess = s.clk.Now()
+	s.updateHealthLocked()
 	res.TLS = s.lastPeer
 	return res, nil
 }
@@ -359,6 +376,7 @@ func (s *Sender) ensureConnected(ctx context.Context) error {
 		ReceiveTimeout: s.cfg.ResponseTimeout,
 		IdleTimeout:    s.cfg.ResponseTimeout,
 	})
+	s.updateHealthLocked()
 	return nil
 }
 
@@ -371,6 +389,7 @@ func (s *Sender) dropConnLocked(cause error) {
 	if cause != nil {
 		s.lastError = cause.Error()
 	}
+	s.updateHealthLocked()
 }
 
 func (s *Sender) recordConnectFailure(err error) {
@@ -385,6 +404,7 @@ func (s *Sender) recordConnectFailure(err error) {
 			s.currentBackoff = 60 * time.Second
 		}
 	}
+	s.updateHealthLocked()
 }
 
 func (s *Sender) validateACK(ackPayload []byte, expectedID string) (SendResult, error) {

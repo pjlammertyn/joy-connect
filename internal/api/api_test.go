@@ -1262,3 +1262,97 @@ func FuzzCursor(f *testing.F) {
 		_ = signer.Decode(cursor, "/api/v1/flows", "abc", &out)
 	})
 }
+
+func TestAccessLogAndSSELogging(t *testing.T) {
+	h := newAPIHarness(t, authz.PolicyConfig{}, "off")
+	reg := NewRegistry()
+	if err := RegisterSystemRoutes(reg, SystemRouteDeps{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(Route{
+		Method:     http.MethodGet,
+		Pattern:    "/api/v1/test-log",
+		ID:         "testLogRoute",
+		Permission: authz.PermFlowRead,
+		Audit:      AuditNone,
+		RateClass:  RateNone,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("fail") == "1" {
+				WriteProblem(w, r, errs.New(errs.KindNotFound, "missing", "nope"))
+				return
+			}
+			WriteJSON(w, http.StatusOK, map[string]string{"ok": "1"})
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := BuildHandler(reg, h.deps(nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokRes, err := h.auth.CreateAPIToken(context.Background(), auth.CreateTokenInput{
+		UserID: h.adminID,
+		Name:   "log-tok",
+		Scopes: []authz.Perm{authz.PermFlowRead},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 200 OK with sensitive query parameter that MUST NOT appear in console logs.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test-log?secret_query=CANARY_QUERY_XYZ", nil)
+	req.Header.Set("Authorization", "Bearer "+tokRes.Plaintext)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	// 404 should log at WARN level.
+	req404 := httptest.NewRequest(http.MethodGet, "/api/v1/test-log?fail=1", nil)
+	req404.Header.Set("Authorization", "Bearer "+tokRes.Plaintext)
+	rec404 := httptest.NewRecorder()
+	handler.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec404.Code)
+	}
+
+	out := h.logger.buf.String()
+	if !strings.Contains(out, `"msg":"http request"`) {
+		t.Fatalf("expected http request log line, got:\n%s", out)
+	}
+	if !strings.Contains(out, `"route":"testLogRoute"`) || !strings.Contains(out, `"principal":"seed-admin"`) {
+		t.Fatalf("expected route and principal fields, got:\n%s", out)
+	}
+	if !strings.Contains(out, `"level":"WARN"`) || !strings.Contains(out, `"status":404`) {
+		t.Fatalf("expected WARN log for 404, got:\n%s", out)
+	}
+	if strings.Contains(out, "CANARY_QUERY_XYZ") || strings.Contains(out, "secret_query") {
+		t.Fatalf("query string leaked into access log:\n%s", out)
+	}
+
+	// SSE connect/disconnect logging.
+	var sseBuf bytes.Buffer
+	sseLog, _ := logging.New(logging.Options{Level: "info", Format: "json", Output: &sseBuf})
+	hub := NewSSEHub(config.SSEConfig{}, h.eval, h.fc, time.Second)
+	hub.SetLogger(sseLog)
+	sseCtx, cancel := context.WithCancel(context.Background())
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil).WithContext(sseCtx)
+	sseRec := httptest.NewRecorder()
+	done := make(chan error, 1)
+	go func() {
+		done <- hub.ServeHTTP(sseRec, sseReq, authz.Principal{ID: "u1", Name: "alice"}, []string{"runtime"})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for hub.ActiveConnections() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("SSE ServeHTTP: %v", err)
+	}
+	sseOut := sseBuf.String()
+	if !strings.Contains(sseOut, `"msg":"sse client connected"`) || !strings.Contains(sseOut, `"msg":"sse client disconnected"`) {
+		t.Fatalf("expected SSE connect/disconnect logs, got:\n%s", sseOut)
+	}
+}

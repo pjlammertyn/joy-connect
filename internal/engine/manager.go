@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -62,26 +63,34 @@ const (
 	StateStopping FlowState = "STOPPING"
 )
 
-// FlowRuntimeStatus summarizes live deployment state, stats, and node statuses.
+// FlowRuntimeStatus summarizes live deployment state, live/lifetime stats, 60s history, and node statuses.
 type FlowRuntimeStatus struct {
-	FlowID     string              `json:"flow_id"`
-	Name       string              `json:"name"`
-	Revision   int                 `json:"revision"`
-	State      FlowState           `json:"state"`
-	LastError  string              `json:"last_error,omitempty"`
-	DeployedAt int64               `json:"deployed_at_ns,omitempty"`
-	StartedAt  int64               `json:"started_at_ns,omitempty"`
-	Stats      livestore.FlowStats `json:"stats"`
-	Nodes      map[string]string   `json:"nodes,omitempty"`
+	FlowID        string                  `json:"flow_id"`
+	Name          string                  `json:"name"`
+	Revision      int                     `json:"revision"`
+	State         FlowState               `json:"state"`
+	LastError     string                  `json:"last_error,omitempty"`
+	DeployedAt    int64                   `json:"deployed_at_ns,omitempty"`
+	StartedAt     int64                   `json:"started_at_ns,omitempty"`
+	Stats         livestore.FlowStats     `json:"stats"`
+	LifetimeStats livestore.FlowStats     `json:"lifetime_stats"`
+	History       []livestore.StatsBucket `json:"history,omitempty"`
+	Nodes         map[string]string       `json:"nodes,omitempty"`
 }
 
 // MemorySendHook intercepts outbound payloads for `memory` / `noop` connectors or test stubs.
 type MemorySendHook func(ctx context.Context, flowID, nodeID string, payload []byte) (ack []byte, retryable bool, err error)
 
+// ArchiveDetailLoader retrieves archived message details from Parquet for reprocessing.
+type ArchiveDetailLoader interface {
+	GetMessageDetail(ctx context.Context, flowID string, messageID int64, includeContent bool) (*livestore.MessageDetail, error)
+}
+
 // Options configures Manager dependencies and test injection hooks.
 type Options struct {
 	Flows             *flows.Store
 	Live              *livestore.Store
+	ArchiveLoader     ArchiveDetailLoader
 	DB                *sqlite.Store
 	Cluster           *cluster.Coordinator
 	VFS               *vfs.Registry
@@ -98,6 +107,7 @@ type Options struct {
 	Clock             jclk.Clock
 	Registry          *metrics.Registry
 	Telemetry         *telemetry.Provider
+	Logger            *slog.Logger
 	SSEPublish        func(event string, payload any)
 	Listen            func(network, addr string) (net.Listener, error)
 	DialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -134,6 +144,7 @@ type Manager struct {
 	cwClk         clockwork.Clock
 	reg           *metrics.Registry
 	telemetry     *telemetry.Provider
+	log           *slog.Logger
 	ssePublish     func(event string, payload any)
 	listenFn       func(network, addr string) (net.Listener, error)
 	dialFn         func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -142,6 +153,7 @@ type Manager struct {
 	drainTimeout  time.Duration
 
 	mu               sync.RWMutex
+	archiveLoader    ArchiveDetailLoader
 	deployed         map[string]*deployedFlow
 	allowGlobalMap   bool
 	globalMap        *script.SharedMap
@@ -297,6 +309,7 @@ func NewManager(opts Options) (*Manager, error) {
 		cwClk:            clockwork.NewRealClock(),
 		reg:              reg,
 		telemetry:        opts.Telemetry,
+		log:              opts.Logger,
 		ssePublish:       opts.SSEPublish,
 		listenFn:         listenFn,
 		dialFn:           dialFn,
@@ -304,6 +317,7 @@ func NewManager(opts Options) (*Manager, error) {
 		memSend:          opts.MemorySend,
 		drainTimeout:     drainTimeout,
 		deployed:         make(map[string]*deployedFlow),
+		archiveLoader:    opts.ArchiveLoader,
 		allowGlobalMap:   opts.AllowGlobalMap,
 		globalMap:        script.NewSharedMap(64<<20, 65536),
 		flowGlobals:      make(map[string]*script.SharedMap),
@@ -319,6 +333,23 @@ func NewManager(opts Options) (*Manager, error) {
 		}), clk)
 	}
 	return m, nil
+}
+
+// SetArchiveLoader attaches an archived message detail loader used as fallback by ReprocessMessage.
+func (m *Manager) SetArchiveLoader(loader ArchiveDetailLoader) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.archiveLoader = loader
+	m.mu.Unlock()
+}
+
+func (m *Manager) logger() *slog.Logger {
+	if m.log != nil {
+		return m.log
+	}
+	return slog.New(slog.DiscardHandler)
 }
 
 // NewScriptEngine constructs a script.Engine wired with all M7–M9 pure, DB, external, FHIR, and DICOM modules.
@@ -422,10 +453,27 @@ func (m *Manager) publishedLibraries(ctx context.Context) (map[string]script.Lib
 	return libs, nil
 }
 
-func (m *Manager) deployCompiled(ctx context.Context, flowID string) (*deployedFlow, flows.Flow, error) {
+// RestoreReport summarizes the result of restoring persisted flow deployments on engine startup.
+type RestoreReport struct {
+	Restored []string          `json:"restored,omitempty"`
+	Started  []string          `json:"started,omitempty"`
+	Errors   map[string]string `json:"errors,omitempty"`
+}
+
+func (m *Manager) deployCompiled(ctx context.Context, flowID string, pinnedRevision int, preservedDeployedAtNs int64, persist bool) (*deployedFlow, flows.Flow, error) {
 	fl, err := m.flows.Get(ctx, flowID)
 	if err != nil {
 		return nil, flows.Flow{}, err
+	}
+	if pinnedRevision > 0 && pinnedRevision != fl.Revision {
+		rev, rErr := m.flows.GetRevision(ctx, flowID, pinnedRevision)
+		if rErr == nil {
+			fl.Revision = rev.Revision
+			fl.Definition = rev.Definition
+			fl.DefinitionHash = rev.DefinitionHash
+		} else if !errs.HasKind(rErr, errs.KindNotFound) {
+			return nil, flows.Flow{}, rErr
+		}
 	}
 	if err := m.ReloadLookups(ctx); err != nil {
 		return nil, flows.Flow{}, err
@@ -438,6 +486,9 @@ func (m *Manager) deployCompiled(ctx context.Context, flowID string) (*deployedF
 	df, err := m.compileFlow(ctx, &fl, libs)
 	if err != nil {
 		return nil, flows.Flow{}, err
+	}
+	if preservedDeployedAtNs > 0 {
+		df.deployedAt = preservedDeployedAtNs
 	}
 
 	m.mu.Lock()
@@ -467,20 +518,100 @@ func (m *Manager) deployCompiled(ctx context.Context, flowID string) (*deployedF
 		}
 	}
 
+	if persist {
+		if old != nil {
+			_ = m.live.FlushLifetimeStats(ctx)
+		}
+		m.live.ResetLiveFlowStats(fl.ID)
+		if err := m.flows.MarkDeployed(ctx, fl.ID, fl.Revision, df.deployedAt); err != nil {
+			return df, fl, err
+		}
+	}
+
 	m.publish("flow.deployed", map[string]any{"flow_id": fl.ID, "revision": fl.Revision})
 	return df, fl, nil
+}
+
+// RestoreDeployedFlows reloads all persisted flow deployments at their deployed revisions
+// and auto-starts flows whose effective initial_state is "started".
+// Flows with initial_state "stopped" remain deployed in STOPPED state.
+func (m *Manager) RestoreDeployedFlows(ctx context.Context) (RestoreReport, error) {
+	deps, err := m.flows.ListDeployments(ctx)
+	if err != nil {
+		return RestoreReport{}, err
+	}
+	report := RestoreReport{Errors: make(map[string]string)}
+	type restoredEntry struct {
+		flowID    string
+		df        *deployedFlow
+		fl        flows.Flow
+		hasPoller bool
+	}
+	var nonPollers []restoredEntry
+	var pollers []restoredEntry
+
+	for _, dep := range deps {
+		df, fl, dErr := m.deployCompiled(ctx, dep.FlowID, dep.Revision, dep.DeployedAtNs, false)
+		if dErr != nil {
+			if errs.HasKind(dErr, errs.KindNotFound) {
+				_, _ = m.flows.MarkUndeployed(ctx, dep.FlowID)
+				continue
+			}
+			report.Errors[dep.FlowID] = dErr.Error()
+			continue
+		}
+		report.Restored = append(report.Restored, dep.FlowID)
+		hasPoller := false
+		for _, inNode := range df.inputs {
+			if isPollerInputType(inNode.Type) {
+				hasPoller = true
+				break
+			}
+		}
+		entry := restoredEntry{flowID: dep.FlowID, df: df, fl: fl, hasPoller: hasPoller}
+		if hasPoller {
+			pollers = append(pollers, entry)
+		} else {
+			nonPollers = append(nonPollers, entry)
+		}
+	}
+
+	startGroup := func(entries []restoredEntry) {
+		for _, entry := range entries {
+			if entry.fl.Definition.EffectiveInitialState() != flows.InitialStateStarted {
+				m.publishFlowStatus(ctx, entry.df, true)
+				continue
+			}
+			if _, sErr := m.StartFlow(ctx, entry.flowID); sErr != nil {
+				report.Errors[entry.flowID] = sErr.Error()
+				continue
+			}
+			report.Started = append(report.Started, entry.flowID)
+		}
+	}
+	startGroup(nonPollers)
+	startGroup(pollers)
+
+	return report, nil
 }
 
 // DeployFlow compiles scripts/libraries, builds routing tables, and registers the flow cleanly.
 // Flows with initial_state "started" (the default) are started automatically after deployment.
 func (m *Manager) DeployFlow(ctx context.Context, flowID string) (FlowRuntimeStatus, error) {
-	df, fl, err := m.deployCompiled(ctx, flowID)
+	df, fl, err := m.deployCompiled(ctx, flowID, 0, 0, true)
 	if err != nil {
+		m.logger().Error("flow deploy failed", "flow_id", flowID, "err", err)
 		if df != nil {
 			return df.status(ctx), err
 		}
 		return FlowRuntimeStatus{}, err
 	}
+	m.logger().Info("flow deployed",
+		"flow_id", flowID,
+		"flow_name", fl.Name,
+		"revision", fl.Revision,
+		"initial_state", fl.Definition.EffectiveInitialState(),
+	)
 	if fl.Definition.EffectiveInitialState() == flows.InitialStateStarted {
 		return m.StartFlow(ctx, flowID)
 	}
@@ -497,11 +628,25 @@ func (m *Manager) UndeployFlow(ctx context.Context, flowID string) error {
 	}
 	m.mu.Unlock()
 	if !ok {
+		existed, uErr := m.flows.MarkUndeployed(ctx, flowID)
+		if uErr != nil {
+			return uErr
+		}
+		if existed {
+			m.logger().Info("flow undeployed", "flow_id", flowID)
+			m.publish("flow.undeployed", map[string]any{"flow_id": flowID})
+			return nil
+		}
 		return errs.New(errs.KindNotFound, "flow_not_deployed", fmt.Sprintf("flow %q is not deployed", flowID))
 	}
 	err := m.stopDeployed(ctx, df)
 	m.runUndeploy(ctx, df)
 	df.closeScripts()
+	_ = m.live.FlushLifetimeStats(ctx)
+	if _, uErr := m.flows.MarkUndeployed(ctx, flowID); err == nil && uErr != nil {
+		err = uErr
+	}
+	m.logger().Info("flow undeployed", "flow_id", flowID, "flow_name", df.flow.Name)
 	m.publish("flow.undeployed", map[string]any{"flow_id": flowID})
 	return err
 }
@@ -514,8 +659,9 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 
 	if df == nil {
 		var err error
-		df, _, err = m.deployCompiled(ctx, flowID)
+		df, _, err = m.deployCompiled(ctx, flowID, 0, 0, true)
 		if err != nil {
+			m.logger().Error("flow start failed during deploy", "flow_id", flowID, "err", err)
 			if df != nil {
 				return df.status(ctx), err
 			}
@@ -533,6 +679,7 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 		df.state = StateStarted
 		df.mu.Unlock()
 		df.wakeAll()
+		m.logger().Info("flow resumed", "flow_id", flowID, "flow_name", df.flow.Name)
 		return df.status(ctx), nil
 	}
 	df.state = StateStarting
@@ -541,17 +688,27 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 	df.cancel = cancel
 	df.mu.Unlock()
 
+	m.logger().Info("flow starting",
+		"flow_id", flowID,
+		"flow_name", df.flow.Name,
+		"revision", df.flow.Revision,
+		"inputs", len(df.inputs),
+		"outputs", len(df.outputs),
+	)
+
 	// Reap stale SENDING leases left by previous crash/stop before spawning workers
 	_, _ = m.live.ReapExpiredLeases(ctx, flowID, m.clk.Now())
 
 	// Build output senders and queue worker loops
 	for _, outNode := range df.outputs {
 		if err := m.startOutputNode(runCtx, df, outNode); err != nil {
+			m.logger().Error("flow start failed", "flow_id", flowID, "flow_name", df.flow.Name, "node_id", outNode.ID, "err", err)
 			cancel()
 			_ = m.stopDeployed(ctx, df)
 			df.setState(StateStopped, err.Error())
 			return df.status(ctx), err
 		}
+		m.logger().Info("connector started", "flow_id", flowID, "node_id", outNode.ID, "node_kind", outNode.Kind, "connector_type", outNode.Type)
 	}
 
 	// Build and bind input listeners before starting pollers so local loopback
@@ -561,22 +718,26 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 			continue
 		}
 		if err := m.startInputNode(runCtx, df, inNode); err != nil {
+			m.logger().Error("flow start failed", "flow_id", flowID, "flow_name", df.flow.Name, "node_id", inNode.ID, "err", err)
 			cancel()
 			_ = m.stopDeployed(ctx, df)
 			df.setState(StateStopped, err.Error())
 			return df.status(ctx), err
 		}
+		m.logger().Info("connector started", "flow_id", flowID, "node_id", inNode.ID, "node_kind", inNode.Kind, "connector_type", inNode.Type)
 	}
 	for _, inNode := range df.inputs {
 		if !isPollerInputType(inNode.Type) {
 			continue
 		}
 		if err := m.startInputNode(runCtx, df, inNode); err != nil {
+			m.logger().Error("flow start failed", "flow_id", flowID, "flow_name", df.flow.Name, "node_id", inNode.ID, "err", err)
 			cancel()
 			_ = m.stopDeployed(ctx, df)
 			df.setState(StateStopped, err.Error())
 			return df.status(ctx), err
 		}
+		m.logger().Info("connector started", "flow_id", flowID, "node_id", inNode.ID, "node_kind", inNode.Kind, "connector_type", inNode.Type)
 	}
 
 	// Background lease reaper every 10s
@@ -591,6 +752,7 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 				return
 			case <-t.C:
 				_, _ = m.live.ReapExpiredLeases(runCtx, df.flow.ID, m.clk.Now())
+				_ = m.live.FlushLifetimeStats(runCtx)
 			}
 		}
 	}()
@@ -602,6 +764,7 @@ func (m *Manager) StartFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 	df.mu.Unlock()
 
 	df.wakeAll()
+	m.logger().Info("flow started", "flow_id", flowID, "flow_name", df.flow.Name, "revision", df.flow.Revision)
 	m.publish("flow.started", map[string]any{"flow_id": flowID})
 	m.publishFlowStatus(ctx, df, true)
 	return df.status(ctx), nil
@@ -616,6 +779,7 @@ func (m *Manager) StopFlow(ctx context.Context, flowID string) (FlowRuntimeStatu
 		return FlowRuntimeStatus{FlowID: flowID, State: StateStopped}, nil
 	}
 	err := m.stopDeployed(ctx, df)
+	m.logger().Info("flow stopped", "flow_id", flowID, "flow_name", df.flow.Name)
 	m.publish("flow.stopped", map[string]any{"flow_id": flowID})
 	m.publishFlowStatus(ctx, df, true)
 	return df.status(ctx), err
@@ -635,6 +799,7 @@ func (m *Manager) PauseFlow(ctx context.Context, flowID string) (FlowRuntimeStat
 		df.state = StatePaused
 	}
 	df.mu.Unlock()
+	m.logger().Info("flow paused", "flow_id", flowID, "flow_name", df.flow.Name)
 	m.publish("flow.paused", map[string]any{"flow_id": flowID})
 	m.publishFlowStatus(ctx, df, true)
 	return df.status(ctx), nil
@@ -646,6 +811,34 @@ func (m *Manager) IsDeployed(flowID string) bool {
 	_, ok := m.deployed[flowID]
 	m.mu.RUnlock()
 	return ok
+}
+
+// DeployedFlowStatusEntry pairs a deployed flow's in-memory runtime status with its metadata for scoped filtering.
+type DeployedFlowStatusEntry struct {
+	Status FlowRuntimeStatus
+	Flow   *flows.Flow
+}
+
+// AllDeployedStatuses returns in-memory runtime statuses for all currently deployed flows without querying SQLite.
+func (m *Manager) AllDeployedStatuses(ctx context.Context) []DeployedFlowStatusEntry {
+	m.mu.RLock()
+	list := make([]*deployedFlow, 0, len(m.deployed))
+	for _, df := range m.deployed {
+		list = append(list, df)
+	}
+	m.mu.RUnlock()
+
+	out := make([]DeployedFlowStatusEntry, 0, len(list))
+	for _, df := range list {
+		out = append(out, DeployedFlowStatusEntry{
+			Status: df.status(ctx),
+			Flow:   df.flow,
+		})
+	}
+	slices.SortFunc(out, func(a, b DeployedFlowStatusEntry) int {
+		return strings.Compare(a.Status.FlowID, b.Status.FlowID)
+	})
+	return out
 }
 
 // Status returns runtime state and live statistics for flowID.
@@ -660,13 +853,14 @@ func (m *Manager) Status(ctx context.Context, flowID string) (FlowRuntimeStatus,
 	if err != nil {
 		return FlowRuntimeStatus{}, err
 	}
-	stats, _ := m.live.GetFlowStats(ctx, flowID)
 	return FlowRuntimeStatus{
-		FlowID:   fl.ID,
-		Name:     fl.Name,
-		Revision: fl.Revision,
-		State:    StateStopped,
-		Stats:    stats,
+		FlowID:        fl.ID,
+		Name:          fl.Name,
+		Revision:      fl.Revision,
+		State:         StateStopped,
+		Stats:         m.live.GetFlowStatsSnapshot(flowID),
+		LifetimeStats: m.live.GetLifetimeFlowStatsSnapshot(flowID),
+		History:       m.live.GetFlowStatsHistory(flowID),
 	}, nil
 }
 
@@ -679,6 +873,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	}
 	m.mu.RUnlock()
 
+	m.logger().Info("engine manager shutting down", "deployed_flows", len(list))
 	var firstErr error
 	for _, df := range list {
 		if err := m.stopDeployed(ctx, df); err != nil && firstErr == nil {
@@ -688,11 +883,13 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		df.closeScripts()
 	}
 	m.shutdownDebugSessions()
+	_ = m.live.FlushLifetimeStats(ctx)
 	if m.script != nil {
 		if err := m.script.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+	m.logger().Info("engine manager shutdown complete")
 	return firstErr
 }
 
@@ -771,6 +968,7 @@ func (m *Manager) stopDeployed(ctx context.Context, df *deployedFlow) error {
 	df.state = StateStopped
 	df.paused.Store(false)
 	df.mu.Unlock()
+	_ = m.live.FlushLifetimeStats(stopCtx)
 	return nil
 }
 
@@ -855,7 +1053,9 @@ func (df *deployedFlow) status(ctx context.Context) FlowRuntimeStatus {
 		}
 	}
 	df.mu.RUnlock()
-	st.Stats, _ = df.mgr.live.GetFlowStats(ctx, df.flow.ID)
+	st.Stats = df.mgr.live.GetFlowStatsSnapshot(df.flow.ID)
+	st.LifetimeStats = df.mgr.live.GetLifetimeFlowStatsSnapshot(df.flow.ID)
+	st.History = df.mgr.live.GetFlowStatsHistory(df.flow.ID)
 	return st
 }
 
@@ -892,7 +1092,9 @@ func (m *Manager) publishFlowStatus(ctx context.Context, df *deployedFlow, force
 			return
 		}
 	}
-	m.publish("flow.status", df.status(ctx))
+	st := df.status(ctx)
+	st.History = nil
+	m.publish("flow.status", st)
 }
 
 func (m *Manager) getFlowGlobalMap(flowID string) *script.SharedMap {
@@ -1657,6 +1859,7 @@ func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flo
 	disp := &flowDispatcher{mgr: m, df: df, inputNode: n, ackPolicy: ackPolicy}
 
 	df.wg.Add(1)
+	m.logger().Info("mllp connector listening", "flow_id", df.flow.ID, "node_id", n.ID, "listen", netLn.Addr().String(), "tls", tlsCfg.Enabled)
 	go func() {
 		defer df.wg.Done()
 		_ = mllpLn.Serve(runCtx, netLn, disp)
@@ -2107,6 +2310,7 @@ func (m *Manager) serveHTTPNode(runCtx context.Context, df *deployedFlow, nodeID
 	df.httpServers = append(df.httpServers, srv)
 	df.mu.Unlock()
 	df.wg.Add(1)
+	m.logger().Info("http connector listening", "flow_id", df.flow.ID, "node_id", nodeID, "listen", netLn.Addr().String(), "tls", tlsCfg != nil)
 	go func() {
 		defer df.wg.Done()
 		_ = srv.Serve(netLn)

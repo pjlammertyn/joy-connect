@@ -126,7 +126,7 @@ Top-level persistence settings for the control plane, live store, blobs, and Par
 | --- | --- | --- | --- | --- |
 | `storage.backend` | `string` | `"sqlite"` | `"sqlite"` \| `"postgres"` | Control-plane and live-store database backend. |
 | `storage.data_dir` | `string` | `"/var/lib/joy-connect"` | Non-empty | Base directory for `parquet/`, `blobs/sha256/`, confined `tmp/`, and default SQLite files. Must have strict permissions (`0700` Unix / strict NTFS DACL Windows). |
-| `storage.error_hold` | `Duration` | `"168h"` | Non-negative | Retention hold window (7 days default) for messages in error state before cleanup. |
+| `storage.error_hold` | `Duration` | `"0s"` | Non-negative | Optional hold window to keep unblocked `ERROR` messages in SQLite for in-place retry before archiving to Parquet (`0s` archives on the normal batch cycle; paused ordering keys stay in SQLite until resolved). |
 
 ### `[storage.sqlite]`
 
@@ -510,7 +510,7 @@ client_ca_file = "/etc/joy-connect/tls/bff-ca.crt"
 [storage]
 backend = "sqlite"
 data_dir = "/var/lib/joy-connect"
-error_hold = "168h"
+error_hold = "0s"
 
 [storage.sqlite]
 path = "/var/lib/joy-connect/joy-connect.db"

@@ -104,6 +104,7 @@ func runServe(args []string, _, stderr io.Writer, opts runOptions) int {
 		fmt.Fprintf(stderr, "logger init failed: %v\n", err)
 		return 1
 	}
+	logger = logger.With("component", componentName)
 
 	assets, err := fs.Sub(distFS, "dist")
 	if err != nil {
@@ -125,16 +126,25 @@ func runServe(args []string, _, stderr io.Writer, opts runOptions) int {
 	sigCtx, stop := signal.NotifyContext(opts.ctx, os.Interrupt)
 	defer stop()
 
-	logger.Info("starting designer bff", "listen", cfg.Server.Listen, "engine", cfg.Engine.URL)
+	logger.Info("starting designer bff",
+		"version", version.Version,
+		"listen", cfg.Server.Listen,
+		"tls", srv.UseTLS(),
+		"engine", cfg.Engine.URL,
+		"log_level", cfg.Logging.Level,
+		"log_format", cfg.Logging.Format,
+	)
 	if opts.listener != nil {
 		err = srv.Serve(sigCtx, opts.listener)
 	} else {
 		err = srv.ListenAndServe(sigCtx)
 	}
 	if err != nil {
+		logger.Error("designer bff exited with error", "err", err)
 		fmt.Fprintf(stderr, "server exited with error: %v\n", err)
 		return 1
 	}
+	logger.Info("designer bff stopped")
 	return 0
 }
 

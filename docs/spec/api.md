@@ -232,7 +232,7 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 | `GET /flows/{id}/revisions[/{rev}]`, `POST /flows/{id}/rollback` | `flow:read` / `flow:deploy` | rollback creates a new revision |
 | `POST /flows/{id}/deploy|undeploy|redeploy` | `flow:deploy` | async; `grant_pending` blocks |
 | `POST /flows/{id}/start|stop|pause|resume` | `flow:operate` | `stop?mode=drain|force` |
-| `GET /flows/status`, `GET /flows/{id}/status`, `GET /flows/{id}/stats` | `flow:read` | per-flow and per-node counters |
+| `GET /flows/status`, `GET /flows/{id}/status`, `GET /flows/{id}/stats` | `flow:read` | in-memory per-flow and per-node counters returning `stats` (live since deploy), `lifetime_stats` (persisted asynchronously across deploys/restarts), and rolling 60s `history` buckets (`GET /flows/status` is bulk RBAC-scoped with zero SQLite/Parquet reads; session `last_seen_ns` updates are cached in memory and flushed asynchronously) |
 | `GET/PUT /flows/{id}/schema`, `POST /flows/{id}/reindex` | `flow:read` / `flow:write`; reindex `storage:admin` | async (metadata field or payload trigram stage) |
 | `GET/POST /grants` (`?flow_id=&profile_name=`), `POST /grants/{id}/approve`, `DELETE /grants/{id}` | `connection:read` / `connection:write` / `grant:approve` | flow connection grants with four-eyes approval (`approver != requested_by`); see §5.5 |
 | `GET /flows/{id}/links`, `GET /flow-graph` | `flow:read` | cross-flow links filtered by scope |
@@ -244,8 +244,8 @@ Flow grants for connection profiles (`luastd.md` §2.3) are **requested** with `
 
 | Method + path | P | Notes |
 |---|---|---|
-| `GET /flows/{id}/messages` (simple query) and `POST /flows/{id}/messages/search` | `message:read_meta` | payload predicates/projection need `message:read_content`; budgets and truncation per `msglog.md` §8.6 |
-| `GET /flows/{id}/messages/{mid}` | `message:read_meta` | content stages/maps/errors only with `message:read_content` (else stripped fields with `"redacted": true`) |
+| `GET /flows/{id}/messages` (simple query) and `POST /flows/{id}/search` / `POST /flows/{id}/messages/search` | `message:read_meta` | supports `group_by_message: true` for whole-message cursor pagination (`skip_count: true` enables SQLite streaming + Parquet watermark early-stop and omits `total_messages`; omitting `skip_count` computes exact `total_messages` for on-demand `Count`), `connector` allow-list, numeric ranges (`min_message_id`/`max_message_id`, `min_original_message_id`/`max_original_message_id`, `min_send_attempts`/`max_send_attempts`), boolean flags (`has_error`, `has_attachment` via `blob_refs`), `pred_logic: "and" | "or"` for multi-predicate metadata filtering (including SQL-pushed `EXISTS`/`NOT EXISTS` predicates, virtual field `"message_type"`, and per-predicate `ignore_case: true`, which skips case-sensitive stat/Bloom pruning), `metadata_keys` listing distinct live + schema metadata keys via index skip-scan, operator aliases (`exists` → `not_null`, `gte` → `ge`, `lte` → `le`), and flexible `msglog.Value` JSON decoding (structured object or scalar string/number/bool/null); `payload` and multi-stage `payloads[]` (ANDed; `stage: "all"` searches across all 7 content stages, pruning Parquet only when every stage's trigram Bloom rejects the needle) require `message:read_content`, access reason, step-up, and synchronous PHI audit; hits return hop-level `send_attempts`, `error_text`, `ack_code`, and `has_attachment`; budgets and truncation per `msglog.md` §8.6 |
+| `GET /flows/{id}/messages/{mid}` | `message:read_meta` | live store first with automatic Parquet archive fallback by `message_id` range (`Searcher.GetMessageDetail`, decrypting `JCEMSG02:` text columns and payloads); content stages/maps/errors only with `message:read_content`, access reason, step-up, and synchronous PHI audit |
 | `GET /flows/{id}/messages/{mid}/related` | `message:read_meta` | by `correlation_id` across flows the principal can see |
 | `POST /flows/{id}/messages` | `flow:operate` | inject test message; idempotency key |
 | `POST /flows/{id}/messages/{mid}/reprocess`, `POST /flows/{id}/messages/reprocess` | `message:reprocess` | bulk by search body; async |
@@ -321,7 +321,7 @@ States: `pending → running → succeeded | failed | cancelled`. `DELETE /opera
 - Event format: `id: <monotonic>`, `event: <topic>`, `data: <JSON>`; comment heartbeat `:` every 15 s; `retry: 3000`.
 - **Resume:** `Last-Event-ID` replays from a server ring buffer (default 10,000 events or 5 min); beyond that a `resync` event tells the client to refetch state.
 - Back-pressure: per-connection buffer 1,000 events; overflow → connection closed (client reconnects/resyncs). Limits: 5 connections per principal, 500 total (configurable); idle connections of revoked sessions/tokens are closed within 10 s.
-- Event types (data shapes in OpenAPI): `flow.status {flow_id,state,counters,ts}` (throttled ≤ 1/s/flow), `flow.log {flow_id,level,ts,msg}`, `messages {flow_id,message_id,connector,status,ts}`, `operations {id,state,progress}`, `alerts {id,state,severity,text}`, `debug.{sid} {sid,state,node_id,role,line,frames,locals,msg,maps,logs}`, `system {kind,…}` (storage warnings), `resync {}`.
+- Event types (data shapes in OpenAPI): `flow.status {flow_id,state,counters,ts}` (throttled ≤ 1/s/flow), `flow.log {flow_id,level,ts,msg}`, `message.processed {flow_id,message_id,ts_ns,source_node_id,message_type,status,nodes:[{node_id,node_kind,node_seq,status,metadata}]}` (metadata-only on topic `messages`, gated by `message:read_meta`, zero payload bytes), `operations {id,state,progress}`, `alerts {id,state,severity,text}`, `debug.{sid} {sid,state,node_id,role,line,frames,locals,msg,maps,logs}`, `system {kind,…}` (storage warnings), `resync {}`.
 
 ---
 

@@ -1408,6 +1408,41 @@ func TestResetPasswordDeleteUserAndTOTPManagement(t *testing.T) {
 	}
 }
 
+func TestAuthenticateSessionInMemoryLastSeenSlidingTimeout(t *testing.T) {
+	h := newTestHarness(t, nil)
+	ctx := context.Background()
+	u, err := h.svc.CreateUser(ctx, CreateUserInput{Username: "sliding", Password: "Sliding-Strong-Pass-99!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := h.svc.CreateSession(ctx, u.ID, AppViewer, "local", false, false, "127.0.0.1", "ua")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance 20s (< 30m idle): LastSeenAt updates in memory immediately without waiting on DB.
+	h.fc.Advance(20 * time.Second)
+	auth1, _, err := h.svc.AuthenticateSession(ctx, sess.ID, AppViewer)
+	if err != nil {
+		t.Fatalf("AuthenticateSession 1: %v", err)
+	}
+	if !auth1.LastSeenAt.Equal(h.fc.Now().UTC()) {
+		t.Fatalf("expected in-memory LastSeenAt=%v, got %v", h.fc.Now().UTC(), auth1.LastSeenAt)
+	}
+
+	// Advance 29m (still within 30m of the in-memory touch even if DB wasn't rewritten on every 1s tick).
+	h.fc.Advance(29 * time.Minute)
+	if _, _, err := h.svc.AuthenticateSession(ctx, sess.ID, AppViewer); err != nil {
+		t.Fatalf("expected session kept alive by in-memory LastSeenAt, got %v", err)
+	}
+
+	// Advance past idle limit -> expires cleanly and prunes cache.
+	h.fc.Advance(31 * time.Minute)
+	if _, _, err := h.svc.AuthenticateSession(ctx, sess.ID, AppViewer); !errs.HasKind(err, errs.KindUnauthenticated) {
+		t.Fatalf("expected session expired after idle timeout, got %v", err)
+	}
+}
+
 type failingSource struct{}
 
 func (failingSource) Read([]byte) (int, error) { return 0, errs.New(errs.KindInternal, "rng", "fail") }

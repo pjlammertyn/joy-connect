@@ -326,7 +326,7 @@ func DefaultEngineConfig() EngineConfig {
 		Storage: StorageConfig{
 			Backend:   "sqlite",
 			DataDir:   "/var/lib/joy-connect",
-			ErrorHold: Duration(168 * time.Hour),
+			ErrorHold: Duration(0),
 			SQLite: SQLiteConfig{
 				Path:       "/var/lib/joy-connect/joy-connect.db",
 				Durability: "full",

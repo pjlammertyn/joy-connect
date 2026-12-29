@@ -57,11 +57,46 @@ function makeFlowViewerServices(
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
+      if (url.endsWith("/api/v1/flows/status")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                flow_id: "f1",
+                name: "ADT In",
+                revision: 2,
+                state: "STARTED",
+                stats: { flow_id: "f1", received: 12, filtered: 1, queued: 0, sent: 11, errored: 0 },
+                lifetime_stats: { flow_id: "f1", received: 420, filtered: 10, queued: 0, sent: 410, errored: 0 },
+                history: [{ ts_ns: Math.floor(Date.now() / 1000) * 1_000_000_000, received: 5, filtered: 0, sent: 5, errored: 0 }],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
       if (url.includes("/api/v1/flows")) {
-        return new Response(JSON.stringify({ items: [] }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: "f1",
+                name: "ADT In",
+                enabled: true,
+                revision: 2,
+                ui_revision: 1,
+                definition_hash: "h1",
+                created_at: "",
+                updated_at: "",
+                spec: { storage: { preset: "production" }, nodes: [], edges: [] },
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
     },
@@ -96,6 +131,7 @@ function makeFlowViewerServices(
 
 class FlowsViewTestHost extends LitElement {
   services!: AppServices;
+  flowId = "f1";
   initialTab = "canvas";
   private provider!: ContextProvider<typeof appServicesContext>;
 
@@ -110,7 +146,7 @@ class FlowsViewTestHost extends LitElement {
   }
 
   override render() {
-    return html`<jc-viewer-flows-view .flowId=${"f1"} .initialTab=${this.initialTab}></jc-viewer-flows-view>`;
+    return html`<jc-viewer-flows-view .flowId=${this.flowId} .initialTab=${this.initialTab}></jc-viewer-flows-view>`;
   }
 }
 
@@ -229,5 +265,26 @@ describe("jc-viewer-flows-view", () => {
     expect(messagesBtn).toBeUndefined();
     expect(view.shadowRoot!.querySelector("jc-flow-canvas")).toBeTruthy();
     expect(view.shadowRoot!.querySelector("jc-messages-view")).toBeNull();
+  });
+
+  it("renders Activity mini-graph and Live / Lifetime counts in the Viewer flows list", async () => {
+    const requestedUrls: string[] = [];
+    const services = makeFlowViewerServices(requestedUrls, ["flow:read"]);
+    const host = document.createElement("jc-flows-view-test-host") as FlowsViewTestHost;
+    host.services = services;
+    host.flowId = "";
+    document.body.appendChild(host);
+    await host.updateComplete;
+
+    const view = host.shadowRoot!.querySelector("jc-viewer-flows-view") as LitElement;
+    await flush();
+    await view.updateComplete;
+
+    const table = view.shadowRoot!.querySelector("jc-table") as LitElement;
+    await table.updateComplete;
+    const tableText = table.shadowRoot!.textContent ?? "";
+    expect(tableText).toContain("Activity");
+    expect(tableText).toContain("12 / 420");
+    expect(table.shadowRoot!.querySelector("svg.mini-spark-svg")).toBeTruthy();
   });
 });

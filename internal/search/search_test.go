@@ -5,6 +5,8 @@ package search
 import (
 	"cmp"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -61,7 +63,7 @@ func bruteForceOracle(all []oracleRow, q Query, defs map[string]msglog.FieldDef,
 		if len(q.MessageType) > 0 && !containsExact(q.MessageType, h.MessageType) {
 			continue
 		}
-		if !matchPreds(q.Preds, h.Meta, defs) {
+		if !matchPredsWithLogic(q.Preds, q.PredLogic, h.Meta, defs) {
 			continue
 		}
 		if q.Payload != nil {
@@ -314,6 +316,55 @@ func TestSearchEquivalenceOraclePruningPaginationAndEncrypted(t *testing.T) {
 		t.Fatalf("cursor pagination mismatch: got=%v want=%v", pagedKeys, toKeys(fullAll))
 	}
 
+	// Verify GroupByMessage pagination never splits a message's connector rows across pages
+	var groupedTotal int
+	groupedByMsg := make(map[int64]int)
+	gCur := ""
+	gPages := 0
+	for {
+		gp, err := searcher.Search(ctx, Query{
+			FlowID:         flowID,
+			Direction:      DirAsc,
+			Limit:          2,
+			Cursor:         gCur,
+			GroupByMessage: true,
+		})
+		if err != nil {
+			t.Fatalf("GroupByMessage search failed: %v", err)
+		}
+		gPages++
+		if gPages == 1 {
+			groupedTotal = gp.TotalMessages
+			if groupedTotal <= 2 {
+				t.Fatalf("expected > 2 distinct messages in fixture, got %d", groupedTotal)
+			}
+		} else if gp.TotalMessages != groupedTotal {
+			t.Fatalf("TotalMessages drift across pages: got %d want %d", gp.TotalMessages, groupedTotal)
+		}
+		seenThisPage := make(map[int64]struct{})
+		for _, h := range gp.Rows {
+			seenThisPage[h.MessageID] = struct{}{}
+			groupedByMsg[h.MessageID]++
+		}
+		if len(seenThisPage) > 2 {
+			t.Fatalf("GroupByMessage page exceeded message limit 2: got %d distinct messages", len(seenThisPage))
+		}
+		if gp.NextCursor == "" {
+			break
+		}
+		gCur = gp.NextCursor
+	}
+	if len(groupedByMsg) != groupedTotal {
+		t.Fatalf("GroupByMessage unique message count mismatch: got %d want %d", len(groupedByMsg), groupedTotal)
+	}
+	expectedCounts := make(map[int64]int)
+	for _, h := range fullAll {
+		expectedCounts[h.MessageID]++
+	}
+	if !reflect.DeepEqual(groupedByMsg, expectedCounts) {
+		t.Fatalf("GroupByMessage split or dropped connector rows: got=%v want=%v", groupedByMsg, expectedCounts)
+	}
+
 	// Get() across archive and live
 	if got1, err := searcher.Get(ctx, flowID, 5, []string{"sent"}); err != nil || len(got1) != 2 || got1[1].Payloads["sent"] == "" {
 		t.Fatalf("Get archived msg 5 failed: (%+v, %v)", got1, err)
@@ -504,6 +555,892 @@ func TestRequestedPayloadStagesIgnoresEmptyAndWhitespace(t *testing.T) {
 		}
 		if len(hits[0].Payloads) != 0 {
 			t.Fatalf("Get(%d) materialized payloads %+v", mid, hits[0].Payloads)
+		}
+	}
+}
+
+func TestSearchScalarValuesAliasesOrLogicAndMetadataKeys(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "test.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ls, err := livestore.New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := msglog.NewCatalog(db, clk, filepath.Join(tmp, "parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := msglog.NewParquetCodec()
+	flusher, err := msglog.NewFlusher(db, cat, codec, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searcher, err := NewSearcher(db, cat, codec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	flowID := "f-or-search"
+	_, err = cat.UpsertSchemaFields(ctx, flowID, []msglog.FieldDef{
+		{Name: "patient_id", Type: msglog.FieldString, Indexed: true, Active: true},
+		{Name: "sending_facility", Type: msglog.FieldString, Indexed: true, Active: true},
+		{Name: "priority", Type: msglog.FieldInt, Indexed: true, Active: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var nextMID int64
+	addMsg := func(meta map[string]string) int64 {
+		nextMID++
+		mid := nextMID
+		if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+			FlowID: flowID, MessageID: mid, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+			InboundType: "hl7v2", MessageType: "ADT^A01", RawPayload: []byte("MSH|TEST"), Preset: flows.PresetProduction,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+			FlowID: flowID, MessageID: mid, Preset: flows.PresetProduction,
+			Source: livestore.NodeOutcome{NodeID: "in1", NodeKind: "input", Status: livestore.StatusTransformed, Metadata: meta},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return mid
+	}
+
+	// File 1 (archived): only patient_id=MRN_A, sending_facility=FAC_X, priority=1
+	m1 := addMsg(map[string]string{"patient_id": "MRN_A", "sending_facility": "FAC_X", "priority": "1"})
+	if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{Preset: flows.PresetProduction}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+
+	// File 2 (archived): only patient_id=MRN_B, sending_facility=FAC_Y, priority=5
+	m2 := addMsg(map[string]string{"patient_id": "MRN_B", "sending_facility": "FAC_Y", "priority": "5"})
+	if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{Preset: flows.PresetProduction}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+
+	// Live row with an extra undeclared live metadata key.
+	m3 := addMsg(map[string]string{"patient_id": "MRN_C", "sending_facility": "FAC_Z", "priority": "10", "extra_live_key": "yes"})
+
+	// 1. JSON unmarshaling of plain string value + "exists" / "gte" / "lte" aliases.
+	var qScalar Query
+	if err := json.Unmarshal([]byte(`{
+		"flow_id":"f-or-search",
+		"preds":[
+			{"field":"patient_id","op":"eq","values":["MRN_A"]},
+			{"field":"priority","op":"lte","values":["2"]}
+		]
+	}`), &qScalar); err != nil {
+		t.Fatalf("json.Unmarshal scalar query failed: %v", err)
+	}
+	resScalar, err := searcher.Search(ctx, qScalar)
+	if err != nil {
+		t.Fatalf("Search scalar failed: %v", err)
+	}
+	if len(resScalar.Rows) != 1 || resScalar.Rows[0].MessageID != m1 {
+		t.Fatalf("scalar query got %v, want [%d]", resScalar.Rows, m1)
+	}
+
+	var qAliases Query
+	if err := json.Unmarshal([]byte(`{
+		"flow_id":"f-or-search",
+		"preds":[
+			{"field":"extra_live_key","op":"exists"},
+			{"field":"priority","op":"gte","values":[5]}
+		]
+	}`), &qAliases); err != nil {
+		t.Fatalf("json.Unmarshal alias query failed: %v", err)
+	}
+	resAliases, err := searcher.Search(ctx, qAliases)
+	if err != nil {
+		t.Fatalf("Search alias failed: %v", err)
+	}
+	if len(resAliases.Rows) != 1 || resAliases.Rows[0].MessageID != m3 {
+		t.Fatalf("alias query got %v, want [%d]", resAliases.Rows, m3)
+	}
+
+	// 2. MetadataKeys returns sorted union of schema + live keys.
+	wantKeys := []string{"extra_live_key", "patient_id", "priority", "sending_facility"}
+	if !reflect.DeepEqual(resAliases.MetadataKeys, wantKeys) {
+		t.Fatalf("MetadataKeys = %v, want %v", resAliases.MetadataKeys, wantKeys)
+	}
+
+	// 3. OR across archived files + live rows must NOT wrongly prune file matching only branch B.
+	resOr, err := searcher.Search(ctx, Query{
+		FlowID:    flowID,
+		PredLogic: PredLogicOr,
+		Preds: []Pred{
+			{Field: "patient_id", Op: OpEq, Values: []msglog.Value{{Type: msglog.FieldString, S: "MRN_A"}}},
+			{Field: "sending_facility", Op: OpEq, Values: []msglog.Value{{Type: msglog.FieldString, S: "FAC_Y"}}},
+			{Field: "extra_live_key", Op: OpEq, Values: []msglog.Value{{Type: msglog.FieldString, S: "yes"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Search OR failed: %v", err)
+	}
+	gotIDs := make([]int64, len(resOr.Rows))
+	for i, h := range resOr.Rows {
+		gotIDs[i] = h.MessageID
+	}
+	slices.Sort(gotIDs)
+	wantIDs := []int64{m1, m2, m3}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("OR query IDs = %v, want %v", gotIDs, wantIDs)
+	}
+
+	// 4. AND with conflicting predicates returns 0 rows.
+	resAnd, err := searcher.Search(ctx, Query{
+		FlowID:    flowID,
+		PredLogic: PredLogicAnd,
+		Preds: []Pred{
+			{Field: "patient_id", Op: OpEq, Values: []msglog.Value{{Type: msglog.FieldString, S: "MRN_A"}}},
+			{Field: "sending_facility", Op: OpEq, Values: []msglog.Value{{Type: msglog.FieldString, S: "FAC_Y"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Search AND failed: %v", err)
+	}
+	if len(resAnd.Rows) != 0 {
+		t.Fatalf("AND query got %d rows, want 0", len(resAnd.Rows))
+	}
+
+	// 5. Validation errors for invalid pred_logic and unknown op.
+	if _, err := searcher.Search(ctx, Query{FlowID: flowID, PredLogic: "xor"}); !errs.HasKind(err, errs.KindValidation) {
+		t.Fatalf("expected validation error for pred_logic=xor, got %v", err)
+	}
+	if _, err := searcher.Search(ctx, Query{FlowID: flowID, Preds: []Pred{{Field: "patient_id", Op: "bogus"}}}); !errs.HasKind(err, errs.KindValidation) {
+		t.Fatalf("expected validation error for op=bogus, got %v", err)
+	}
+}
+
+func TestSearchEncryptedLiveContentPayloadContains(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "enc-live.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var mk secrets.MasterKey
+	mk.ID = 1
+	copy(mk.Key[:], []byte("0123456789abcdef0123456789abcdef"))
+	kr, err := secrets.NewKeyRing(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls, err := livestore.New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls.SetEncryption(kr, true)
+
+	const flowID = "f-enc-live"
+	const rawHL7 = "MSH|^~\\&|SIM_EHR|DEMO_HOSP|JOY_CONNECT|ENGINE|20261229001706||ORU^R01|SYNC-911|P|2.5.1\rPID|1||MRN817505^^^DEMO^MR||Anderson^Frank||19901018|F"
+	if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+		FlowID: flowID, MessageID: 2779, SourceNodeID: "mllp_receiver", ReceivedAtNs: clk.Now().UnixNano(),
+		InboundType: "hl7v2", MessageType: "ORU^R01", RawPayload: []byte(rawHL7), Preset: flows.PresetDevelopment,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+		FlowID: flowID, MessageID: 2779, Preset: flows.PresetDevelopment,
+		Source: livestore.NodeOutcome{NodeID: "mllp_receiver", NodeKind: "input", Status: livestore.StatusTransformed},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm the stored blob is encrypted with the JCLENC01 envelope.
+	var stored []byte
+	if err := db.Reader().QueryRowContext(ctx, `SELECT payload FROM live_content WHERE flow_id=? AND message_id=2779 AND stage='RAW'`, flowID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(stored), "JCLENC01") {
+		t.Fatalf("expected encrypted JCLENC01 payload, got %q", string(stored))
+	}
+
+	// Searcher WITH keyring decrypts live_content and matches case-insensitively.
+	searcher, err := NewSearcher(db, nil, nil, kr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := searcher.Search(ctx, Query{
+		FlowID:  flowID,
+		Payload: &PayloadPred{Stage: "raw", Contains: "anderson", CaseInsensitive: true},
+		Project: []string{"raw"},
+	})
+	if err != nil {
+		t.Fatalf("encrypted live payload search failed: %v", err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0].MessageID != 2779 {
+		t.Fatalf("got %d rows (%+v), want message 2779", len(res.Rows), res.Rows)
+	}
+	if !strings.Contains(res.Rows[0].Payloads["raw"], "Anderson^Frank") {
+		t.Fatalf("expected decrypted projected payload, got %q", res.Rows[0].Payloads["raw"])
+	}
+
+	// Searcher WITHOUT keyring gracefully counts undecryptable rows instead of failing.
+	noKeySearcher, err := NewSearcher(db, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resNoKey, err := noKeySearcher.Search(ctx, Query{
+		FlowID:  flowID,
+		Payload: &PayloadPred{Stage: "raw", Contains: "Anderson", CaseInsensitive: true},
+	})
+	if err != nil {
+		t.Fatalf("no-key search failed: %v", err)
+	}
+	if len(resNoKey.Rows) != 0 || resNoKey.Stats.UndecryptableRows == 0 {
+		t.Fatalf("expected 0 rows and UndecryptableRows>0, got rows=%d undecryptable=%d", len(resNoKey.Rows), resNoKey.Stats.UndecryptableRows)
+	}
+}
+
+func TestSearchPayloadAllStagesLiveAndArchive(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 4, 3, 10, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "all-stages.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var mk secrets.MasterKey
+	mk.ID = 2
+	copy(mk.Key[:], []byte("abcdef0123456789abcdef0123456789"))
+	kr, err := secrets.NewKeyRing(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls, err := livestore.New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls.SetEncryption(kr, true)
+	cat, err := msglog.NewCatalog(db, clk, filepath.Join(tmp, "parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := msglog.NewParquetCodec()
+	flusher, err := msglog.NewFlusher(db, cat, codec, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searcher, err := NewSearcher(db, cat, codec, kr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const flowID = "f-all-stages"
+	addSentOnlyToken := func(mid int64, rawToken, sentToken string) {
+		if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+			FlowID: flowID, MessageID: mid, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+			InboundType: "hl7v2", RawPayload: []byte("MSH|" + rawToken), Preset: flows.PresetProduction,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+			FlowID: flowID, MessageID: mid, Preset: flows.PresetProduction,
+			Source: livestore.NodeOutcome{
+				NodeID: "in1", NodeKind: "input", Status: livestore.StatusTransformed,
+				Content: []livestore.ContentItem{{Stage: livestore.StageSent, DataType: "hl7v2", Payload: []byte("MSH|" + sentToken)}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Message 1 flushed to encrypted Parquet archive; message 2 remains encrypted in live store.
+	addSentOnlyToken(1, "RAW_ONLY_ALPHA", "SENT_NEEDLE_XYZ")
+	if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{
+		Preset: flows.PresetProduction, EncryptContent: true, KeyRing: kr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	addSentOnlyToken(2, "RAW_ONLY_BETA", "SENT_NEEDLE_XYZ")
+
+	// Searching only "raw" returns 0 matches.
+	resRaw, err := searcher.Search(ctx, Query{
+		FlowID:  flowID,
+		Payload: &PayloadPred{Stage: "raw", Contains: "SENT_NEEDLE_XYZ", CaseInsensitive: true},
+	})
+	if err != nil {
+		t.Fatalf("raw search failed: %v", err)
+	}
+	if len(resRaw.Rows) != 0 {
+		t.Fatalf("raw search got %d rows, want 0", len(resRaw.Rows))
+	}
+
+	// Searching "all" matches BOTH archived (1) and live (2) rows and projects decrypted sent payloads.
+	resAll, err := searcher.Search(ctx, Query{
+		FlowID:  flowID,
+		Payload: &PayloadPred{Stage: "all", Contains: "sent_needle_xyz", CaseInsensitive: true},
+		Project: []string{"sent"},
+	})
+	if err != nil {
+		t.Fatalf("all-stages search failed: %v", err)
+	}
+	if len(resAll.Rows) != 2 {
+		t.Fatalf("all-stages search got %d rows (%+v), want 2", len(resAll.Rows), resAll.Rows)
+	}
+	for _, h := range resAll.Rows {
+		if !strings.Contains(h.Payloads["sent"], "SENT_NEEDLE_XYZ") {
+			t.Fatalf("row %d (%s) missing decrypted sent payload: %+v", h.MessageID, h.Source, h.Payloads)
+		}
+	}
+}
+
+func TestSearchMirthAdvancedFiltersAndHopMetrics(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 4, 4, 10, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "adv-mirth.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ls, err := livestore.New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := msglog.NewCatalog(db, clk, filepath.Join(tmp, "parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := msglog.NewParquetCodec()
+	flusher, err := msglog.NewFlusher(db, cat, codec, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searcher, err := NewSearcher(db, cat, codec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const flowID = "f-mirth-adv"
+	seedSchema := msglog.Schema{
+		FlowID:  flowID,
+		Version: 1,
+		Fields: []msglog.FieldDef{
+			{Name: "facility", Type: msglog.FieldString, Indexed: true, CaseInsens: false, Active: true},
+		},
+	}
+	if _, err := cat.UpsertSchemaFields(ctx, flowID, seedSchema.Fields); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write one archived Parquet file with msg 1 (reprocessed from 900, facility="NorthWing", ADT^A01, send_attempts=3, ERROR MSA|AE)
+	// and msg 2 (facility="SouthWing", ORU^R01, send_attempts=1, SENT).
+	t1 := clk.Now().UnixNano()
+	mtADT := "ADT^A01"
+	mtORU := "ORU^R01"
+	errTrace1 := "NACK (AE): rejected patient"
+	archiveRows := []msglog.Row{
+		{
+			MessageID: 1, OriginalMessageID: 900, NodeSeq: 1, NodeID: "out_mllp", NodeKind: "output", NodeName: "MLLP Out",
+			TsNs: t1, CompletedTsNs: t1 + int64(25*time.Millisecond), Status: "ERROR", MessageType: &mtADT,
+			SendAttempts: 3, ErrorTrace: &errTrace1, ServerID: "node-1",
+			Payloads: [7][]byte{0: []byte("RAW_ALPHA_NEEDLE"), 2: []byte("XFORM_ONE_NEEDLE")},
+			Meta:     map[string]msglog.Value{"facility": {Type: msglog.FieldString, S: "NorthWing"}},
+		},
+		{
+			MessageID: 2, NodeSeq: 1, NodeID: "out_http", NodeKind: "output", NodeName: "HTTP Out",
+			TsNs: t1 + int64(time.Second), CompletedTsNs: t1 + int64(1010*time.Millisecond), Status: "SENT", MessageType: &mtORU,
+			SendAttempts: 1, ServerID: "node-1",
+			Payloads:     [7][]byte{0: []byte("RAW_ALPHA_NEEDLE"), 2: []byte("XFORM_TWO_NEEDLE")},
+			Meta:         map[string]msglog.Value{"facility": {Type: msglog.FieldString, S: "SouthWing"}},
+		},
+	}
+	pf, err := codec.WriteFile(ctx, seedSchema, archiveRows, msglog.WriteOptions{
+		DataDir: cat.DataDir(), Clock: clk, IDGen: idg,
+		TrigramStages: []string{"raw", "transformed"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pf.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.ReplaceFilesAndDeleteObsolete(ctx, flowID, &pf.Info, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add live msg 10 (facility="WestClinic", ADT^A08, error_text set, send_attempts=2)
+	// and live msg 11 (facility="EastClinic", FHIR:Patient, SENT, send_attempts=0, with blob attachment).
+	_ = flusher
+	clk.Advance(time.Minute)
+	if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+		FlowID: flowID, MessageID: 10, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+		InboundType: "hl7v2", MessageType: "ADT^A08", RawPayload: []byte("RAW_ALPHA_NEEDLE LIVE10"), Preset: flows.PresetDevelopment,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+		FlowID: flowID, MessageID: 10, Preset: flows.PresetDevelopment,
+		Source: livestore.NodeOutcome{
+			NodeID: "in1", NodeKind: "input", Status: livestore.StatusTransformed,
+			Metadata: map[string]string{"facility": "WestClinic"},
+			Content:  []livestore.ContentItem{{Stage: livestore.StageTransformed, DataType: "hl7v2", Payload: []byte("XFORM_ONE_NEEDLE LIVE10")}},
+		},
+		Children: []livestore.NodeOutcome{{
+			NodeID: "out_mllp", NodeKind: "output", NodeSeq: 1, Status: livestore.StatusError, ErrorText: "MSA|AE|10|bad segment",
+			Metadata: map[string]string{"facility": "WestClinic"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Submit(ctx, sqlite.Unit{
+		Flow: flowID, Prio: sqlite.PrioHigh,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE live_node_messages SET send_attempts=2 WHERE flow_id=? AND message_id=10 AND node_id='out_mllp'`, flowID)
+			return err
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Advance(time.Second)
+	if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+		FlowID: flowID, MessageID: 11, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+		InboundType: "fhir", MessageType: "Patient", RawPayload: []byte("RAW_ALPHA_NEEDLE LIVE11"), Preset: flows.PresetDevelopment,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+		FlowID: flowID, MessageID: 11, Preset: flows.PresetDevelopment,
+		Source: livestore.NodeOutcome{
+			NodeID: "in1", NodeKind: "input", Status: livestore.StatusSent,
+			Metadata: map[string]string{"facility": "EastClinic"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attach a blob to archived msg 2 and live msg 11.
+	sha := strings.Repeat("a", 64)
+	if err := db.Submit(ctx, sqlite.Unit{
+		Flow: flowID, Prio: sqlite.PrioHigh,
+		Fn: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO blobs(sha256, size_bytes, created_at_ns) VALUES (?, 128, ?)`, sha, t1); err != nil {
+				return err
+			}
+			for _, owner := range []string{flowID + "/2/out_http", flowID + "/11/in1"} {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO blob_refs(sha256, owner_kind, owner_id, created_at_ns) VALUES (?, 'message', ?, ?)`, sha, owner, t1); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	i64 := func(v int64) *int64 { return &v }
+	i32 := func(v int32) *int32 { return &v }
+
+	// 1. IgnoreCase on case-sensitive Parquet column must NOT falsely prune archive file.
+	resCI, err := searcher.Search(ctx, Query{
+		FlowID: flowID,
+		Preds: []Pred{{
+			Field: "facility", Op: OpEq, IgnoreCase: true,
+			Values: []msglog.Value{{Type: msglog.FieldString, S: "northwing"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ignore_case search failed: %v", err)
+	}
+	if len(resCI.Rows) != 1 || resCI.Rows[0].MessageID != 1 {
+		t.Fatalf("ignore_case got %+v, want message 1", resCI.Rows)
+	}
+	if resCI.Rows[0].SendAttempts != 3 || resCI.Rows[0].AckCode != "AE" || !strings.Contains(resCI.Rows[0].ErrorText, "rejected patient") {
+		t.Fatalf("unexpected archive hop metrics: %+v", resCI.Rows[0])
+	}
+
+	// 2. Virtual metadata field "message_type" with IgnoreCase + contains across live and archive.
+	resMT, err := searcher.Search(ctx, Query{
+		FlowID: flowID,
+		Preds: []Pred{{
+			Field: "message_type", Op: OpContains, IgnoreCase: true,
+			Values: []msglog.Value{{Type: msglog.FieldString, S: "adt^"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("message_type pred search failed: %v", err)
+	}
+	if len(resMT.Rows) != 3 { // msg 1 (archive out_mllp), msg 10 (live in1 + out_mllp)
+		t.Fatalf("message_type pred got %d rows (%+v), want 3", len(resMT.Rows), resMT.Rows)
+	}
+
+	// 3. MessageID range, OriginalMessageID range, and SendAttempts range.
+	resMID, err := searcher.Search(ctx, Query{
+		FlowID: flowID, MinMessageID: i64(2), MaxMessageID: i64(10), GroupByMessage: true,
+	})
+	if err != nil {
+		t.Fatalf("message_id range failed: %v", err)
+	}
+	if resMID.TotalMessages != 2 {
+		t.Fatalf("message_id range got %d messages, want 2 (msgs 2 and 10)", resMID.TotalMessages)
+	}
+
+	resOrig, err := searcher.Search(ctx, Query{
+		FlowID: flowID, MinOriginalMessageID: i64(899), MaxOriginalMessageID: i64(901),
+	})
+	if err != nil {
+		t.Fatalf("original_message_id range failed: %v", err)
+	}
+	if len(resOrig.Rows) != 1 || resOrig.Rows[0].MessageID != 1 {
+		t.Fatalf("original_message_id got %+v, want msg 1", resOrig.Rows)
+	}
+
+	resAtt, err := searcher.Search(ctx, Query{
+		FlowID: flowID, MinSendAttempts: i32(2), MaxSendAttempts: i32(3),
+	})
+	if err != nil {
+		t.Fatalf("send_attempts range failed: %v", err)
+	}
+	if len(resAtt.Rows) != 2 {
+		t.Fatalf("send_attempts 2..3 got %d rows (%+v), want 2 (msg 1 + msg 10 out_mllp)", len(resAtt.Rows), resAtt.Rows)
+	}
+
+	// 4. HasError matches archive ERROR (msg 1) and live ERROR node (msg 10 out_mllp).
+	resErr, err := searcher.Search(ctx, Query{FlowID: flowID, HasError: true})
+	if err != nil {
+		t.Fatalf("has_error failed: %v", err)
+	}
+	if len(resErr.Rows) != 2 {
+		t.Fatalf("has_error got %d rows (%+v), want 2", len(resErr.Rows), resErr.Rows)
+	}
+	for _, h := range resErr.Rows {
+		if h.MessageID == 10 && h.AckCode != "AE" {
+			t.Fatalf("expected live msg 10 ACK code AE, got %+v", h)
+		}
+	}
+
+	// 5. HasAttachment matches archived msg 2 and live msg 11 only.
+	resBlob, err := searcher.Search(ctx, Query{FlowID: flowID, HasAttachment: true, GroupByMessage: true})
+	if err != nil {
+		t.Fatalf("has_attachment failed: %v", err)
+	}
+	if resBlob.TotalMessages != 2 || len(resBlob.Rows) != 2 {
+		t.Fatalf("has_attachment got total=%d rows=%+v, want 2", resBlob.TotalMessages, resBlob.Rows)
+	}
+
+	// 6. Multi-stage Payloads (AND semantics across raw + transformed) matches msg 1 (archive) and msg 10 (live in1).
+	resMulti, err := searcher.Search(ctx, Query{
+		FlowID: flowID,
+		Payloads: []PayloadPred{
+			{Stage: "raw", Contains: "alpha_needle", CaseInsensitive: true},
+			{Stage: "transformed", Contains: "XFORM_ONE_NEEDLE"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("multi-stage payloads failed: %v", err)
+	}
+	if len(resMulti.Rows) != 2 {
+		t.Fatalf("multi-stage payloads got %d rows (%+v), want 2", len(resMulti.Rows), resMulti.Rows)
+	}
+}
+
+func TestSearchSkipCountWatermarkEarlyStopAndMetaPushdown(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 4, 5, 10, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "fast-search.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ls, err := livestore.New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := msglog.NewCatalog(db, clk, filepath.Join(tmp, "parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := msglog.NewParquetCodec()
+	flusher, err := msglog.NewFlusher(db, cat, codec, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searcher, err := NewSearcher(db, cat, codec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const flowID = "f-fast-wm"
+	writeLive := func(mid int64, mrn, fac, mType string) {
+		clk.Advance(time.Second)
+		if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+			FlowID: flowID, MessageID: mid, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+			InboundType: "hl7v2", MessageType: mType, RawPayload: []byte("MSH|" + mrn), Preset: flows.PresetDevelopment,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+			FlowID: flowID, MessageID: mid, Preset: flows.PresetDevelopment,
+			Source: livestore.NodeOutcome{
+				NodeID: "in1", NodeKind: "input", Status: livestore.StatusSent,
+				Metadata: map[string]string{"patient_id": mrn, "facility": fac},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Write 3 separate archived Parquet files (oldest: 1..2, middle: 3..4, newest: 5..6).
+	for batch := 0; batch < 3; batch++ {
+		base := int64(batch*2 + 1)
+		writeLive(base, "MRN_ARCH_"+strconv.FormatInt(base, 10), "FAC_A", "ADT^A01")
+		writeLive(base+1, "MRN_ARCH_"+strconv.FormatInt(base+1, 10), "FAC_B", "ORU^R01")
+		if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{Preset: flows.PresetDevelopment}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Add 5 newest messages in the live store (7..11).
+	writeLive(7, "MRN_L7", "FAC_A", "ADT^A01")
+	writeLive(8, "MRN_L8", "FAC_B", "ORU^R01")
+	writeLive(9, "MRN_L9", "FAC_A", "ADT^A08")
+	writeLive(10, "MRN_L10", "FAC_C", "Patient")
+	writeLive(11, "MRN_L11", "FAC_A", "ADT^A01")
+
+	// 1. SkipCount with Limit=2 must stop inside live store and open 0 Parquet files!
+	fastRes, err := searcher.Search(ctx, Query{
+		FlowID: flowID, Direction: DirDesc, Limit: 2, GroupByMessage: true, SkipCount: true,
+	})
+	if err != nil {
+		t.Fatalf("fast skip_count search failed: %v", err)
+	}
+	if fastRes.TotalMessages != 0 {
+		t.Fatalf("skip_count must omit TotalMessages, got %d", fastRes.TotalMessages)
+	}
+	if fastRes.Stats.FilesOpened != 0 {
+		t.Fatalf("expected watermark early-stop to open 0 Parquet files, opened %d", fastRes.Stats.FilesOpened)
+	}
+	if len(fastRes.Rows) != 2 || fastRes.Rows[0].MessageID != 11 || fastRes.Rows[1].MessageID != 10 {
+		t.Fatalf("unexpected page 1 rows: %+v", fastRes.Rows)
+	}
+	if fastRes.NextCursor == "" {
+		t.Fatalf("expected NextCursor on page 1")
+	}
+
+	// 2. Compare page 1 with SkipCount=false (exact count=11).
+	fullRes, err := searcher.Search(ctx, Query{
+		FlowID: flowID, Direction: DirDesc, Limit: 2, GroupByMessage: true, SkipCount: false,
+	})
+	if err != nil {
+		t.Fatalf("full search failed: %v", err)
+	}
+	if fullRes.TotalMessages != 11 {
+		t.Fatalf("full TotalMessages = %d, want 11", fullRes.TotalMessages)
+	}
+	if fullRes.NextCursor != fastRes.NextCursor {
+		t.Fatalf("cursor mismatch: fast=%q full=%q", fastRes.NextCursor, fullRes.NextCursor)
+	}
+
+	// 3. Recursive CTE metadata keys returns exact sorted distinct keys.
+	if !reflect.DeepEqual(fastRes.MetadataKeys, []string{"facility", "patient_id"}) {
+		t.Fatalf("MetadataKeys = %+v, want [facility patient_id]", fastRes.MetadataKeys)
+	}
+
+	// 4. SQL metadata push-down parity (AND, OR, ignore_case, message_type, contains, prefix).
+	resPush, err := searcher.Search(ctx, Query{
+		FlowID:    flowID,
+		PredLogic: PredLogicAnd,
+		Preds: []Pred{
+			{Field: "facility", Op: OpEq, IgnoreCase: true, Values: []msglog.Value{{Type: msglog.FieldString, S: "fac_a"}}},
+			{Field: "message_type", Op: OpPrefix, IgnoreCase: true, Values: []msglog.Value{{Type: msglog.FieldString, S: "adt"}}},
+		},
+		GroupByMessage: true,
+	})
+	if err != nil {
+		t.Fatalf("pushdown search failed: %v", err)
+	}
+	if resPush.TotalMessages != 6 { // archive 1,3,5 + live 7,9,11
+		t.Fatalf("pushdown AND got %d messages, want 6", resPush.TotalMessages)
+	}
+
+	// OR across live metadata + virtual message_type.
+	resOr, err := searcher.Search(ctx, Query{
+		FlowID:    flowID,
+		PredLogic: PredLogicOr,
+		Preds: []Pred{
+			{Field: "patient_id", Op: OpContains, Values: []msglog.Value{{Type: msglog.FieldString, S: "L10"}}},
+			{Field: "facility", Op: OpEq, Values: []msglog.Value{{Type: msglog.FieldString, S: "FAC_B"}}},
+		},
+		GroupByMessage: true,
+	})
+	if err != nil {
+		t.Fatalf("pushdown OR failed: %v", err)
+	}
+	if resOr.TotalMessages != 5 { // archive 2,4,6 + live 8,10
+		t.Fatalf("pushdown OR got %d messages, want 5", resOr.TotalMessages)
+	}
+}
+
+func TestGetMessageDetailArchivedPlainAndEncrypted(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC))
+	idg := ids.NewGenerator(clk, nil)
+
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(tmp, "detail.db"), Durability: sqlite.DurabilityNormal, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ls, err := livestore.New(db, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := msglog.NewCatalog(db, clk, filepath.Join(tmp, "parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := msglog.NewParquetCodec()
+	flusher, err := msglog.NewFlusher(db, cat, codec, clk, idg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mk secrets.MasterKey
+	mk.ID = 7
+	copy(mk.Key[:], []byte("0123456789abcdef0123456789abcdef"))
+	kr, err := secrets.NewKeyRing(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	searcher, err := NewSearcher(db, cat, codec, kr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searcherNoKey, err := NewSearcher(db, cat, codec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recordAndFlush := func(flowID string, mid int64, encrypt bool) {
+		rawMsg := []byte("MSH|^~\\&|SIM|HOSP|JC|ENG|20261229||ADT^A08|CTRL1|P|2.5.1\rPID|1||MRN-ARCH\r")
+		if err := ls.RecordReceiptT1(ctx, livestore.ReceiptInput{
+			FlowID: flowID, MessageID: mid, SourceNodeID: "in1", ReceivedAtNs: clk.Now().UnixNano(),
+			InboundType: "hl7v2", MessageType: "ADT^A08", RawPayload: rawMsg, Preset: flows.PresetDevelopment,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ls.CommitFanoutT2(ctx, livestore.FanoutInput{
+			FlowID: flowID, MessageID: mid, Preset: flows.PresetDevelopment,
+			Source: livestore.NodeOutcome{
+				NodeID: "in1", NodeKind: "input", Status: livestore.StatusTransformed,
+				Metadata: map[string]string{"patient_id": "MRN-ARCH"},
+				Maps:     map[string]map[string]any{"source": {"src_key": "src_val"}},
+			},
+			Children: []livestore.NodeOutcome{{
+				NodeID: "out1", NodeKind: "output", NodeSeq: 1, Status: livestore.StatusError,
+				ErrorText: "AE downstream timeout", ErrorTrace: "AE downstream timeout\nline2",
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var ring *secrets.KeyRing
+		if encrypt {
+			ring = kr
+		}
+		// Flush immediately by resolving / advancing beyond ErrorHold=0.
+		if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{
+			Preset:         flows.PresetDevelopment,
+			EncryptContent: encrypt,
+			KeyRing:        ring,
+			ErrorHold:      0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Advance clock once so updated_at_ns < holdCutoffNs for ERROR row if needed.
+		clk.Advance(time.Second)
+		if _, err := flusher.FlushFlow(ctx, flowID, msglog.FlushOptions{
+			Preset:         flows.PresetDevelopment,
+			EncryptContent: encrypt,
+			KeyRing:        ring,
+			ErrorHold:      0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Plain archived message
+	recordAndFlush("f-plain", 42, false)
+	metaOnly, err := searcher.GetMessageDetail(ctx, "f-plain", 42, false)
+	if err != nil {
+		t.Fatalf("plain GetMessageDetail(false): %v", err)
+	}
+	if metaOnly.Envelope.MessageID != 42 || metaOnly.Envelope.Status != "ERROR" || metaOnly.Envelope.SourceNodeID != "in1" {
+		t.Fatalf("unexpected plain envelope: %+v", metaOnly.Envelope)
+	}
+	if len(metaOnly.Nodes) != 2 || metaOnly.Nodes[0].Metadata["patient_id"] != "MRN-ARCH" {
+		t.Fatalf("unexpected plain nodes: %+v", metaOnly.Nodes)
+	}
+	if len(metaOnly.Nodes[0].Content) != 0 || metaOnly.Nodes[0].Maps["source"]["src_key"] != "src_val" {
+		t.Fatalf("expected no content and valid maps on metaOnly: %+v", metaOnly.Nodes[0])
+	}
+	withContent, err := searcher.GetMessageDetail(ctx, "f-plain", 42, true)
+	if err != nil {
+		t.Fatalf("plain GetMessageDetail(true): %v", err)
+	}
+	rawDTO, ok := withContent.Nodes[0].Content["RAW"]
+	if !ok || rawDTO.DataType != "hl7v2" || !strings.Contains(rawDTO.Payload, "MRN-ARCH") {
+		t.Fatalf("unexpected RAW payload DTO: %+v", withContent.Nodes[0].Content)
+	}
+	if _, err := searcher.GetMessageDetail(ctx, "f-plain", 9999, false); !errs.HasKind(err, errs.KindNotFound) {
+		t.Fatalf("expected KindNotFound for missing message, got %v", err)
+	}
+
+	// Encrypted archived message
+	recordAndFlush("f-enc", 99, true)
+	encDetail, err := searcher.GetMessageDetail(ctx, "f-enc", 99, true)
+	if err != nil {
+		t.Fatalf("encrypted GetMessageDetail(true): %v", err)
+	}
+	if encRaw := encDetail.Nodes[0].Content["RAW"].Payload; !strings.Contains(encRaw, "MRN-ARCH") {
+		t.Fatalf("expected decrypted RAW payload, got %q", encRaw)
+	}
+	if encDetail.Nodes[0].Maps["source"]["src_key"] != "src_val" {
+		t.Fatalf("expected decrypted maps, got %+v", encDetail.Nodes[0].Maps)
+	}
+	if strings.Contains(encDetail.Nodes[1].ErrorTrace, "JCEMSG02:") || !strings.Contains(encDetail.Nodes[1].ErrorTrace, "AE downstream timeout") {
+		t.Fatalf("expected decrypted error trace, got %q", encDetail.Nodes[1].ErrorTrace)
+	}
+
+	// Search without KeyRing must never leak raw JCEMSG02: ciphertext in ErrorText.
+	noKeyRes, err := searcherNoKey.Search(ctx, Query{FlowID: "f-enc", Limit: 10})
+	if err != nil {
+		t.Fatalf("no-key Search: %v", err)
+	}
+	for _, h := range noKeyRes.Rows {
+		if strings.Contains(h.ErrorText, "JCEMSG02:") {
+			t.Fatalf("leaked raw JCEMSG02 ciphertext in Hit.ErrorText: %q", h.ErrorText)
 		}
 	}
 }

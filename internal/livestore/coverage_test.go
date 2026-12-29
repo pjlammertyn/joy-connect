@@ -339,8 +339,8 @@ func TestClosedDBErrorBranches(t *testing.T) {
 	if _, err := st.loadContent(ctx, "f", 1, "n"); err == nil {
 		t.Error("expected loadContent error")
 	}
-	if _, err := st.GetFlowStats(ctx, "f"); err == nil {
-		t.Error("expected GetFlowStats error")
+	if st2, err := st.GetFlowStats(ctx, "f"); err != nil || st2.FlowID != "f" {
+		t.Errorf("expected in-memory GetFlowStats to succeed on closed DB, got %+v err=%v", st2, err)
 	}
 	if _, err := st.CreateLibrary(ctx, "n", "d", "c"); err == nil {
 		t.Error("expected CreateLibrary error")

@@ -58,6 +58,11 @@ func (s *Server) ReloadTLS() error {
 	return s.srv.ReloadTLS()
 }
 
+// UseTLS reports whether TLS is configured on this BFF server.
+func (s *Server) UseTLS() bool {
+	return s.srv.UseTLS()
+}
+
 // Shutdown gracefully drains active BFF requests.
 func (s *Server) Shutdown(ctx context.Context) error {
 	return s.srv.Shutdown(ctx)

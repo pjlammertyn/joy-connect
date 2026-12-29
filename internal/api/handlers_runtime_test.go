@@ -238,6 +238,9 @@ func TestRuntimeRoutesEndToEndAndPHIGating(t *testing.T) {
 	if st := doReq(adminCookie, adminCSRF, http.MethodGet, "/api/v1/flows/"+fl.ID+"/status", nil); st.Code != http.StatusOK {
 		t.Fatalf("status = %d", st.Code)
 	}
+	if allSt := doReq(adminCookie, "", http.MethodGet, "/api/v1/flows/status", nil); allSt.Code != http.StatusOK || !strings.Contains(allSt.Body.String(), fl.ID) {
+		t.Fatalf("listFlowStatuses = %d %s", allSt.Code, allSt.Body.String())
+	}
 
 	sub, err := mgr.SubmitMessage(ctx, fl.ID, "in1", []byte("MSH|^~\\&|A|B|C|D|2025||ADT^A01|M1|P|2.5.1\rPID|1||PAT9\r"), nil)
 	if err != nil {

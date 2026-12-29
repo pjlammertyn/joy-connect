@@ -25,6 +25,23 @@ import (
 
 const encTextColPrefix = "JCEMSG02:"
 
+// DecryptTextColumn decrypts a JCEMSG02:-prefixed text column value (e.g., error_trace, maps_json).
+// Values without the prefix are returned unchanged.
+func DecryptTextColumn(kr *secrets.KeyRing, flowID, fileID, col string, msgID int64, nodeID, raw string) (string, error) {
+	if !strings.HasPrefix(raw, encTextColPrefix) {
+		return raw, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(raw, encTextColPrefix))
+	if err != nil {
+		return "", errs.Wrap(errs.KindValidation, "invalid_encrypted_"+col, "decode encrypted "+col, err)
+	}
+	plain, err := DecryptPayload(kr, flowID, fileID, col, msgID, nodeID, decoded)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
 // WriteOptions controls formatting, encryption, and Bloom limits during Parquet file generation.
 type WriteOptions struct {
 	DataDir                   string
@@ -1032,32 +1049,16 @@ func (h *parquetFileHandle) ReadAllRows(ctx context.Context, rowGroupIdx int, kr
 			r.MessageType = &s
 		}
 		if c, ok := rowMap["error_trace"]; ok && !c.Null {
-			s := c.S
-			if strings.HasPrefix(s, encTextColPrefix) {
-				raw, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, encTextColPrefix))
-				if decErr != nil {
-					return nil, errs.Wrap(errs.KindValidation, "invalid_encrypted_error_trace", "decode encrypted error_trace", decErr)
-				}
-				plain, pErr := DecryptPayload(kr, h.schema.FlowID, h.schema.FileID, "error_trace", r.MessageID, r.NodeID, raw)
-				if pErr != nil {
-					return nil, pErr
-				}
-				s = string(plain)
+			s, dErr := DecryptTextColumn(kr, h.schema.FlowID, h.schema.FileID, "error_trace", r.MessageID, r.NodeID, c.S)
+			if dErr != nil {
+				return nil, dErr
 			}
 			r.ErrorTrace = &s
 		}
 		if c, ok := rowMap["maps_json"]; ok && !c.Null {
-			s := c.S
-			if strings.HasPrefix(s, encTextColPrefix) {
-				raw, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, encTextColPrefix))
-				if decErr != nil {
-					return nil, errs.Wrap(errs.KindValidation, "invalid_encrypted_maps_json", "decode encrypted maps_json", decErr)
-				}
-				plain, pErr := DecryptPayload(kr, h.schema.FlowID, h.schema.FileID, "maps_json", r.MessageID, r.NodeID, raw)
-				if pErr != nil {
-					return nil, pErr
-				}
-				s = string(plain)
+			s, dErr := DecryptTextColumn(kr, h.schema.FlowID, h.schema.FileID, "maps_json", r.MessageID, r.NodeID, c.S)
+			if dErr != nil {
+				return nil, dErr
 			}
 			r.MapsJSON = &s
 		}

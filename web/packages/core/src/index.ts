@@ -10,6 +10,7 @@ export * from "./flows/outline.js";
 export * from "./flows/canvas-layout.js";
 export * from "./flows/jc-flow-core.js";
 export * from "./flows/rule-compiler.js";
+export * from "./highlight/payload-highlight.js";
 export * from "./hl7/hl7-parser.js";
 export * from "./i18n/i18n.js";
 export * from "./router/router.js";

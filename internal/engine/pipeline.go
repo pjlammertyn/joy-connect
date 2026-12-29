@@ -44,6 +44,93 @@ type SubmitResult struct {
 	Status    string `json:"status"`
 }
 
+// MessageNodeEvent describes metadata-only per-node execution status emitted over SSE (no payload bytes).
+type MessageNodeEvent struct {
+	NodeID   string            `json:"node_id"`
+	NodeKind string            `json:"node_kind"`
+	NodeSeq  int               `json:"node_seq"`
+	Status   string            `json:"status"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// MessageProcessedEvent is emitted on `message.processed` SSE updates with metadata only (zero PHI payloads).
+type MessageProcessedEvent struct {
+	FlowID       string             `json:"flow_id"`
+	MessageID    int64              `json:"message_id"`
+	TsNs         int64              `json:"ts_ns"`
+	SourceNodeID string             `json:"source_node_id"`
+	MessageType  string             `json:"message_type,omitempty"`
+	Status       string             `json:"status"`
+	Nodes        []MessageNodeEvent `json:"nodes,omitempty"`
+}
+
+func messageStatusPriority(status string) int {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case livestore.StatusError:
+		return 6
+	case livestore.StatusQueued:
+		return 5
+	case livestore.StatusSent:
+		return 4
+	case livestore.StatusFiltered:
+		return 3
+	case livestore.StatusTransformed:
+		return 2
+	case livestore.StatusReceived:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func computeEnvelopeStatus(sourceStatus string, nodes []MessageNodeEvent) string {
+	best := sourceStatus
+	bestPrio := messageStatusPriority(best)
+	for _, nd := range nodes {
+		if p := messageStatusPriority(nd.Status); p > bestPrio {
+			best = nd.Status
+			bestPrio = p
+		}
+	}
+	if best == "" {
+		return livestore.StatusReceived
+	}
+	return best
+}
+
+func buildMessageProcessedEvent(flowID string, msgID, tsNs int64, sourceNodeID, msgType, sourceStatus string, sourceMeta map[string]string, children []livestore.NodeOutcome, updatedNodeStatus map[string]string) MessageProcessedEvent {
+	nodes := make([]MessageNodeEvent, 0, 1+len(children))
+	nodes = append(nodes, MessageNodeEvent{
+		NodeID:   sourceNodeID,
+		NodeKind: "input",
+		NodeSeq:  0,
+		Status:   sourceStatus,
+		Metadata: cloneStrMap(sourceMeta),
+	})
+	for _, ch := range children {
+		st := ch.Status
+		if upd, ok := updatedNodeStatus[ch.NodeID]; ok && upd != "" {
+			st = upd
+		}
+		nodes = append(nodes, MessageNodeEvent{
+			NodeID:   ch.NodeID,
+			NodeKind: ch.NodeKind,
+			NodeSeq:  ch.NodeSeq,
+			Status:   st,
+			Metadata: cloneStrMap(ch.Metadata),
+		})
+	}
+	return MessageProcessedEvent{
+		FlowID:       flowID,
+		MessageID:    msgID,
+		TsNs:         tsNs,
+		SourceNodeID: sourceNodeID,
+		MessageType:  msgType,
+		Status:       computeEnvelopeStatus(sourceStatus, nodes),
+		Nodes:        nodes,
+	}
+}
+
 // SubmitMessage injects a raw payload into a deployed flow's first (or matching) input node and awaits DAG completion.
 func (m *Manager) SubmitMessage(ctx context.Context, flowID, inputNodeID string, raw []byte, sourceMap map[string]string) (SubmitResult, error) {
 	m.mu.RLock()
@@ -95,13 +182,72 @@ func (m *Manager) SubmitMessage(ctx context.Context, flowID, inputNodeID string,
 	}, notice.err
 }
 
-// ReprocessMessage loads stored RAW content and executes the Flow DAG cleanly as a new message ID.
+// ReprocessMessage loads stored RAW content (from live SQLite, falling back to Parquet archive)
+// and executes the Flow DAG cleanly as a new message ID.
 func (m *Manager) ReprocessMessage(ctx context.Context, flowID string, origMessageID int64) (SubmitResult, error) {
 	srcNode, raw, srcMap, err := m.live.LoadRawForReprocess(ctx, flowID, origMessageID)
+	if err != nil && errs.HasKind(err, errs.KindNotFound) {
+		m.mu.RLock()
+		loader := m.archiveLoader
+		m.mu.RUnlock()
+		if loader != nil {
+			det, aErr := loader.GetMessageDetail(ctx, flowID, origMessageID, true)
+			if aErr != nil {
+				return SubmitResult{}, aErr
+			}
+			srcNode = det.Envelope.SourceNodeID
+			var rawFound bool
+			for _, nd := range det.Nodes {
+				if nd.NodeID == srcNode || srcNode == "" {
+					if dto, ok := nd.Content["RAW"]; ok {
+						srcNode = nd.NodeID
+						raw = []byte(dto.Payload)
+						rawFound = true
+						srcMap = extractStringSourceMap(nd.Maps)
+						break
+					}
+				}
+			}
+			if !rawFound {
+				for _, nd := range det.Nodes {
+					if dto, ok := nd.Content["RAW"]; ok {
+						srcNode = nd.NodeID
+						raw = []byte(dto.Payload)
+						rawFound = true
+						srcMap = extractStringSourceMap(nd.Maps)
+						break
+					}
+				}
+			}
+			if !rawFound {
+				return SubmitResult{}, errs.New(errs.KindNotFound, "raw_content_not_found", fmt.Sprintf("RAW payload for message %d not stored", origMessageID))
+			}
+			err = nil
+		}
+	}
 	if err != nil {
 		return SubmitResult{}, err
 	}
 	return m.SubmitMessage(ctx, flowID, srcNode, raw, srcMap)
+}
+
+func extractStringSourceMap(mapsByScope map[string]map[string]any) map[string]string {
+	out := make(map[string]string)
+	src, ok := mapsByScope["source"]
+	if !ok {
+		return out
+	}
+	for k, v := range src {
+		if v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			out[k] = s
+		} else {
+			out[k] = fmt.Sprint(v)
+		}
+	}
+	return out
 }
 
 func (m *Manager) enqueueInbound(ctx context.Context, df *deployedFlow, inputNode flows.Node, raw []byte, sourceMap map[string]string, ackPolicy string) (int64, chan completionNotice, error) {
@@ -161,6 +307,13 @@ func (m *Manager) enqueueInbound(ctx context.Context, df *deployedFlow, inputNod
 	}); err != nil {
 		return 0, nil, err
 	}
+
+	m.logger().Debug("message ingested",
+		"flow_id", df.flow.ID,
+		"message_id", msgID,
+		"source_node", inputNode.ID,
+		"message_type", msgType,
+	)
 
 	var waitCh chan completionNotice
 	if ackPolicy != "ON_RECEIPT_STORED" {
@@ -227,6 +380,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 			DisableGlobalMap: disableGM,
 		})
 		if err != nil {
+			m.logger().Warn("message script error", "flow_id", df.flow.ID, "message_id", msgID, "node_id", inputNode.ID, "stage", "preprocess", "err", err)
 			m.failSource(ctx, df, inputNode, msgID, msgType, err)
 			return
 		}
@@ -274,6 +428,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 			MetadataSchema:   df.schema,
 		})
 		if err != nil {
+			m.logger().Warn("message script error", "flow_id", df.flow.ID, "message_id", msgID, "node_id", inputNode.ID, "stage", "filter", "err", err)
 			m.failSource(ctx, df, inputNode, msgID, msgType, err)
 			return
 		}
@@ -326,6 +481,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 			MetadataSchema:   df.schema,
 		})
 		if err != nil {
+			m.logger().Warn("message script error", "flow_id", df.flow.ID, "message_id", msgID, "node_id", inputNode.ID, "stage", "transformer", "err", err)
 			m.failSource(ctx, df, inputNode, msgID, msgType, err)
 			return
 		}
@@ -455,7 +611,10 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	if failMessageErr != nil {
 		df.notifyWaiter(msgID, completionNotice{accepted: false, err: failMessageErr})
 		m.runPostprocess(ctx, df, msgID, srcAnyMap, flowMap)
-		m.publish("message.processed", map[string]any{"flow_id": df.flow.ID, "message_id": msgID})
+		m.publish("message.processed", buildMessageProcessedEvent(
+			df.flow.ID, msgID, now.UnixNano(), inputNode.ID, msgType,
+			livestore.StatusTransformed, metaMap, children, nil,
+		))
 		m.publishFlowStatus(ctx, df, false)
 		return
 	}
@@ -477,6 +636,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	}
 
 	// Step 7: Execute synchronous output deliveries if configured (queue_mode == "never" / "queue_on_failure")
+	updatedNodeStatus := make(map[string]string)
 	if len(syncOutputs) > 0 || ackPolicy == "AFTER_ALL_DESTINATIONS" {
 		var prevOutputID string
 		var lastSyncAck []byte
@@ -495,7 +655,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 						break
 					}
 				}
-				if ack := m.executeSendAttempt(ctx, df, n, livestore.QueuedItem{
+				ack, finalSt := m.executeSendAttemptWithStatus(ctx, df, n, livestore.QueuedItem{
 					FlowID:       df.flow.ID,
 					MessageID:    msgID,
 					NodeID:       n.ID,
@@ -503,8 +663,12 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 					SendAttempts: 1,
 					DataType:     n.OutboundType,
 					Payload:      payload,
-				}); len(ack) > 0 {
+				})
+				if len(ack) > 0 {
 					lastSyncAck = ack
+				}
+				if finalSt != "" {
+					updatedNodeStatus[n.ID] = finalSt
 				}
 			}
 			prevOutputID = ch.NodeID
@@ -516,7 +680,10 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	}
 
 	m.runPostprocess(ctx, df, msgID, srcAnyMap, flowMap)
-	m.publish("message.processed", map[string]any{"flow_id": df.flow.ID, "message_id": msgID})
+	m.publish("message.processed", buildMessageProcessedEvent(
+		df.flow.ID, msgID, now.UnixNano(), inputNode.ID, msgType,
+		livestore.StatusTransformed, metaMap, children, updatedNodeStatus,
+	))
 	m.publishFlowStatus(ctx, df, false)
 }
 
@@ -830,7 +997,21 @@ func (m *Manager) workerLoop(runCtx context.Context, df *deployedFlow, node flow
 					if runCtx.Err() != nil {
 						return
 					}
-					m.executeSendAttempt(runCtx, df, node, item)
+					_, finalSt := m.executeSendAttemptWithStatus(runCtx, df, node, item)
+					if finalSt != "" {
+						m.publish("message.processed", MessageProcessedEvent{
+							FlowID:       df.flow.ID,
+							MessageID:    item.MessageID,
+							TsNs:         m.clk.Now().UnixNano(),
+							SourceNodeID: "",
+							Status:       finalSt,
+							Nodes: []MessageNodeEvent{{
+								NodeID:   node.ID,
+								NodeKind: "output",
+								Status:   finalSt,
+							}},
+						})
+					}
 				}
 			}
 		}
@@ -845,6 +1026,11 @@ func (m *Manager) workerLoop(runCtx context.Context, df *deployedFlow, node flow
 }
 
 func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node flows.Node, item livestore.QueuedItem) []byte {
+	ack, _ := m.executeSendAttemptWithStatus(ctx, df, node, item)
+	return ack
+}
+
+func (m *Manager) executeSendAttemptWithStatus(ctx context.Context, df *deployedFlow, node flows.Node, item livestore.QueuedItem) ([]byte, string) {
 	var ackBytes []byte
 	var ackCode, ackText string
 	var retryable bool
@@ -1333,6 +1519,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			DisableGlobalMap: disableGM,
 		})
 		if rErr != nil {
+			m.logger().Warn("message script error", "flow_id", df.flow.ID, "message_id", item.MessageID, "node_id", node.ID, "stage", "response_transformer", "err", rErr)
 			finalStatus = livestore.StatusError
 			retryable = false
 			errText = rErr.Error()
@@ -1368,6 +1555,13 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			Preset:       df.preset,
 			Content:      content,
 		})
+		m.logger().Debug("message node dispatched",
+			"flow_id", df.flow.ID,
+			"message_id", item.MessageID,
+			"node_id", node.ID,
+			"status", livestore.StatusSent,
+			"attempt", item.SendAttempts,
+		)
 		m.publishFlowStatus(ctx, df, false)
 		if item.OrderingKey != "" {
 			if wch := df.wakeCh[node.ID]; wch != nil {
@@ -1377,7 +1571,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 				}
 			}
 		}
-		return ackBytes
+		return ackBytes, livestore.StatusSent
 	}
 
 	// Retry calculation
@@ -1421,8 +1615,16 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			Preset:        df.preset,
 			Content:       content,
 		})
+		m.logger().Warn("message delivery failed",
+			"flow_id", df.flow.ID,
+			"message_id", item.MessageID,
+			"node_id", node.ID,
+			"attempt", item.SendAttempts,
+			"retryable", true,
+			"err", errText,
+		)
 		m.publishFlowStatus(ctx, df, false)
-		return ackBytes
+		return ackBytes, livestore.StatusQueued
 	}
 
 	_, _ = m.live.RecordOutcome(ctx, livestore.OutcomeInput{
@@ -1437,6 +1639,14 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 		Preset:       df.preset,
 		Content:      content,
 	})
+	m.logger().Warn("message delivery failed",
+		"flow_id", df.flow.ID,
+		"message_id", item.MessageID,
+		"node_id", node.ID,
+		"attempt", item.SendAttempts,
+		"retryable", false,
+		"err", errText,
+	)
 	m.publishFlowStatus(ctx, df, false)
 	if item.OrderingKey != "" {
 		if wch := df.wakeCh[node.ID]; wch != nil {
@@ -1446,7 +1656,7 @@ func (m *Manager) executeSendAttempt(ctx context.Context, df *deployedFlow, node
 			}
 		}
 	}
-	return ackBytes
+	return ackBytes, livestore.StatusError
 }
 
 func (m *Manager) awaitAllOutputs(ctx context.Context, df *deployedFlow, msgID int64, syncAck []byte) {

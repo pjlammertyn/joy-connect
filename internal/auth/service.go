@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/audit"
@@ -128,6 +129,12 @@ type RateLimitError struct {
 func (e *RateLimitError) Error() string { return e.Err.Error() }
 func (e *RateLimitError) Unwrap() error { return e.Err }
 
+type lastSeenEntry struct {
+	userID  string
+	ts      int64
+	flushed int64
+}
+
 // Service manages local authentication, sessions, API tokens, TOTP MFA, lockout, and rate limiting.
 type Service struct {
 	db               *sqlite.Store
@@ -145,6 +152,9 @@ type Service struct {
 	limiter          *Limiter
 	mfaMode          string
 	webauthn         *webauthnManager
+
+	lastSeenMu sync.Mutex
+	lastSeen   map[string]lastSeenEntry
 }
 
 // NewService constructs a Service and precomputes a dummy Argon2id hash for constant-time unknown-user logins.
@@ -203,6 +213,7 @@ func NewService(opts Options) (*Service, error) {
 		limiter:          NewLimiter(opts.RateLimit, clk),
 		mfaMode:          mode,
 		webauthn:         newWebAuthnManager(cfg.WebAuthn),
+		lastSeen:         make(map[string]lastSeenEntry),
 	}, nil
 }
 
@@ -762,6 +773,7 @@ func (s *Service) DeleteUser(ctx context.Context, userID, actorID string) error 
 	if err != nil {
 		return err
 	}
+	s.pruneLastSeenByUser(userID)
 	return s.recordSync(ctx, audit.NewUserRoleEvent("user", actorOrSystem(actorID), actorOrSystem(actorID), "", "", "user.delete", "user", userID, audit.OutcomeSuccess, nil))
 }
 
@@ -1231,6 +1243,14 @@ func (s *Service) AuthenticateSession(ctx context.Context, sessionID, expectedAp
 	}
 
 	now := s.clk.Now().UTC()
+	nowNs := now.UnixNano()
+	s.lastSeenMu.Lock()
+	cached := s.lastSeen[storedID]
+	if cached.ts > lastSeenNs {
+		lastSeenNs = cached.ts
+	}
+	s.lastSeenMu.Unlock()
+
 	sess.ID = sessionID
 	if handleID != "" {
 		sess.HandleID = handleID
@@ -1258,17 +1278,43 @@ func (s *Service) AuthenticateSession(ctx context.Context, sessionID, expectedAp
 		return Session{}, authz.Principal{}, errs.New(errs.KindForbidden, "app_mismatch", fmt.Sprintf("session belongs to %s, not %s", sess.App, expectedApp))
 	}
 
-	nowNs := now.UnixNano()
 	if now.Sub(sess.LastSeenAt) >= time.Second {
-		_ = s.db.Submit(ctx, sqlite.Unit{
-			Flow: "_auth",
-			Prio: sqlite.PrioLow,
-			Fn: func(ctx context.Context, tx *sql.Tx) error {
-				_, err := tx.ExecContext(ctx, `UPDATE sessions SET last_seen_ns = ? WHERE id = ?`, nowNs, storedID)
-				return err
-			},
-		})
+		flushInterval := 30 * time.Second
+		if idleMax > 0 && idleMax/4 < flushInterval {
+			flushInterval = idleMax / 4
+			if flushInterval < time.Second {
+				flushInterval = time.Second
+			}
+		}
+		var shouldFlush bool
+		s.lastSeenMu.Lock()
+		ent := s.lastSeen[storedID]
+		ent.userID = sess.UserID
+		if nowNs > ent.ts {
+			ent.ts = nowNs
+		}
+		if ent.flushed == 0 || nowNs-ent.flushed >= flushInterval.Nanoseconds() {
+			ent.flushed = nowNs
+			shouldFlush = true
+		}
+		s.lastSeen[storedID] = ent
+		s.lastSeenMu.Unlock()
 		sess.LastSeenAt = now
+		if shouldFlush {
+			db := s.db
+			go func(id string, ts int64) {
+				fCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = db.Submit(fCtx, sqlite.Unit{
+					Flow: "_auth",
+					Prio: sqlite.PrioLow,
+					Fn: func(ctx context.Context, tx *sql.Tx) error {
+						_, err := tx.ExecContext(ctx, `UPDATE sessions SET last_seen_ns = ? WHERE id = ?`, ts, id)
+						return err
+					},
+				})
+			}(storedID, nowNs)
+		}
 	}
 
 	principal, err := s.LoadPrincipal(ctx, sess.UserID, false, nil)
@@ -1549,6 +1595,10 @@ func (s *Service) RevokeSessionByHandleAny(ctx context.Context, handleID, actorI
 // RevokeSession deletes a single session by raw session token (or legacy ID).
 func (s *Service) RevokeSession(ctx context.Context, sessionID string) error {
 	tokHash := sessionTokenHash(sessionID)
+	s.lastSeenMu.Lock()
+	delete(s.lastSeen, tokHash)
+	delete(s.lastSeen, sessionID)
+	s.lastSeenMu.Unlock()
 	return s.db.Submit(ctx, sqlite.Unit{
 		Flow: "_auth",
 		Prio: sqlite.PrioHigh,
@@ -1601,7 +1651,21 @@ func (s *Service) RevokeAllSessions(ctx context.Context, userID, actorID string)
 	if err != nil {
 		return err
 	}
+	s.pruneLastSeenByUser(userID)
 	return s.recordSync(ctx, audit.NewUserRoleEvent("user", actorOrSystem(actorID), actorOrSystem(actorID), "", "", "session.revoke_all", "user", userID, audit.OutcomeSuccess, nil))
+}
+
+func (s *Service) pruneLastSeenByUser(userID string) {
+	if s == nil || userID == "" {
+		return
+	}
+	s.lastSeenMu.Lock()
+	for k, ent := range s.lastSeen {
+		if ent.userID == userID {
+			delete(s.lastSeen, k)
+		}
+	}
+	s.lastSeenMu.Unlock()
 }
 
 // CreateAPIToken mints a scoped lmn_<id>_<secret> API token and persists sha256(secret).

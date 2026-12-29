@@ -41,6 +41,24 @@
   --jc-cat-system-light: #4d5d73;
   --jc-cat-system-dark: #94a3b8;
 
+  /* Syntax highlighting tokens */
+  --jc-tok-key-light: #0b4fb8;
+  --jc-tok-key-dark: #79b8ff;
+  --jc-tok-keyword-light: #7c2d96;
+  --jc-tok-keyword-dark: #d2a8ff;
+  --jc-tok-string-light: #116329;
+  --jc-tok-string-dark: #7ee787;
+  --jc-tok-number-light: #9a4d00;
+  --jc-tok-number-dark: #ffa657;
+  --jc-tok-sep-light: #b45309;
+  --jc-tok-sep-dark: #f2cc60;
+  --jc-tok-subsep-light: #0e7490;
+  --jc-tok-subsep-dark: #56d4dd;
+  --jc-tok-punct-light: #57657a;
+  --jc-tok-punct-dark: #8b9ab0;
+  --jc-tok-match-bg-light: #fde68a;
+  --jc-tok-match-bg-dark: #6b4f00;
+
   /* Fallback defaults (light) */
   --jc-bg: var(--jc-bg-light);
   --jc-surface: var(--jc-surface-light);
@@ -58,6 +76,14 @@
   --jc-cat-dest: var(--jc-cat-dest-light);
   --jc-cat-flow: var(--jc-cat-flow-light);
   --jc-cat-system: var(--jc-cat-system-light);
+  --jc-tok-key: var(--jc-tok-key-light);
+  --jc-tok-keyword: var(--jc-tok-keyword-light);
+  --jc-tok-string: var(--jc-tok-string-light);
+  --jc-tok-number: var(--jc-tok-number-light);
+  --jc-tok-sep: var(--jc-tok-sep-light);
+  --jc-tok-subsep: var(--jc-tok-subsep-light);
+  --jc-tok-punct: var(--jc-tok-punct-light);
+  --jc-tok-match-bg: var(--jc-tok-match-bg-light);
 
   /* Spacing scale (4 px base) */
   --jc-space-1: 4px;
@@ -120,6 +146,14 @@
     --jc-cat-dest: var(--jc-cat-dest-dark);
     --jc-cat-flow: var(--jc-cat-flow-dark);
     --jc-cat-system: var(--jc-cat-system-dark);
+    --jc-tok-key: var(--jc-tok-key-dark);
+    --jc-tok-keyword: var(--jc-tok-keyword-dark);
+    --jc-tok-string: var(--jc-tok-string-dark);
+    --jc-tok-number: var(--jc-tok-number-dark);
+    --jc-tok-sep: var(--jc-tok-sep-dark);
+    --jc-tok-subsep: var(--jc-tok-subsep-dark);
+    --jc-tok-punct: var(--jc-tok-punct-dark);
+    --jc-tok-match-bg: var(--jc-tok-match-bg-dark);
   }
 }
 
@@ -141,6 +175,14 @@
     --jc-cat-dest: light-dark(var(--jc-cat-dest-light), var(--jc-cat-dest-dark));
     --jc-cat-flow: light-dark(var(--jc-cat-flow-light), var(--jc-cat-flow-dark));
     --jc-cat-system: light-dark(var(--jc-cat-system-light), var(--jc-cat-system-dark));
+    --jc-tok-key: light-dark(var(--jc-tok-key-light), var(--jc-tok-key-dark));
+    --jc-tok-keyword: light-dark(var(--jc-tok-keyword-light), var(--jc-tok-keyword-dark));
+    --jc-tok-string: light-dark(var(--jc-tok-string-light), var(--jc-tok-string-dark));
+    --jc-tok-number: light-dark(var(--jc-tok-number-light), var(--jc-tok-number-dark));
+    --jc-tok-sep: light-dark(var(--jc-tok-sep-light), var(--jc-tok-sep-dark));
+    --jc-tok-subsep: light-dark(var(--jc-tok-subsep-light), var(--jc-tok-subsep-dark));
+    --jc-tok-punct: light-dark(var(--jc-tok-punct-light), var(--jc-tok-punct-dark));
+    --jc-tok-match-bg: light-dark(var(--jc-tok-match-bg-light), var(--jc-tok-match-bg-dark));
   }
 }
 
@@ -176,6 +218,14 @@
     --jc-text-muted: GrayText;
     --jc-accent: Highlight;
     --jc-accent-text: HighlightText;
+    --jc-tok-key: LinkText;
+    --jc-tok-keyword: CanvasText;
+    --jc-tok-string: CanvasText;
+    --jc-tok-number: CanvasText;
+    --jc-tok-sep: GrayText;
+    --jc-tok-subsep: GrayText;
+    --jc-tok-punct: GrayText;
+    --jc-tok-match-bg: Mark;
   }
 }
 

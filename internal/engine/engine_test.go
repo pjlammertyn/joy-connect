@@ -862,3 +862,277 @@ func TestDeployFlowRespectsInitialState(t *testing.T) {
 		t.Fatalf("direct StartFlow on undeployed stopped-initial-state flow = (%+v, %v), want STARTED", stDirect, err)
 	}
 }
+
+func TestDeployedFlowsPersistAndAutostartAcrossEngineRestart(t *testing.T) {
+	ctx, fs, ls, clk := setupEngineEnv(t)
+	mgr1, err := NewManager(Options{Flows: fs, Live: ls, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeFlow := func(name string, enabled bool, initState flows.InitialState, onDeploy string) flows.Flow {
+		t.Helper()
+		def := flows.Definition{
+			InitialState: initState,
+			Storage:      flows.StorageConfig{Preset: flows.PresetProduction},
+			Nodes: []flows.Node{
+				{ID: "i1", Kind: flows.NodeInput, Type: "memory", InboundType: "raw"},
+				{ID: "o1", Kind: flows.NodeOutput, Type: "memory", OutboundType: "raw"},
+			},
+			Edges: []flows.Edge{{From: "i1", To: "o1"}},
+		}
+		if onDeploy != "" {
+			def.Scripts.OnDeploy = &flows.ScriptSpec{Script: onDeploy}
+		}
+		fl, cErr := fs.Create(ctx, flows.CreateInput{
+			Name:       name,
+			Enabled:    enabled,
+			Definition: def,
+		})
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		return fl
+	}
+
+	fStarted := makeFlow("restart_started", false, flows.InitialStateStarted, "")
+	fDefault := makeFlow("restart_default", true, "", "")
+	fStopped := makeFlow("restart_stopped", true, flows.InitialStateStopped, "")
+	fUndeployed := makeFlow("restart_never_deployed", true, flows.InitialStateStarted, "")
+	fExplicitUndeployed := makeFlow("restart_explicit_undeployed", true, flows.InitialStateStarted, "")
+	fBroken := makeFlow("restart_broken_deploy", true, flows.InitialStateStarted, "")
+
+	stStarted1, err := mgr1.DeployFlow(ctx, fStarted.ID)
+	if err != nil || stStarted1.State != StateStarted {
+		t.Fatalf("DeployFlow fStarted = (%+v, %v)", stStarted1, err)
+	}
+	if _, err := mgr1.DeployFlow(ctx, fDefault.ID); err != nil {
+		t.Fatalf("DeployFlow fDefault: %v", err)
+	}
+	if st, err := mgr1.DeployFlow(ctx, fStopped.ID); err != nil || st.State != StateStopped {
+		t.Fatalf("DeployFlow fStopped = (%+v, %v)", st, err)
+	}
+	if _, err := mgr1.DeployFlow(ctx, fExplicitUndeployed.ID); err != nil {
+		t.Fatalf("DeployFlow fExplicitUndeployed: %v", err)
+	}
+	if _, err := mgr1.DeployFlow(ctx, fBroken.ID); err != nil {
+		t.Fatalf("DeployFlow fBroken: %v", err)
+	}
+
+	// Update fStarted to rev 2 WITHOUT redeploying; restart must keep rev 1 deployed.
+	v2Def := fStarted.Definition
+	v2Def.InitialState = flows.InitialStateStopped
+	if _, err := fs.Update(ctx, fStarted.ID, fStarted.Revision, flows.UpdateInput{
+		Name:       fStarted.Name,
+		Enabled:    fStarted.Enabled,
+		Definition: v2Def,
+	}); err != nil {
+		t.Fatalf("Update fStarted to rev 2: %v", err)
+	}
+
+	// Simulate persisted broken deployment whose on_deploy fails on restart.
+	if err := fs.MarkDeployed(ctx, fBroken.ID, 1, clk.Now().UTC().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	brokenV2 := fBroken.Definition
+	brokenV2.Scripts.OnDeploy = &flows.ScriptSpec{Script: `function on_deploy(ctx) error("boom") end`}
+	updatedBroken, err := fs.Update(ctx, fBroken.ID, fBroken.Revision, flows.UpdateInput{
+		Name:       fBroken.Name,
+		Enabled:    fBroken.Enabled,
+		Definition: brokenV2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.MarkDeployed(ctx, fBroken.ID, updatedBroken.Revision, clk.Now().UTC().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicitly undeploy fExplicitUndeployed; it must stay undeployed after restart.
+	if err := mgr1.UndeployFlow(ctx, fExplicitUndeployed.ID); err != nil {
+		t.Fatalf("UndeployFlow fExplicitUndeployed: %v", err)
+	}
+
+	// Shutdown MUST preserve persisted deployments.
+	if err := mgr1.Shutdown(ctx); err != nil {
+		t.Fatalf("mgr1.Shutdown: %v", err)
+	}
+
+	clk.Advance(5 * time.Minute)
+	mgr2, err := NewManager(Options{Flows: fs, Live: ls, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr2.Shutdown(ctx)
+
+	rep, err := mgr2.RestoreDeployedFlows(ctx)
+	if err != nil {
+		t.Fatalf("RestoreDeployedFlows: %v", err)
+	}
+	if _, hasErr := rep.Errors[fBroken.ID]; !hasErr {
+		t.Fatalf("expected error recorded for broken flow, got %+v", rep)
+	}
+	if len(rep.Errors) != 1 {
+		t.Fatalf("expected only broken flow to fail restore, got %+v", rep.Errors)
+	}
+
+	// Started flows (including Enabled=false and default initial_state) are restored and started.
+	stStarted2, err := mgr2.Status(ctx, fStarted.ID)
+	if err != nil || !mgr2.IsDeployed(fStarted.ID) || stStarted2.State != StateStarted || stStarted2.Revision != 1 || stStarted2.DeployedAt != stStarted1.DeployedAt {
+		t.Fatalf("fStarted after restart = (%+v, deployed=%v, err=%v), want rev=1 STARTED deployedAt=%d",
+			stStarted2, mgr2.IsDeployed(fStarted.ID), err, stStarted1.DeployedAt)
+	}
+	stDefault2, err := mgr2.Status(ctx, fDefault.ID)
+	if err != nil || !mgr2.IsDeployed(fDefault.ID) || stDefault2.State != StateStarted {
+		t.Fatalf("fDefault after restart = (%+v, deployed=%v, err=%v), want STARTED", stDefault2, mgr2.IsDeployed(fDefault.ID), err)
+	}
+
+	// Stopped initial_state remains deployed in STOPPED state.
+	stStopped2, err := mgr2.Status(ctx, fStopped.ID)
+	if err != nil || !mgr2.IsDeployed(fStopped.ID) || stStopped2.State != StateStopped || stStopped2.DeployedAt <= 0 {
+		t.Fatalf("fStopped after restart = (%+v, deployed=%v, err=%v), want deployed STOPPED", stStopped2, mgr2.IsDeployed(fStopped.ID), err)
+	}
+
+	// Undeployed flows stay undeployed.
+	if mgr2.IsDeployed(fUndeployed.ID) || mgr2.IsDeployed(fExplicitUndeployed.ID) {
+		t.Fatalf("undeployed flows must stay undeployed after restart")
+	}
+
+	// Restored started flow processes messages cleanly.
+	if sub, err := mgr2.SubmitMessage(ctx, fStarted.ID, "i1", []byte("hello"), nil); err != nil || sub.MessageID == 0 {
+		t.Fatalf("SubmitMessage after restart = (%+v, %v)", sub, err)
+	}
+
+	// UndeployFlow can clear a persisted deployment that failed during startup restore.
+	if err := mgr2.UndeployFlow(ctx, fBroken.ID); err != nil {
+		t.Fatalf("UndeployFlow broken flow: %v", err)
+	}
+	if _, ok, err := fs.GetDeployment(ctx, fBroken.ID); err != nil || ok {
+		t.Fatalf("broken flow deployment should be removed after undeploy, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestLiveStatsResetOnDeployWhileLifetimePersists(t *testing.T) {
+	ctx, fs, ls, clk := setupEngineEnv(t)
+	mgr, err := NewManager(Options{Flows: fs, Live: ls, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(ctx)
+
+	fl, err := fs.Create(ctx, flows.CreateInput{
+		Name:    "live_vs_lifetime",
+		Enabled: true,
+		Definition: flows.Definition{
+			InitialState: flows.InitialStateStarted,
+			Storage:      flows.StorageConfig{Preset: flows.PresetProduction},
+			Nodes: []flows.Node{
+				{ID: "i1", Kind: flows.NodeInput, Type: "memory", InboundType: "raw"},
+				{ID: "o1", Kind: flows.NodeOutput, Type: "memory", OutboundType: "raw"},
+			},
+			Edges: []flows.Edge{{From: "i1", To: "o1"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.DeployFlow(ctx, fl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SubmitMessage(ctx, fl.ID, "i1", []byte("m1"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SubmitMessage(ctx, fl.ID, "i1", []byte("m2"), nil); err != nil {
+		t.Fatal(err)
+	}
+	st1, err := mgr.Status(ctx, fl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.Stats.Received != 2 || st1.LifetimeStats.Received != 2 || len(st1.History) == 0 {
+		t.Fatalf("unexpected stats before redeploy: %+v", st1)
+	}
+
+	// Redeploy resets live stats & history while preserving lifetime stats.
+	if _, err := mgr.DeployFlow(ctx, fl.ID); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := mgr.Status(ctx, fl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Stats.Received != 0 || len(st2.History) != 0 {
+		t.Fatalf("expected live stats and history reset on redeploy, got live=%+v hist=%+v", st2.Stats, st2.History)
+	}
+	if st2.LifetimeStats.Received != 2 {
+		t.Fatalf("expected lifetime received=2 preserved across redeploy, got %+v", st2.LifetimeStats)
+	}
+
+	if _, err := mgr.SubmitMessage(ctx, fl.ID, "i1", []byte("m3"), nil); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := mgr.Status(ctx, fl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.Stats.Received != 1 || st3.LifetimeStats.Received != 3 {
+		t.Fatalf("expected live=1 lifetime=3 after post-redeploy message, got live=%d lifetime=%d", st3.Stats.Received, st3.LifetimeStats.Received)
+	}
+}
+
+type stubArchiveLoader struct {
+	det *livestore.MessageDetail
+	err error
+}
+
+func (s stubArchiveLoader) GetMessageDetail(_ context.Context, _ string, _ int64, _ bool) (*livestore.MessageDetail, error) {
+	return s.det, s.err
+}
+
+func TestReprocessMessageFallsBackToArchive(t *testing.T) {
+	ctx, fs, ls, clk := setupEngineEnv(t)
+	mgr, err := NewManager(Options{Flows: fs, Live: ls, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(ctx)
+
+	fl, err := fs.Create(ctx, flows.CreateInput{
+		Name:    "reprocess_arch",
+		Enabled: true,
+		Definition: flows.Definition{
+			InitialState: flows.InitialStateStarted,
+			Storage:      flows.StorageConfig{Preset: flows.PresetProduction},
+			Nodes: []flows.Node{
+				{ID: "i1", Kind: flows.NodeInput, Type: "memory", InboundType: "raw"},
+				{ID: "o1", Kind: flows.NodeOutput, Type: "memory", OutboundType: "raw"},
+			},
+			Edges: []flows.Edge{{From: "i1", To: "o1"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.DeployFlow(ctx, fl.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr.SetArchiveLoader(stubArchiveLoader{
+		det: &livestore.MessageDetail{
+			Envelope: livestore.MessageSummary{FlowID: fl.ID, MessageID: 777, SourceNodeID: "i1"},
+			Nodes: []livestore.NodeDetail{{
+				NodeID:   "i1",
+				NodeKind: "input",
+				Maps:     map[string]map[string]any{"source": {"origin": "archive-test"}},
+				Content:  map[string]livestore.ContentPayloadDTO{"RAW": {DataType: "raw", Payload: "ARCHIVED_PAYLOAD"}},
+			}},
+		},
+	})
+	res, err := mgr.ReprocessMessage(ctx, fl.ID, 777)
+	if err != nil {
+		t.Fatalf("ReprocessMessage(archived): %v", err)
+	}
+	if res.MessageID <= 0 {
+		t.Fatalf("expected positive reprocessed message id, got %+v", res)
+	}
+}
