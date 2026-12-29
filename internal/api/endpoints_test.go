@@ -1426,11 +1426,7 @@ func TestCommittedOpenAPISpecUpToDate(t *testing.T) {
 	if err := ValidateOpenAPI(doc); err != nil {
 		t.Fatalf("ValidateOpenAPI: %v", err)
 	}
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		t.Fatalf("MarshalIndent: %v", err)
-	}
-	raw = append(raw, '\n')
+	raw := append(bytes.Clone(doc), '\n')
 
 	specPath := filepath.Join("..", "..", "docs", "openapi.json")
 	tsPath := filepath.Join("..", "..", "web", "packages", "core", "src", "api", "generated.ts")
@@ -1454,6 +1450,9 @@ func TestCommittedOpenAPISpecUpToDate(t *testing.T) {
 	committed, err := os.ReadFile(specPath)
 	if err != nil {
 		t.Fatalf("read %s (run with UPDATE_OPENAPI=1 to generate): %v", specPath, err)
+	}
+	if err := ValidateOpenAPI(committed); err != nil {
+		t.Fatalf("%s failed OpenAPI validation: %v", specPath, err)
 	}
 	if !bytes.Equal(committed, raw) {
 		t.Fatalf("%s is out of date relative to registered M0 routes; run UPDATE_OPENAPI=1 go test ./internal/api -run TestCommittedOpenAPISpecUpToDate", specPath)
