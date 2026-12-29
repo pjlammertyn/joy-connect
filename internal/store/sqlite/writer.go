@@ -390,11 +390,11 @@ func (w *Writer) executeBatch(batch []*queuedUnit) {
 		return
 	}
 
-	for _, u := range succeeded {
-		u.done <- nil
-	}
 	if w.cfg.OnCommit != nil && len(succeeded) > 0 {
 		w.cfg.OnCommit(len(succeeded))
+	}
+	for _, u := range succeeded {
+		u.done <- nil
 	}
 }
 

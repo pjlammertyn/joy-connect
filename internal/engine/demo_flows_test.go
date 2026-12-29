@@ -233,29 +233,44 @@ func TestDemoFlowQueuedEndToEnd(t *testing.T) {
 		t.Fatalf("StartFlow queued demo: %v", err)
 	}
 
-	// Wait until at least 8 generated messages AND at least one mllp_sender retry succeeded.
+	// Wait and inspect steady-state results BEFORE pausing/stopping so an in-flight
+	// sim_ehr_sender -> mllp_receiver hop cannot hit mllp.ErrBusy during teardown.
 	deadline := time.Now().Add(15 * time.Second)
-	sawRetrySent := false
+	var ehrAA, ehrAE, retriedSent, transformedCount int
+	var sawRetrySent bool
 	for time.Now().Before(deadline) {
 		msgs, err := liveStore.ListMessages(ctx, livestore.ListFilter{FlowID: fl.ID, Limit: 200})
 		if err == nil {
-			genCount := 0
+			ehrAA, ehrAE, retriedSent, transformedCount = 0, 0, 0, 0
 			for _, m := range msgs {
-				if m.SourceNodeID == "lua_hl7_generator" {
-					genCount++
+				det, dErr := liveStore.GetMessageDetail(ctx, fl.ID, m.MessageID, true)
+				if dErr != nil {
+					continue
 				}
-				if m.SourceNodeID == "mllp_receiver" && m.Status == livestore.StatusSent {
-					det, dErr := liveStore.GetMessageDetail(ctx, fl.ID, m.MessageID, false)
-					if dErr == nil {
-						for _, nd := range det.Nodes {
-							if nd.NodeID == "mllp_sender" && nd.SendAttempts >= 2 && nd.Status == livestore.StatusSent {
-								sawRetrySent = true
-							}
+				for _, nd := range det.Nodes {
+					switch nd.NodeID {
+					case "sim_ehr_sender":
+						resp := nd.Content[livestore.StageResponse].Payload
+						if strings.Contains(resp, "MSA|AA|") {
+							ehrAA++
+						}
+						if strings.Contains(resp, "MSA|AE|") || strings.Contains(resp, "MSA|AR|") {
+							t.Logf("unexpected NACK on sim_ehr_sender msg=%d resp=%q", m.MessageID, resp)
+							ehrAE++
+						}
+					case "mllp_sender":
+						if nd.SendAttempts >= 2 && nd.Status == livestore.StatusSent {
+							retriedSent++
+							sawRetrySent = true
+						}
+						enc := nd.Content[livestore.StageEncoded].Payload
+						if strings.Contains(enc, "JOY_CONNECT|DEMO_QUEUED") && strings.Contains(enc, "ZJC|1|QUEUED_PIPELINE|") {
+							transformedCount++
 						}
 					}
 				}
 			}
-			if genCount >= 8 && sawRetrySent {
+			if ehrAE > 0 || (ehrAA >= 6 && retriedSent > 0 && transformedCount > 0) {
 				break
 			}
 		}
@@ -268,40 +283,6 @@ func TestDemoFlowQueuedEndToEnd(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if _, err := mgr.StopFlow(ctx, fl.ID); err != nil {
 		t.Fatalf("StopFlow queued demo: %v", err)
-	}
-
-	msgs, err := liveStore.ListMessages(ctx, livestore.ListFilter{FlowID: fl.ID, Limit: 200})
-	if err != nil {
-		t.Fatalf("ListMessages: %v", err)
-	}
-
-	var ehrAA, ehrAE, retriedSent, transformedCount int
-	for _, m := range msgs {
-		det, err := liveStore.GetMessageDetail(ctx, fl.ID, m.MessageID, true)
-		if err != nil {
-			t.Fatalf("GetMessageDetail(%d): %v", m.MessageID, err)
-		}
-		for _, nd := range det.Nodes {
-			switch nd.NodeID {
-			case "sim_ehr_sender":
-				resp := nd.Content[livestore.StageResponse].Payload
-				if strings.Contains(resp, "MSA|AA|") {
-					ehrAA++
-				}
-				if strings.Contains(resp, "MSA|AE|") || strings.Contains(resp, "MSA|AR|") {
-					t.Logf("unexpected NACK on sim_ehr_sender msg=%d resp=%q", m.MessageID, resp)
-					ehrAE++
-				}
-			case "mllp_sender":
-				if nd.SendAttempts >= 2 && nd.Status == livestore.StatusSent {
-					retriedSent++
-				}
-				enc := nd.Content[livestore.StageEncoded].Payload
-				if strings.Contains(enc, "JOY_CONNECT|DEMO_QUEUED") && strings.Contains(enc, "ZJC|1|QUEUED_PIPELINE|") {
-					transformedCount++
-				}
-			}
-		}
 	}
 
 	if ehrAA < 6 {
