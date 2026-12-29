@@ -2,6 +2,8 @@
 
 # Joy Connect
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support%20Joy%20Connect-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/pjlammerty5)
+
 Joy Connect is a pure-Go (`CGO_ENABLED=0`), static-binary healthcare integration engine for HL7 v2 (MLLP), FHIR R4/R5, DICOM (DIMSE and DICOMweb), File (local, SFTP, SMB with Kerberos), and HTTP/SOAP/GraphQL/gRPC workflows.
 
 ## Key Highlights
@@ -106,3 +108,9 @@ For step-by-step local development (loopback mode, Windows/Linux data-directory 
 - [Storage, Parquet Archives & Search](docs/storage-and-search.md) — SQLite/PostgreSQL live store, Zstd Parquet archives, content-addressed encrypted blobs, fast pruned search, retention, and erasure.
 - [REST/SSE API, RBAC, Security & Audit](docs/api-and-security.md) — API conventions, authentication, RBAC permission matrix, **Flow Grants vs. Four-Eyes Approvals**, SSE events, hardening, tamper-evident audit log, and [OpenAPI schema](docs/openapi.json).
 - [Web GUI Reference](docs/gui.md) — split-origin Designer & Viewer architecture, views, `<jc-data-table>`, HL7 viewer, accessibility, and localization.
+
+## Support
+
+Joy Connect is open-source (MPL-2.0) and built independently. If it saves your team time or infrastructure cost, consider buying a coffee:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-buymeacoffee.com%2Fpjlammerty5-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/pjlammerty5)
