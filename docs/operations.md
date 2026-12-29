@@ -79,7 +79,7 @@ Isolation recommendations:
 
 ### Ready-to-Run `joy-connect-mllp-proxy` Packages
 
-Every tagged release publishes a self-contained `.zip` for **Linux (`amd64`, `arm64`)**, **Windows (`amd64`)**, and **macOS (`amd64`, `arm64`)**, signed via `checksums-<os>-<arch>.txt.sig` and accompanied by a CycloneDX SBOM (`sbom-mllp-proxy-<os>-<arch>.cdx.json`). Each archive contains:
+Every tagged release publishes a self-contained `.zip` for **Linux (`amd64`, `arm64`)**, **Windows (`amd64`)**, and **macOS (`amd64`, `arm64`)**, signed via `checksums-<os>-<arch>.txt.sigstore.json` and accompanied by a CycloneDX SBOM (`sbom-mllp-proxy-<os>-<arch>.cdx.json`). Each archive contains:
 - `joy-connect-mllp-proxy` (`0755` on Unix) or `joy-connect-mllp-proxy.exe` (Windows)
 - `mllp-proxy.toml` (copied from `configs/mllp-proxy.example.toml` — picked up automatically when `--config` is omitted)
 - `README.txt` (OS-specific quick start and service install steps)
@@ -88,8 +88,10 @@ Every tagged release publishes a self-contained `.zip` for **Linux (`amd64`, `ar
 
 ```sh
 # 1. Verify release checksum signature (optional, recommended)
-cosign verify-blob --signature checksums-linux-amd64.txt.sig \
-  --certificate checksums-linux-amd64.txt.pem checksums-linux-amd64.txt
+cosign verify-blob --bundle checksums-linux-amd64.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/pjlammertyn/joy-connect/\.github/workflows/ci-release\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  checksums-linux-amd64.txt
 sha256sum -c --ignore-missing checksums-linux-amd64.txt
 
 # 2. Unzip, edit mllp-proxy.toml, verify TLS, and start
@@ -106,6 +108,6 @@ To build a local zip for your current OS/arch from source, run `make package-mll
 
 ## 5. Production Security, Accessibility & Localization Checklist
 
-- **Supply Chain & Build**: Pure Go (`CGO_ENABLED=0`), reproducible `Makefile` targets (`check-deps`, `test`, `test-slim`, `build`, `build-slim`, `sbom`, `verify-release`), `go mod verify`, `checkdeps` enforcing the module allow-list + OSI licence policy against `docs/dependencies.md`, `govulncheck`, CycloneDX 1.5 JSON SBOMs (`internal/tools/sbom`), and Cosign checksum signatures (`cosign verify-blob --signature checksums-<os>-<arch>.txt.sig --certificate checksums-<os>-<arch>.txt.pem checksums-<os>-<arch>.txt`).
+- **Supply Chain & Build**: Pure Go (`CGO_ENABLED=0`), reproducible `Makefile` targets (`check-deps`, `test`, `test-slim`, `build`, `build-slim`, `sbom`, `verify-release`), `go mod verify`, `checkdeps` enforcing the module allow-list + OSI licence policy against `docs/dependencies.md`, `govulncheck`, CycloneDX 1.5 JSON SBOMs (`internal/tools/sbom`), and Cosign checksum signatures (`cosign verify-blob --bundle checksums-<os>-<arch>.txt.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '^https://github\.com/pjlammertyn/joy-connect/\.github/workflows/ci-release\.yml@' checksums-<os>-<arch>.txt`).
 - **RBAC & Dual Control**: Fine-grained `flow:*`, `message:read_meta` vs `message:read_content` (PHI gating with reason prompt & audit logging), `message:erase` tombstones, `secret:write`, `storage:admin`, **Flow Grants** (standing runtime permissions controlling which Connection Profiles a flow may reach until revoked, managed in **Connections → Flow Grants** with `approved_by != requested_by`), and **Four-Eyes Approvals** (one-time, short-lived dual-control sign-off tickets for `security.four_eyes` administrative/operational API actions, consumed once via `X-Approval-Id`, managed in **Administration → Approvals** with `decider != requester`).
 - **Accessibility & Localization**: All UI controls use native semantic interactive elements with keyboard shortcuts, focus management, logical RTL/LTR CSS properties, and verified 100% key parity across `en` and `nl` locales (`findMissingKeys() == []`).

@@ -564,8 +564,7 @@ jobs:
             -out "dist/sbom-mllp-proxy-${{ matrix.goos }}-${{ matrix.goarch }}.cdx.json"
           (cd dist && sha256sum * > "checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt")
           cosign sign-blob --yes \
-            --output-signature "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt.sig" \
-            --output-certificate "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt.pem" \
+            --bundle "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt.sigstore.json" \
             "dist/checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
