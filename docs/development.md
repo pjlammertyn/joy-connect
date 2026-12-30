@@ -2,7 +2,7 @@
 
 # Joy Connect Development Guide
 
-This guide covers local environment setup, Go and Lit frontend workflows, build tags, testing and CI quality gates, VS Code debugging, and Windows/Linux platform notes.
+This guide covers local environment setup, Go and Lit frontend workflows, build tags, testing and CI quality gates, VS Code debugging, Windows/Linux platform notes, and cutting release tags.
 
 ---
 
@@ -433,7 +433,46 @@ Shared workspace files live under `.vscode/` alongside [`.env.schema`](../.env.s
 
 ---
 
-## 9. Contributor Checklist
+## 9. Creating a Release Tag
+
+Releases are triggered automatically when a `v*` Git tag (SemVer, e.g. `v0.1.0`, `v0.2.0`) is pushed to `origin`, matching `tags: ["v*"]` in [`.github/workflows/ci-release.yml`](../.github/workflows/ci-release.yml).
+
+1. **Sync a clean `main` branch:**
+   ```sh
+   git checkout main
+   git pull --ff-only
+   git status
+   ```
+2. **Check the latest existing tag:**
+   ```sh
+   git tag --sort=-v:refname | head -n 10
+   ```
+3. **Create an annotated (or GPG/SSH-signed) release tag:**
+   ```sh
+   git tag -a v0.2.0 -m "Release v0.2.0"
+   # Or, to sign the tag:
+   git tag -s v0.2.0 -m "Release v0.2.0"
+   ```
+4. **Push only the new release tag** (avoid `git push --tags`):
+   ```sh
+   git push origin v0.2.0
+   ```
+
+Pushing a `v*` tag automatically runs the full CI and release pipeline in [`.github/workflows/ci-release.yml`](../.github/workflows/ci-release.yml):
+- Frontend checks/build (`web`), Go build/vet/tests/coverage (`fast`), security checks (`security`), and Playwright E2E tests (`e2e`).
+- All 6 Trivy-scanned and Cosign-signed container images on `ghcr.io` tagged `:<short-sha>`, `:vX.Y.Z`, and `:latest`.
+- Static binaries for `linux/amd64`, `linux/arm64`, `windows/amd64`, `darwin/amd64`, and `darwin/arm64`, plus `joy-connect-mllp-proxy` release `.zip` archives.
+- CycloneDX SBOMs, SHA-256 checksums signed with Cosign (`*.sigstore.json`), and a GitHub Release with auto-generated release notes.
+
+> **Deleting a mistaken tag:**
+> ```sh
+> git tag -d v0.2.0                  # delete locally
+> git push origin :refs/tags/v0.2.0  # delete on origin
+> ```
+
+---
+
+## 10. Contributor Checklist
 
 - Include SPDX license headers (`// SPDX-License-Identifier: MPL-2.0` for Go/TS/JS; `<!-- SPDX-License-Identifier: MPL-2.0 -->` for Markdown).
 - Run `gofmt -s -w .`, `go vet -mod=readonly ./...`, and `go test -mod=readonly -count=1 ./...`.
