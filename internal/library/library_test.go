@@ -5,8 +5,11 @@ package library
 import (
 	"context"
 	"database/sql"
+	"math"
 	"path/filepath"
 	"testing"
+
+	lua "github.com/yuin/gopher-lua"
 
 	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
@@ -278,7 +281,7 @@ func TestJSLibraryLifecycleTestsAndGitOps(t *testing.T) {
 		Language: "js",
 		Version:  "1.0.0",
 		Code: `exports.label = function(id) {
-  return mocks.prefix + ":" + id;
+  return mocks.prefix + cfg.sep + id;
 };`,
 		TestCode: `const fmt = require("acme.jsfmt");
 assert(fmt.label("42") === "MRN:42", "mock label mismatch");`,
@@ -294,7 +297,10 @@ assert(fmt.label("42") === "MRN:42", "mock label mismatch");`,
 		t.Fatalf("Get js = (%+v, %v)", got, err)
 	}
 
-	res, err := RunLibraryTests(ctx, st, "acme.jsfmt", "1.0.0", map[string]any{"prefix": "MRN"})
+	res, err := RunLibraryTests(ctx, st, "acme.jsfmt", "1.0.0", map[string]any{
+		"prefix": "MRN",
+		"cfg":    map[string]any{"sep": ":"},
+	})
 	if err != nil || !res.Passed {
 		t.Fatalf("RunLibraryTests js = (%+v, %v)", res, err)
 	}
@@ -321,6 +327,19 @@ assert(fmt.label("42") === "MRN:42", "mock label mismatch");`,
 		t.Fatalf("expected failed JS test, got (%+v, %v)", resFail, err)
 	}
 
+	// Failing JS assertion with no args uses default error message
+	_, _ = st.SaveDraft(ctx, LibraryVersion{
+		Name:     "acme.jsnoarg",
+		Language: "js",
+		Version:  "1.0.0",
+		Code:     "exports.ok = true;",
+		TestCode: `assert();`,
+	})
+	resNoArg, err := RunLibraryTests(ctx, st, "acme.jsnoarg", "1.0.0", nil)
+	if err != nil || resNoArg.Passed {
+		t.Fatalf("expected failed no-arg JS assert, got (%+v, %v)", resNoArg, err)
+	}
+
 	// ExportDir + ImportDir round-trip for JS library uses init.js / lib_test.js
 	expDir := filepath.Join(t.TempDir(), "libraries")
 	exported, err := st.ExportDir(ctx, expDir)
@@ -335,5 +354,64 @@ assert(fmt.label("42") === "MRN:42", "mock label mismatch");`,
 	got2, err := st2.Get(ctx, "acme.jsfmt", "1.0.0")
 	if err != nil || got2.Language != "js" || got2.CreatedBy != "git-sync" {
 		t.Fatalf("imported js lib = (%+v, %v)", got2, err)
+	}
+}
+
+func TestRunnerHelpersCoverage(t *testing.T) {
+	truthyCases := []struct {
+		name string
+		in   any
+		want bool
+	}{
+		{"nil", nil, false},
+		{"bool_true", true, true},
+		{"bool_false", false, false},
+		{"int_zero", int(0), false},
+		{"int_nonzero", int(1), true},
+		{"int64_zero", int64(0), false},
+		{"int64_nonzero", int64(7), true},
+		{"float_zero", float64(0), false},
+		{"float_nan", math.NaN(), false},
+		{"float_nonzero", float64(1.5), true},
+		{"string_empty", "", false},
+		{"string_nonempty", "ok", true},
+		{"default_map", map[string]any{}, true},
+	}
+	for _, tc := range truthyCases {
+		if got := isJSTruthy(tc.in); got != tc.want {
+			t.Errorf("isJSTruthy(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	L := lua.NewState()
+	defer L.Close()
+	if got := anyToLua(L, nil); got != lua.LNil {
+		t.Fatalf("anyToLua(nil) = %v", got)
+	}
+	if got := anyToLua(L, true); got != lua.LTrue {
+		t.Fatalf("anyToLua(true) = %v", got)
+	}
+	if got := anyToLua(L, int(3)); got != lua.LNumber(3) {
+		t.Fatalf("anyToLua(int) = %v", got)
+	}
+	if got := anyToLua(L, int64(4)); got != lua.LNumber(4) {
+		t.Fatalf("anyToLua(int64) = %v", got)
+	}
+	if got := anyToLua(L, float64(2.5)); got != lua.LNumber(2.5) {
+		t.Fatalf("anyToLua(float64) = %v", got)
+	}
+	if got := anyToLua(L, "abc"); got != lua.LString("abc") {
+		t.Fatalf("anyToLua(string) = %v", got)
+	}
+	arr, ok := anyToLua(L, []any{1, "two"}).(*lua.LTable)
+	if !ok || arr.RawGetInt(1) != lua.LNumber(1) || arr.RawGetInt(2) != lua.LString("two") {
+		t.Fatalf("anyToLua([]any) unexpected table: %v", arr)
+	}
+	tbl, ok := anyToLua(L, map[string]any{"k": true}).(*lua.LTable)
+	if !ok || tbl.RawGetString("k") != lua.LTrue {
+		t.Fatalf("anyToLua(map) unexpected table: %v", tbl)
+	}
+	if got := anyToLua(L, struct{ X int }{1}); got != lua.LString("{1}") {
+		t.Fatalf("anyToLua(struct) = %v", got)
 	}
 }
