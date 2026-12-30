@@ -44,6 +44,8 @@ type Source struct {
 	sandboxMode string
 	maxMemoryMB int
 	limits      script.Limits
+	language    string
+	libraries   map[string]script.LibrarySource
 }
 
 // NewSource constructs a script Source connector.
@@ -61,6 +63,16 @@ func (s *Source) SetSandboxOptions(mode string, maxMemoryMB int, limits script.L
 	s.sandboxMode = mode
 	s.maxMemoryMB = maxMemoryMB
 	s.limits = limits
+}
+
+// SetLanguage configures the script language ("lua" or "js") for this source connector.
+func (s *Source) SetLanguage(lang string) {
+	s.language = lang
+}
+
+// SetLibraries attaches published libraries for `require(...)`.
+func (s *Source) SetLibraries(libs map[string]script.LibrarySource) {
+	s.libraries = libs
 }
 
 // PollOnce runs code's `poll(ctx)` entry point, delivers emitted messages, and saves committed cursor.
@@ -86,6 +98,18 @@ func (s *Source) PollOnceWithMeta(ctx context.Context, code string, emit EmitFun
 		hasCommit    bool
 		nextInterval time.Duration
 	)
+
+	isJS := script.NormalizeLanguage(s.language) == script.LangJS
+	clampInterval := func(ms int64) {
+		if ms > 0 {
+			if ms < minPollIntervalMs {
+				ms = minPollIntervalMs
+			} else if ms > maxPollIntervalMs {
+				ms = maxPollIntervalMs
+			}
+			nextInterval = time.Duration(ms) * time.Millisecond
+		}
+	}
 
 	eng := script.NewEngine(script.EngineOptions{
 		SandboxMode: s.sandboxMode,
@@ -128,28 +152,84 @@ func (s *Source) PollOnceWithMeta(ctx context.Context, code string, emit EmitFun
 			}))
 			pctx.RawSetString("set_interval_ms", L.NewFunction(func(L *lua.LState) int {
 				ms := L.CheckNumber(1)
-				if ms > 0 {
-					clamped := int64(ms)
-					if clamped < minPollIntervalMs {
-						clamped = minPollIntervalMs
-					} else if clamped > maxPollIntervalMs {
-						clamped = maxPollIntervalMs
-					}
-					nextInterval = time.Duration(clamped) * time.Millisecond
-				}
+				clampInterval(int64(ms))
 				return 0
 			}))
 			env.RawSetString("_poll_ctx", pctx)
 		},
+		ExtraJSInstaller: func(setGlobal func(name string, val any)) {
+			cur := cursor
+			if cur == nil {
+				cur = map[string]any{}
+			}
+			setGlobal("_poll_ctx", map[string]any{
+				"flow_id": s.flowID,
+				"node_id": s.nodeID,
+				"cursor":  cur,
+				"emit": script.JSFunc(func(args ...any) (any, error) {
+					if len(args) < 1 || args[0] == nil {
+						return nil, fmt.Errorf("emit expects payload string")
+					}
+					payload := fmt.Sprint(args[0])
+					meta := map[string]string{}
+					if len(args) >= 2 && args[1] != nil {
+						if mm, ok := args[1].(map[string]any); ok {
+							for k, v := range mm {
+								meta[k] = fmt.Sprint(v)
+							}
+						}
+					}
+					emitted = append(emitted, EmittedMessage{Payload: []byte(payload), Meta: meta})
+					return nil, nil
+				}),
+				"commit": script.JSFunc(func(args ...any) (any, error) {
+					if len(args) < 1 || args[0] == nil {
+						return nil, fmt.Errorf("commit expects cursor object")
+					}
+					mm, ok := args[0].(map[string]any)
+					if !ok {
+						return nil, fmt.Errorf("commit expects cursor object")
+					}
+					cp, cErr := cloneCursorMap(mm, 0)
+					if cErr != nil {
+						return nil, cErr
+					}
+					committed = cp
+					hasCommit = true
+					return nil, nil
+				}),
+				"set_interval_ms": script.JSFunc(func(args ...any) (any, error) {
+					if len(args) < 1 || args[0] == nil {
+						return nil, nil
+					}
+					switch n := args[0].(type) {
+					case int64:
+						clampInterval(n)
+					case float64:
+						clampInterval(int64(n))
+					case int:
+						clampInterval(int64(n))
+					}
+					return nil, nil
+				}),
+			})
+		},
 	})
 	defer func() { _ = eng.Close() }()
 
+	srcLang := script.LangLua
 	wrapped := code + "\nfunction transform(msg, ctx)\n  if type(poll) ~= 'function' then error('poll(ctx) function not defined') end\n  local res = poll(_poll_ctx)\n  if type(res) == 'table' and type(res.interval_ms) == 'number' then\n    _poll_ctx.set_interval_ms(res.interval_ms)\n  end\n  return msg\nend\n"
+	if isJS {
+		srcLang = script.LangJS
+		wrapped = code + "\nfunction transform(msg, ctx) {\n  if (typeof poll !== 'function') { throw new Error('poll(ctx) function not defined'); }\n  var res = poll(_poll_ctx);\n  if (res && typeof res === 'object' && typeof res.interval_ms === 'number') {\n    _poll_ctx.set_interval_ms(res.interval_ms);\n  }\n  return msg;\n}\n"
+	}
 	comp, err := eng.Compile(ctx, script.Source{
-		ID:   "script-src:" + s.flowID + ":" + s.nodeID,
-		Name: "script_source",
-		Kind: script.KindTransformer,
-		Code: wrapped,
+		ID:        "script-src:" + s.flowID + ":" + s.nodeID,
+		Name:      "script_source",
+		Kind:      script.KindTransformer,
+		Language:  srcLang,
+		Code:      wrapped,
+		Libraries: s.libraries,
 	})
 	if err != nil {
 		return PollResult{}, err
@@ -212,6 +292,25 @@ func goMapToLua(L *lua.LState, m map[string]any) *lua.LTable {
 }
 
 const maxLuaTableDepth = 64
+
+func cloneCursorMap(m map[string]any, depth int) (map[string]any, error) {
+	if depth >= maxLuaTableDepth {
+		return nil, fmt.Errorf("limit exceeded: cursor object nesting depth > %d", maxLuaTableDepth)
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if sub, ok := v.(map[string]any); ok {
+			cloned, err := cloneCursorMap(sub, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = cloned
+		} else {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
 
 func luaTableToMap(t *lua.LTable, seen map[*lua.LTable]bool, depth int) (map[string]any, error) {
 	if depth >= maxLuaTableDepth {

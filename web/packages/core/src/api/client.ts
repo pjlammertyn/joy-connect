@@ -1165,6 +1165,7 @@ export interface SubmitResult {
 
 export interface LintScriptRequest {
   kind: string;
+  language?: string;
   code: string;
   metadata_schema?: Record<string, string>;
 }
@@ -1184,6 +1185,7 @@ export interface LintScriptResponse {
 
 export interface TestScriptRequest {
   kind: string;
+  language?: string;
   code: string;
   inbound_type: string;
   outbound_type?: string;
@@ -1204,6 +1206,7 @@ export interface TestScriptResponse {
 export interface LibraryRecord {
   id: string;
   name: string;
+  language?: string;
   description?: string;
   code: string;
   draft_version: number;
@@ -1502,6 +1505,7 @@ export interface LibraryVersionRecord {
   library_id: string;
   name: string;
   kind: string;
+  language?: string;
   version: string;
   code: string;
   test_code?: string;
@@ -1516,6 +1520,7 @@ export interface LibraryVersionRecord {
 export interface SaveLibraryVersionRequest {
   name: string;
   kind?: string;
+  language?: string;
   version: string;
   code: string;
   test_code?: string;
@@ -1729,6 +1734,7 @@ export interface StartDebugSessionRequest {
 export interface StartLibraryDebugSessionRequest {
   name: string;
   version?: string;
+  language?: string;
   code?: string;
   harness_code: string;
   breakpoints?: BreakpointTarget[];

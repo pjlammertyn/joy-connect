@@ -2,6 +2,14 @@
 
 import type { LibraryVersionRecord } from "../../../packages/core/src/index.js";
 
+export type LibraryLanguage = "lua" | "js";
+
+export function normalizeLibraryLanguage(lang?: string): LibraryLanguage {
+  const norm = (lang ?? "").trim().toLowerCase();
+  if (norm === "js" || norm === "javascript") return "js";
+  return "lua";
+}
+
 export interface LibraryGroup {
   name: string;
   readOnly: boolean;
@@ -169,7 +177,42 @@ export function extractLuaExportedFunctions(code: string): LuaExportedFunction[]
   return out;
 }
 
-function sampleArgForParam(param: string): string {
+/**
+ * Extracts exported JavaScript functions (`exports.foo = function(a, b)`,
+ * `module.exports.foo = (a, b) =>`, or top-level `function foo(a, b)`).
+ */
+export function extractJSExportedFunctions(code: string): LuaExportedFunction[] {
+  const lines = code.split(/\r?\n/);
+  const reExportsFn = /^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\s*\(([^)]*)\)/;
+  const reExportsArrow = /^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>/;
+  const reFnDecl = /^\s*(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)/;
+
+  const seen = new Set<string>();
+  const out: LuaExportedFunction[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const m = reExportsFn.exec(line) ?? reExportsArrow.exec(line) ?? reFnDecl.exec(line);
+    if (!m) continue;
+    const fnName = m[1]!;
+    if (seen.has(fnName)) continue;
+    seen.add(fnName);
+    const params = m[2]!
+      .split(",")
+      .map((p) => p.trim().replace(/^\.\.\./, ""))
+      .filter((p) => p.length > 0);
+    out.push({ name: fnName, params, line: i + 1 });
+  }
+  return out;
+}
+
+export function extractExportedFunctions(
+  code: string,
+  language: LibraryLanguage = "lua",
+): LuaExportedFunction[] {
+  return language === "js" ? extractJSExportedFunctions(code) : extractLuaExportedFunctions(code);
+}
+
+function sampleArgForParam(param: string, language: LibraryLanguage = "lua"): string {
   const lower = param.toLowerCase();
   if (lower.includes("num") || lower === "a" || lower === "b" || lower === "n" || lower === "x" || lower === "y" || lower.includes("count") || lower.includes("id")) {
     return "1";
@@ -178,24 +221,44 @@ function sampleArgForParam(param: string): string {
     return "true";
   }
   if (lower.includes("list") || lower.includes("items") || lower.includes("tbl") || lower.includes("table") || lower.includes("opts") || lower.includes("cfg")) {
-    return "{}";
+    return language === "js" && (lower.includes("list") || lower.includes("items")) ? "[]" : "{}";
   }
   return `'${param}'`;
 }
 
 /**
- * Generates a runnable Lua harness snippet for simulating/debugging a library function.
+ * Generates a runnable Lua or JavaScript harness snippet for simulating/debugging a library function.
  */
-export function buildSimulateHarness(libName: string, fn?: LuaExportedFunction): string {
+export function buildSimulateHarness(
+  libName: string,
+  fn?: LuaExportedFunction,
+  language: LibraryLanguage = "lua",
+): string {
   const alias = "mod";
+  if (language === "js") {
+    if (!fn) {
+      return `const ${alias} = require("${libName}");\nreturn ${alias};`;
+    }
+    const args = fn.params.map((p) => sampleArgForParam(p, "js")).join(", ");
+    return `const ${alias} = require("${libName}");\nreturn ${alias}.${fn.name}(${args});`;
+  }
   if (!fn) {
     return `local ${alias} = require("${libName}")\nreturn ${alias}`;
   }
-  const args = fn.params.map(sampleArgForParam).join(", ");
+  const args = fn.params.map((p) => sampleArgForParam(p, "lua")).join(", ");
   return `local ${alias} = require("${libName}")\nreturn ${alias}.${fn.name}(${args})`;
 }
 
-export function starterLibraryCode(name: string): string {
+export function starterLibraryCode(name: string, language: LibraryLanguage = "lua"): string {
+  if (language === "js") {
+    return [
+      `// Library: ${name}`,
+      `exports.greet = function (name) {`,
+      `  const target = name || "world";`,
+      `  return "hello, " + String(target);`,
+      `};`,
+    ].join("\n");
+  }
   return [
     `-- Library: ${name}`,
     `local M = {}`,
@@ -209,7 +272,13 @@ export function starterLibraryCode(name: string): string {
   ].join("\n");
 }
 
-export function starterLibraryTests(name: string): string {
+export function starterLibraryTests(name: string, language: LibraryLanguage = "lua"): string {
+  if (language === "js") {
+    return [
+      `const mod = require("${name}");`,
+      `assert(mod.greet("joy") === "hello, joy", "unexpected greeting");`,
+    ].join("\n");
+  }
   return [
     `local mod = require("${name}")`,
     `assert(mod.greet("joy") == "hello, joy", "unexpected greeting")`,

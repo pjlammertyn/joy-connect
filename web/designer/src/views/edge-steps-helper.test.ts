@@ -5,6 +5,7 @@ import type { Edge, FlowsNode } from "../../../packages/core/src/index.js";
 import {
   addEdgeStep,
   countActiveEdgeSteps,
+  defaultEdgeStepStub,
   extractEdgeSteps,
   moveEdgeStep,
   removeEdgeStep,
@@ -93,5 +94,37 @@ describe("edge-steps-helper", () => {
     const removed = removeEdgeStep(moved.steps, 1);
     expect(removed.steps.map((s) => s.script)).toEqual(["s2"]);
     expect(removed.selectedIdx).toBe(0);
+  });
+
+  it("supports JS stubs, inherited empty language, and explicit js overrides", () => {
+    expect(defaultEdgeStepStub("filter", "js")).toContain("function filter(msg, ctx) {");
+    expect(defaultEdgeStepStub("transformer", "js")).toContain("ctx.log.info(");
+
+    const addedJS = addEdgeStep([], "filter", undefined, "", "js");
+    expect(addedJS.steps[0]!.language).toBe("");
+    expect(addedJS.steps[0]!.script).toContain("function filter(msg, ctx) {");
+
+    const serInherit = serializeEdgeSteps(addedJS.steps, "filter");
+    expect(serInherit.single).toEqual({ script: addedJS.steps[0]!.script });
+    expect(serInherit.single?.language).toBeUndefined();
+
+    const explicitJS = addEdgeStep([], "transformer", undefined, "js", "lua");
+    expect(explicitJS.steps[0]!.language).toBe("js");
+    expect(explicitJS.steps[0]!.script).toContain("function transform(msg, ctx) {");
+
+    const extracted = extractEdgeSteps(
+      { from: "a", to: "b", transformers: [{ id: "t1", language: "js", script: "return msg;" }] },
+      undefined,
+      "transformer",
+    );
+    expect(extracted[0]!.language).toBe("js");
+    expect(serializeEdgeSteps(extracted, "transformer").single?.language).toBe("js");
+
+    const extractedNamed = extractEdgeSteps(
+      { from: "a", to: "b", transformers: [{ id: "t1", name: "JS Step", language: "js", script: "return msg;" }] },
+      undefined,
+      "transformer",
+    );
+    expect(serializeEdgeSteps(extractedNamed, "transformer").list?.[0]?.language).toBe("js");
   });
 });

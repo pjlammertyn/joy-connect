@@ -254,3 +254,86 @@ func TestDeleteAll(t *testing.T) {
 		t.Fatalf("expected library deleted, got %v", err)
 	}
 }
+
+func TestJSLibraryLifecycleTestsAndGitOps(t *testing.T) {
+	ctx := context.Background()
+	db := openLibDB(t)
+	st, err := NewStore(StoreOptions{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject invalid language
+	if _, err := st.SaveDraft(ctx, LibraryVersion{
+		Name:     "acme.badlang",
+		Language: "python",
+		Version:  "1.0.0",
+		Code:     "def f(): pass",
+	}); !errs.HasKind(err, errs.KindValidation) {
+		t.Fatalf("expected validation error for invalid language, got %v", err)
+	}
+
+	lv, err := st.SaveDraft(ctx, LibraryVersion{
+		Name:     "acme.jsfmt",
+		Language: "js",
+		Version:  "1.0.0",
+		Code: `exports.label = function(id) {
+  return mocks.prefix + ":" + id;
+};`,
+		TestCode: `const fmt = require("acme.jsfmt");
+assert(fmt.label("42") === "MRN:42", "mock label mismatch");`,
+		Doc:       "JS formatter helper",
+		CreatedBy: "alice",
+	})
+	if err != nil || lv.Language != "js" {
+		t.Fatalf("SaveDraft js = (%+v, %v)", lv, err)
+	}
+
+	got, err := st.Get(ctx, "acme.jsfmt", "1.0.0")
+	if err != nil || got.Language != "js" {
+		t.Fatalf("Get js = (%+v, %v)", got, err)
+	}
+
+	res, err := RunLibraryTests(ctx, st, "acme.jsfmt", "1.0.0", map[string]any{"prefix": "MRN"})
+	if err != nil || !res.Passed {
+		t.Fatalf("RunLibraryTests js = (%+v, %v)", res, err)
+	}
+
+	if _, err := st.Publish(ctx, "acme.jsfmt", "1.0.0", "bob"); err != nil {
+		t.Fatalf("Publish js: %v", err)
+	}
+
+	items, err := st.List(ctx, "acme.jsfmt", false)
+	if err != nil || len(items) != 1 || items[0].Language != "js" {
+		t.Fatalf("List js = (%+v, %v)", items, err)
+	}
+
+	// Failing JS assertion fails test run
+	_, _ = st.SaveDraft(ctx, LibraryVersion{
+		Name:     "acme.jsfail",
+		Language: "js",
+		Version:  "1.0.0",
+		Code:     "exports.ok = true;",
+		TestCode: `assert(false, "js boom");`,
+	})
+	resFail, err := RunLibraryTests(ctx, st, "acme.jsfail", "1.0.0", nil)
+	if err != nil || resFail.Passed {
+		t.Fatalf("expected failed JS test, got (%+v, %v)", resFail, err)
+	}
+
+	// ExportDir + ImportDir round-trip for JS library uses init.js / lib_test.js
+	expDir := filepath.Join(t.TempDir(), "libraries")
+	exported, err := st.ExportDir(ctx, expDir)
+	if err != nil || exported < 2 {
+		t.Fatalf("ExportDir js = (%d, %v)", exported, err)
+	}
+	db2 := openLibDB(t)
+	st2, _ := NewStore(StoreOptions{DB: db2})
+	if _, err := st2.ImportDir(ctx, expDir, "git-sync"); err != nil {
+		t.Fatalf("ImportDir js: %v", err)
+	}
+	got2, err := st2.Get(ctx, "acme.jsfmt", "1.0.0")
+	if err != nil || got2.Language != "js" || got2.CreatedBy != "git-sync" {
+		t.Fatalf("imported js lib = (%+v, %v)", got2, err)
+	}
+}

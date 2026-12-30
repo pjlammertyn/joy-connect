@@ -5,7 +5,7 @@ import type { LintScriptFinding } from "../../../packages/core/src/index.js";
 import type { LuaEditorHandle } from "./cm6-lua-loader.js";
 import {
   LUA_SNIPPET_CATEGORIES,
-  filterLuaSnippets,
+  filterSnippets,
   variablesForContext,
   type LuaScriptContext,
 } from "./lua-reference-snippets.js";
@@ -33,7 +33,7 @@ export class JcCodeEditor extends LitElement {
 
   declare value: string;
   declare label: string;
-  declare language: "lua" | "yaml";
+  declare language: "lua" | "js" | "yaml";
   declare readonly: boolean;
   declare findings: readonly LintScriptFinding[];
   declare breakpoints: readonly number[];
@@ -338,6 +338,13 @@ export class JcCodeEditor extends LitElement {
     this.refQuery = "";
   }
 
+  private get normalizedLanguage(): "lua" | "js" | "yaml" {
+    const raw = (this.language ?? "lua").toLowerCase().trim();
+    if (raw === "yaml") return "yaml";
+    if (raw === "js" || raw === "javascript") return "js";
+    return "lua";
+  }
+
   private syncEditorHeight(): void {
     if (!this.fill && this.height) {
       this.style.setProperty("--jc-editor-height", this.height);
@@ -358,13 +365,16 @@ export class JcCodeEditor extends LitElement {
       if (!this.isConnected || token !== this.mountToken) {
         return;
       }
+      const lang = this.normalizedLanguage;
+      const defaultAria =
+        lang === "yaml" ? "YAML configuration" : lang === "js" ? "JavaScript script editor" : "Lua script editor";
       this.handle = mountLuaEditor({
         parent: host,
         root: this.shadowRoot ?? undefined,
         value: this.value ?? "",
-        language: this.language,
+        language: lang,
         readonly: Boolean(this.readonly),
-        ariaLabel: this.label || (this.language === "yaml" ? "YAML configuration" : "Lua script editor"),
+        ariaLabel: this.label || defaultAria,
         breakpoints: this.breakpoints ?? [],
         activeLine: this.activeLine ?? null,
         findings: this.findings ?? [],
@@ -411,6 +421,9 @@ export class JcCodeEditor extends LitElement {
     }
     if (changed.has("value")) {
       this.handle.updateDoc(this.value ?? "");
+    }
+    if (changed.has("language")) {
+      this.handle.setLanguage(this.normalizedLanguage);
     }
     if (changed.has("readonly")) {
       this.handle.setReadOnly(Boolean(this.readonly));
@@ -460,12 +473,15 @@ export class JcCodeEditor extends LitElement {
   }
 
   override render() {
+    const lang = this.normalizedLanguage;
+    const scriptLang = lang === "js" ? "js" : "lua";
+    const langLabel = lang === "js" ? "JavaScript" : "Lua";
     const bpCount = (this.breakpoints ?? []).length;
-    const canShowRef = !this.readonly && this.showReference && this.language !== "yaml";
+    const canShowRef = !this.readonly && this.showReference && lang !== "yaml";
     const refVisible = canShowRef && this.referenceOpen;
     const showHeader = Boolean(this.label) || canShowRef;
-    const snippets = refVisible ? filterLuaSnippets(this.refCategory, this.refQuery) : [];
-    const vars = refVisible ? variablesForContext(this.scriptContext) : [];
+    const snippets = refVisible ? filterSnippets(this.refCategory, this.refQuery, scriptLang) : [];
+    const vars = refVisible ? variablesForContext(this.scriptContext, scriptLang) : [];
 
     return html`
       ${showHeader
@@ -497,18 +513,18 @@ export class JcCodeEditor extends LitElement {
       <div class=${refVisible ? "editor-shell has-ref" : "editor-shell"}>
         <div class="editor-pane">
           ${this.loading
-            ? html`<div class="loading-note">${this.language === "yaml" ? "Loading YAML viewer…" : "Loading Lua editor…"}</div>`
+            ? html`<div class="loading-note">${lang === "yaml" ? "Loading YAML viewer…" : `Loading ${langLabel} editor…`}</div>`
             : nothing}
           <div
             class="cm-host"
             role="region"
             aria-labelledby=${this.label ? "editor-label" : nothing}
-            aria-label=${!this.label ? (this.language === "yaml" ? "YAML configuration" : "Lua script editor") : nothing}
+            aria-label=${!this.label ? (lang === "yaml" ? "YAML configuration" : `${langLabel} script editor`) : nothing}
           ></div>
         </div>
         ${refVisible
           ? html`
-              <aside class="ref-panel" aria-label="Lua Reference and Available Variables">
+              <aside class="ref-panel" aria-label=${`${langLabel} Reference and Available Variables`}>
                 <div class="ref-head">
                   <div class="ref-head-title">
                     <span>Reference</span>

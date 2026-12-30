@@ -1454,14 +1454,14 @@ func TestCommittedOpenAPISpecUpToDate(t *testing.T) {
 	if err := ValidateOpenAPI(committed); err != nil {
 		t.Fatalf("%s failed OpenAPI validation: %v", specPath, err)
 	}
-	if !bytes.Equal(committed, raw) {
+	if !bytes.Equal(bytes.ReplaceAll(committed, []byte("\r\n"), []byte("\n")), raw) {
 		t.Fatalf("%s is out of date relative to registered M0 routes; run UPDATE_OPENAPI=1 go test ./internal/api -run TestCommittedOpenAPISpecUpToDate", specPath)
 	}
 	committedTS, err := os.ReadFile(tsPath)
 	if err != nil {
 		t.Fatalf("read %s (run with UPDATE_OPENAPI=1 to generate): %v", tsPath, err)
 	}
-	if string(committedTS) != tsRaw {
+	if strings.ReplaceAll(string(committedTS), "\r\n", "\n") != tsRaw {
 		t.Fatalf("%s is out of date relative to registered M0 routes; run UPDATE_OPENAPI=1 go test ./internal/api -run TestCommittedOpenAPISpecUpToDate", tsPath)
 	}
 }

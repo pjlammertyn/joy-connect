@@ -712,6 +712,7 @@ func TestVFSErrorMappingReconnectAndBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = lfs.Close() }()
 	_ = lfs.MkdirAll(ctx, "adir", 0o750)
 	_ = lfs.MkdirAll(ctx, "", 0o750)
 	if _, err := lfs.Stat(ctx, ""); err != nil {
@@ -906,12 +907,18 @@ func TestVFSErrorMappingReconnectAndBranches(t *testing.T) {
 	if os.Symlink(outside, filepath.Join(root, "escape_link")) == nil {
 		_ = os.Symlink(inside, filepath.Join(root, "inside_link"))
 		lfsNoFollow, _ := OpenLocal(root)
+		if lfsNoFollow != nil {
+			defer func() { _ = lfsNoFollow.Close() }()
+		}
 		if _, err := lfsNoFollow.Stat(ctx, "escape_link"); !errors.Is(err, ErrPermission) {
 			t.Fatalf("expected symlink reject when follow=false, got %v", err)
 		}
 		entries, _ := lfsNoFollow.List(ctx, "", ListOptions{})
 		_ = entries
 		lfsFollow, _ := OpenLocal(root, WithFollowSymlinks(true))
+		if lfsFollow != nil {
+			defer func() { _ = lfsFollow.Close() }()
+		}
 		if _, err := lfsFollow.Stat(ctx, "escape_link"); !errors.Is(err, ErrInvalidPath) {
 			t.Fatalf("expected symlink escape reject, got %v", err)
 		}
@@ -998,6 +1005,7 @@ func TestVFSLocalSFTPAndSMBEdgeCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = lfs.Close() }()
 	if err := lfs.MkdirAll(ctx, "a/b/c", 0o750); err != nil {
 		t.Fatalf("local MkdirAll: %v", err)
 	}
@@ -1159,10 +1167,16 @@ func TestVFSAdditionalHostKeyLocalAndSymlinkBranches(t *testing.T) {
 	// Parent dir symlink tests
 	if os.Symlink(outside, filepath.Join(root, "linkdir")) == nil {
 		lfsNo, _ := OpenLocal(root)
+		if lfsNo != nil {
+			defer func() { _ = lfsNo.Close() }()
+		}
 		if _, err := lfsNo.Create(ctx, "linkdir/a.txt", FlagCreate, 0o600); !errors.Is(err, ErrPermission) {
 			t.Fatalf("parent symlink create follow=false err = %v", err)
 		}
 		lfsYes, _ := OpenLocal(root, WithFollowSymlinks(true))
+		if lfsYes != nil {
+			defer func() { _ = lfsYes.Close() }()
+		}
 		if _, err := lfsYes.Create(ctx, "linkdir/a.txt", FlagCreate, 0o600); !errors.Is(err, ErrInvalidPath) {
 			t.Fatalf("parent symlink escape err = %v", err)
 		}
@@ -1286,6 +1300,7 @@ func TestVFSAdditionalHostKeyLocalAndSymlinkBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = lfs2.Close() }()
 	_ = lfs2.MkdirAll(ctx, "d/e", 0o750)
 	if fi, err := lfs2.Stat(ctx, ""); err != nil || !fi.IsDir {
 		t.Fatalf("local Stat root = (%+v, %v)", fi, err)

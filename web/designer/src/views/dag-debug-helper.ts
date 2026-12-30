@@ -5,7 +5,9 @@ import type {
   Definition,
   FlowsNode,
   LibraryRecord,
+  ScriptSpec,
 } from "../../../packages/core/src/index.js";
+import { resolveScriptLanguage } from "./flow-settings-options.js";
 
 export interface DagScriptTarget {
   key: string;
@@ -16,6 +18,7 @@ export interface DagScriptTarget {
   edgeTo?: string;
   role: string;
   scriptKind: string;
+  language: "lua" | "js";
   readonly: boolean;
   code: string;
 }
@@ -71,7 +74,29 @@ export function parseTargetKey(key: string): {
   };
 }
 
-export function defaultLuaStub(role: string): string {
+export function defaultScriptStub(role: string, language: "lua" | "js" = "lua"): string {
+  if (language === "js") {
+    switch (role) {
+      case "filter":
+        return `function filter(msg, ctx) {\n  return true;\n}`;
+      case "response_transformer":
+        return `function transform_response(resp, ctx) {\n  return "SENT";\n}`;
+      case "preprocess":
+        return `function preprocess(raw, ctx) {\n  return raw;\n}`;
+      case "postprocess":
+        return `function postprocess(ctx) {\n}`;
+      case "on_deploy":
+        return `function on_deploy(ctx) {\n}`;
+      case "on_undeploy":
+        return `function on_undeploy(ctx) {\n}`;
+      case "source":
+        return `function poll(ctx) {\n}`;
+      case "dest":
+        return `function send(msg, ctx) {\n  return "SENT";\n}`;
+      default:
+        return `function transform(msg, ctx) {\n  ctx.log.info("transforming message");\n  return msg;\n}`;
+    }
+  }
   switch (role) {
     case "filter":
       return `function filter(msg, ctx)\n  return true\nend`;
@@ -94,8 +119,13 @@ export function defaultLuaStub(role: string): string {
   }
 }
 
+export function defaultLuaStub(role: string): string {
+  return defaultScriptStub(role, "lua");
+}
+
 export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[] = []): DagScriptTarget[] {
   const targets: DagScriptTarget[] = [];
+  const flowLang = spec.script_language;
   const nodeById = new Map<string, FlowsNode>();
   for (const n of spec.nodes ?? []) {
     nodeById.set(n.id, n);
@@ -121,6 +151,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
           edgeTo: e.to,
           role,
           scriptKind: "transformer",
+          language: resolveScriptLanguage(flowLang, step.language),
           readonly: false,
           code: step.script ?? "",
         });
@@ -135,6 +166,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
         edgeTo: e.to,
         role: "transformer",
         scriptKind: "transformer",
+        language: resolveScriptLanguage(flowLang, e.transformer?.language),
         readonly: false,
         code: e.transformer?.script ?? "",
       });
@@ -153,6 +185,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
           edgeTo: e.to,
           role,
           scriptKind: "filter",
+          language: resolveScriptLanguage(flowLang, step.language),
           readonly: false,
           code: step.script ?? "",
         });
@@ -167,6 +200,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
         edgeTo: e.to,
         role: "filter",
         scriptKind: "filter",
+        language: resolveScriptLanguage(flowLang, e.filter?.language),
         readonly: false,
         code: e.filter?.script ?? "",
       });
@@ -183,6 +217,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
         nodeId: n.id,
         role: "transformer",
         scriptKind: "transformer",
+        language: resolveScriptLanguage(flowLang, n.transformer.language),
         readonly: false,
         code: n.transformer.script,
       });
@@ -195,6 +230,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
         nodeId: n.id,
         role: "filter",
         scriptKind: "filter",
+        language: resolveScriptLanguage(flowLang, n.filter.language),
         readonly: false,
         code: n.filter.script,
       });
@@ -207,6 +243,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
         nodeId: n.id,
         role: "response_transformer",
         scriptKind: "response_transformer",
+        language: resolveScriptLanguage(flowLang, n.response_transformer?.language),
         readonly: false,
         code: n.response_transformer?.script ?? "",
       });
@@ -214,6 +251,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
     if ((n.type === "script" || n.type === "script-source" || n.type === "script-dest") && (n.kind === "input" || n.kind === "output")) {
       const role = n.kind === "input" ? "source" : "dest";
       const props = (n.properties ?? {}) as Record<string, unknown>;
+      const propLang = typeof props.language === "string" ? props.language : "";
       targets.push({
         key: targetKey("node", n.id, role),
         label: `${title} · Script ${role === "source" ? "poll(ctx)" : "send(msg, ctx)"}`,
@@ -221,6 +259,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
         nodeId: n.id,
         role,
         scriptKind: role === "source" ? "script_source" : "script_dest",
+        language: resolveScriptLanguage(flowLang, propLang),
         readonly: false,
         code: typeof props.code === "string" ? props.code : "",
       });
@@ -241,6 +280,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
       nodeId: "",
       role: h.role,
       scriptKind: h.kind,
+      language: resolveScriptLanguage(flowLang, spec.scripts?.[h.role]?.language),
       readonly: false,
       code: spec.scripts?.[h.role]?.script ?? "",
     });
@@ -254,6 +294,7 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
       nodeId: "",
       role: lib.name,
       scriptKind: "library",
+      language: resolveScriptLanguage(undefined, lib.language),
       readonly: true,
       code: lib.code ?? "",
     });
@@ -262,34 +303,60 @@ export function listDagScriptTargets(spec: Definition, libraries: LibraryRecord[
   return targets;
 }
 
-export function applyTargetCodeToDefinition(spec: Definition, targetKeyStr: string, code: string): Definition {
+export function applyTargetCodeToDefinition(
+  spec: Definition,
+  targetKeyStr: string,
+  code: string,
+  explicitLanguage?: string,
+): Definition {
   const { scope, nodeId, edgeFrom, edgeTo, role } = parseTargetKey(targetKeyStr);
   if (scope === "library") {
     return spec;
   }
   const trimmed = code.trim();
-  const scriptObj = trimmed ? { language: "lua", script: code } : undefined;
+  const makeScriptSpec = (existing: ScriptSpec | undefined): ScriptSpec | undefined => {
+    if (!trimmed) return undefined;
+    if (explicitLanguage !== undefined) {
+      return explicitLanguage ? { language: explicitLanguage, script: code } : { script: code };
+    }
+    if (existing !== undefined) {
+      return existing.language ? { language: existing.language, script: code } : { script: code };
+    }
+    return { language: resolveScriptLanguage(spec.script_language), script: code };
+  };
 
   if (scope === "edge") {
     const nextEdges = (spec.edges ?? []).map((e) => {
       if (e.from !== edgeFrom || e.to !== edgeTo) return e;
       if (role === "filter") {
-        return { ...e, filter: scriptObj };
+        return { ...e, filter: makeScriptSpec(e.filter) };
       }
       if (role === "transformer") {
-        return { ...e, transformer: scriptObj };
+        return { ...e, transformer: makeScriptSpec(e.transformer) };
       }
       if (role.startsWith("filter:") && e.filters) {
         const idx = Number(role.slice("filter:".length));
         if (Number.isInteger(idx) && idx >= 0 && idx < e.filters.length) {
-          const nextFilters = e.filters.map((st, i) => (i === idx ? { ...st, script: code } : st));
+          const nextFilters = e.filters.map((st, i) => {
+            if (i !== idx) return st;
+            if (explicitLanguage !== undefined) {
+              return { ...st, language: explicitLanguage || undefined, script: code };
+            }
+            return { ...st, script: code };
+          });
           return { ...e, filters: nextFilters };
         }
       }
       if (role.startsWith("transformer:") && e.transformers) {
         const idx = Number(role.slice("transformer:".length));
         if (Number.isInteger(idx) && idx >= 0 && idx < e.transformers.length) {
-          const nextXforms = e.transformers.map((st, i) => (i === idx ? { ...st, script: code } : st));
+          const nextXforms = e.transformers.map((st, i) => {
+            if (i !== idx) return st;
+            if (explicitLanguage !== undefined) {
+              return { ...st, language: explicitLanguage || undefined, script: code };
+            }
+            return { ...st, script: code };
+          });
           return { ...e, transformers: nextXforms };
         }
       }
@@ -301,8 +368,9 @@ export function applyTargetCodeToDefinition(spec: Definition, targetKeyStr: stri
   if (scope === "flow") {
     const prevScripts = { ...(spec.scripts ?? {}) };
     if (role === "preprocess" || role === "postprocess" || role === "on_deploy" || role === "on_undeploy") {
-      if (scriptObj) {
-        prevScripts[role] = scriptObj;
+      const nextSpec = makeScriptSpec(prevScripts[role]);
+      if (nextSpec) {
+        prevScripts[role] = nextSpec;
       } else {
         delete prevScripts[role];
       }
@@ -314,16 +382,19 @@ export function applyTargetCodeToDefinition(spec: Definition, targetKeyStr: stri
   const nextNodes: FlowsNode[] = (spec.nodes ?? []).map((n) => {
     if (n.id !== nodeId) return n;
     if (role === "filter") {
-      return { ...n, filter: scriptObj };
+      return { ...n, filter: makeScriptSpec(n.filter) };
     }
     if (role === "transformer") {
-      return { ...n, transformer: scriptObj };
+      return { ...n, transformer: makeScriptSpec(n.transformer) };
     }
     if (role === "response_transformer") {
-      return { ...n, response_transformer: scriptObj };
+      return { ...n, response_transformer: makeScriptSpec(n.response_transformer) };
     }
     if (role === "source" || role === "dest") {
-      const nextProps = { ...(n.properties ?? {}), code };
+      const nextProps: Record<string, unknown> = { ...(n.properties ?? {}), code };
+      if (explicitLanguage !== undefined) {
+        nextProps.language = explicitLanguage;
+      }
       return { ...n, properties: nextProps };
     }
     return n;

@@ -311,6 +311,9 @@ func TestDBHelpersAndValidationEdgeCases(t *testing.T) {
 	if got := sqliteReadOnlyDSN("/tmp/a.db"); !strings.Contains(got, "mode=ro") {
 		t.Fatalf("unexpected path dsn: %s", got)
 	}
+	if got := sqliteReadOnlyDSN(filepath.Join(t.TempDir(), "a#b?c.db")); strings.Contains(got, "%5C") || !strings.Contains(got, "a%23b%3Fc.db") || !strings.Contains(got, "mode=ro") {
+		t.Fatalf("unexpected escaped path dsn: %s", got)
+	}
 
 	// SQL validator & tokenizer branches
 	if err := validateSQLForQuery("   "); err == nil {

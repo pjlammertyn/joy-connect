@@ -134,4 +134,30 @@ describe("jc-rule-builder", () => {
     await el.updateComplete;
     expect(el.filterRules.length).toBe(1);
   });
+
+  it("compiles JavaScript transformer and filter rules when language is js", async () => {
+    const el = document.createElement("jc-rule-builder") as JcRuleBuilder;
+    el.mode = "transformer";
+    el.language = "js";
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    expect(el.shadowRoot!.querySelector(".preview")?.textContent).toContain("function transform(msg, ctx) {");
+    expect(el.shadowRoot!.querySelector(".preview")?.getAttribute("aria-label")).toBe("Compiled JavaScript preview");
+
+    let applied: { code: string; kind: string; language?: string } | null = null;
+    el.addEventListener("jc-apply-lua", (e) => {
+      applied = (e as CustomEvent<{ code: string; kind: string; language?: string }>).detail;
+    });
+    const convertBtn = Array.from(el.shadowRoot!.querySelectorAll<HTMLElement>("jc-button")).find((b) =>
+      b.textContent?.includes("Convert to Script"),
+    )!;
+    convertBtn.click();
+    expect(applied).not.toBeNull();
+    expect(applied!.language).toBe("js");
+
+    el.mode = "filter";
+    await el.updateComplete;
+    expect(el.shadowRoot!.querySelector(".preview")?.textContent).toContain("function filter(msg, ctx) {");
+  });
 });

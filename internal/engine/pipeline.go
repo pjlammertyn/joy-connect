@@ -271,9 +271,28 @@ func (m *Manager) enqueueInbound(ctx context.Context, df *deployedFlow, inputNod
 		}
 	}
 
-	msgID, err := m.live.NextMessageID(ctx, df.flow.ID)
-	if err != nil {
-		return 0, nil, err
+	var (
+		msgID  int64
+		err    error
+		t2Wait chan struct{}
+		t2Done chan struct{}
+	)
+	if df.hasOrderingKeys {
+		df.t2ChainMu.Lock()
+		msgID, err = m.live.NextMessageID(ctx, df.flow.ID)
+		if err != nil {
+			df.t2ChainMu.Unlock()
+			return 0, nil, err
+		}
+		t2Wait = df.t2Tail
+		t2Done = make(chan struct{})
+		df.t2Tail = t2Done
+		df.t2ChainMu.Unlock()
+	} else {
+		msgID, err = m.live.NextMessageID(ctx, df.flow.ID)
+		if err != nil {
+			return 0, nil, err
+		}
 	}
 	inboundType := datatype.NormalizeType(inputNode.InboundType)
 	if inboundType == "" {
@@ -305,6 +324,9 @@ func (m *Manager) enqueueInbound(ctx context.Context, df *deployedFlow, inputNod
 		SourceMap:    sourceMap,
 		Preset:       df.preset,
 	}); err != nil {
+		if t2Done != nil {
+			close(t2Done)
+		}
 		return 0, nil, err
 	}
 
@@ -327,7 +349,7 @@ func (m *Manager) enqueueInbound(ctx context.Context, df *deployedFlow, inputNod
 	if sc := telemetry.SpanContextFromContext(ctx); sc.Valid {
 		procCtx = telemetry.ContextWithSpanContext(procCtx, sc)
 	}
-	go m.processMessage(procCtx, df, inputNode, msgID, msgType, raw, sourceMap, ackPolicy)
+	go m.processMessage(procCtx, df, inputNode, msgID, msgType, raw, sourceMap, ackPolicy, t2Wait, t2Done)
 	return msgID, waitCh, nil
 }
 
@@ -346,7 +368,20 @@ func (df *deployedFlow) notifyWaiter(msgID int64, n completionNotice) {
 	}
 }
 
-func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNode flows.Node, msgID int64, msgType string, raw []byte, sourceMap map[string]string, ackPolicy string) {
+func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNode flows.Node, msgID int64, msgType string, raw []byte, sourceMap map[string]string, ackPolicy string, t2Wait, t2Done chan struct{}) {
+	releaseT2 := func() {
+		if t2Done != nil {
+			close(t2Done)
+			t2Done = nil
+		}
+	}
+	defer releaseT2()
+	waitT2 := func() {
+		if t2Wait != nil {
+			<-t2Wait
+			t2Wait = nil
+		}
+	}
 	if m.telemetry != nil && m.telemetry.Enabled() {
 		var procSpan *telemetry.Span
 		ctx, procSpan = m.telemetry.StartSpan(ctx, "flow.process", telemetry.SpanKindInternal,
@@ -381,6 +416,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 		})
 		if err != nil {
 			m.logger().Warn("message script error", "flow_id", df.flow.ID, "message_id", msgID, "node_id", inputNode.ID, "stage", "preprocess", "err", err)
+			waitT2()
 			m.failSource(ctx, df, inputNode, msgID, msgType, err)
 			return
 		}
@@ -401,6 +437,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	}
 	doc, parseErr := parsePayloadWithProps(inboundType, procRaw, inputNode.InboundProperties)
 	if parseErr != nil {
+		waitT2()
 		m.failSource(ctx, df, inputNode, msgID, msgType, parseErr)
 		return
 	}
@@ -429,6 +466,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 		})
 		if err != nil {
 			m.logger().Warn("message script error", "flow_id", df.flow.ID, "message_id", msgID, "node_id", inputNode.ID, "stage", "filter", "err", err)
+			waitT2()
 			m.failSource(ctx, df, inputNode, msgID, msgType, err)
 			return
 		}
@@ -437,6 +475,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 		}
 		maps.Copy(flowMap, out.FlowMap)
 		if !out.Accepted {
+			waitT2()
 			_ = m.live.CommitFanoutT2(ctx, livestore.FanoutInput{
 				FlowID:      df.flow.ID,
 				MessageID:   msgID,
@@ -452,6 +491,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 					Content:  sourceContent,
 				},
 			})
+			releaseT2()
 			df.notifyWaiter(msgID, completionNotice{accepted: true})
 			m.runPostprocess(ctx, df, msgID, srcAnyMap, flowMap)
 			return
@@ -482,6 +522,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 		})
 		if err != nil {
 			m.logger().Warn("message script error", "flow_id", df.flow.ID, "message_id", msgID, "node_id", inputNode.ID, "stage", "transformer", "err", err)
+			waitT2()
 			m.failSource(ctx, df, inputNode, msgID, msgType, err)
 			return
 		}
@@ -587,6 +628,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 	}
 
 	// Step 6: Atomic T2 commit
+	waitT2()
 	err := m.live.CommitFanoutT2(ctx, livestore.FanoutInput{
 		FlowID:      df.flow.ID,
 		MessageID:   msgID,
@@ -603,6 +645,7 @@ func (m *Manager) processMessage(ctx context.Context, df *deployedFlow, inputNod
 		},
 		Children: children,
 	})
+	releaseT2()
 	if err != nil {
 		df.notifyWaiter(msgID, completionNotice{err: err})
 		return
@@ -1294,11 +1337,16 @@ func (m *Manager) executeSendAttemptWithStatus(ctx context.Context, df *deployed
 		}
 	case node.Type == "script" || node.Type == "script-dest":
 		var props struct {
-			Code string `json:"code"`
+			Language string `json:"language"`
+			Code     string `json:"code"`
 		}
 		_ = json.Unmarshal(node.Properties, &props)
 		if props.Code != "" {
 			sd := scriptconn.NewDestination(df.flow.ID, m.modReg)
+			sd.SetLanguage(effectiveScriptLang(df.def.ScriptLanguage, props.Language))
+			if libs, err := m.publishedLibraries(ctx); err == nil {
+				sd.SetLibraries(libs)
+			}
 			out, err := sd.Send(ctx, props.Code, item.Payload, nil)
 			if out.Response != "" {
 				ackBytes = []byte(out.Response)

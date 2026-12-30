@@ -305,8 +305,9 @@ func (e *Engine) runDebugJS(ctx context.Context, req DebugRunRequest) (Output, e
 		return Output{}, err
 	}
 
-	libProgs := make(map[string]*goja.Program, len(req.Source.Libraries))
-	for libName, libSrc := range req.Source.Libraries {
+	jsLibs := filterLibrariesForLanguage(req.Source.Libraries, LangJS)
+	libProgs := make(map[string]*goja.Program, len(jsLibs))
+	for libName, libSrc := range jsLibs {
 		libKey := BreakpointTarget{Scope: "library", Role: libName}.ChunkKey()
 		instLib, lErr := instrumentJSForDebug(libKey, libKey, libSrc.Code)
 		if lErr != nil {

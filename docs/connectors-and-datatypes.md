@@ -69,7 +69,7 @@ Built-in `internal` nodes (run inline inside the DAG):
 | `hl7-to-xml` / `xml-to-hl7` | Lossless HL7 v2 ↔ Mirth-style XML conversion |
 | `hl7-to-json` | HL7 v2 → structured JSON tree |
 | `xml-to-json` / `json-to-xml` | XML ↔ JSON conversion |
-| `script` | Custom Lua filter/transformer/router/enricher step |
+| `script` | Custom Lua or JavaScript filter/transformer/router/enricher step |
 | `lookup-enricher` | Declarative field enrichment / code translation via lookup tables |
 | `validator` | Structural/rule validation (HL7/JSON/XML/FHIR) before fan-out |
 
@@ -197,9 +197,9 @@ Pure-Go PS3.8 Upper Layer + DIMSE engine with DICOMweb support and built-in `dic
 
 ## 8. Script Connectors (`internal/connector/script`)
 
-Run sandboxed Lua scripts with granted external modules enabled plus `util.sleep(ms)` (≤ 5s) and `retry.run`:
+Run sandboxed Lua or JavaScript scripts with granted external modules enabled plus `util.sleep(ms)` (≤ 5s) and `retry.run`:
 
-- **Common properties:** `script`, `limits.timeout` (source `5m`, dest `60s`, max `1h`), `limits.max_external_calls` (`1000`), `limits.max_output_bytes` (`64 MiB`), `log_level` (`info`), `data_type`.
+- **Common properties:** `language` (`""` inherit flow `script_language`, `"lua"`, `"js"`), `script`, `limits.timeout` (source `5m`, dest `60s`, max `1h`), `limits.max_external_calls` (`1000`), `limits.max_output_bytes` (`64 MiB`), `log_level` (`info`), `data_type`.
 - **`script-poller` (`input`):** `schedule` (`interval: 60s`, 5-field `cron`, or `once`), `poll_on_start` (`true`), `jitter`, `max_messages_per_poll` (`10000`), `commit_batch` (`100`), `state_initial` (`{}`), `overlap_policy` (`skip`), `on_error` (`backoff | fixed`), `trigger_api` (`true` for `POST /flows/{id}/source/poll`). Implements `poll(ctx)` calling `ctx.emit(item)` (string, `{ raw, source_map, idempotency_key, blobs }`, or `{ json }`) and returning the new checkpoint table committed atomically with emitted messages.
 - **`script-sender` (`output`):** implements `send(msg, ctx)` returning outcome/response mapped to `SENT` / retryable / non-retryable error.
 

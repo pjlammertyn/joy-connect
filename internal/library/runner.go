@@ -50,17 +50,19 @@ func RunLibraryTestsWithOptions(ctx context.Context, store *Store, name, version
 
 	libs := make(map[string]script.LibrarySource)
 	for _, p := range StdPacks() {
-		libs[p.Name] = script.LibrarySource{Name: p.Name, Version: p.Version, Code: p.Code}
+		libs[p.Name] = script.LibrarySource{Name: p.Name, Version: p.Version, Language: "lua", Code: p.Code}
 	}
 	allPublished, err := store.List(ctx, "", false)
 	if err == nil {
 		for _, item := range allPublished {
 			if _, exists := libs[item.Name]; !exists {
-				libs[item.Name] = script.LibrarySource{Name: item.Name, Version: item.Version, Code: item.Code}
+				libs[item.Name] = script.LibrarySource{Name: item.Name, Version: item.Version, Language: item.Language, Code: item.Code}
 			}
 		}
 	}
-	libs[lv.Name] = script.LibrarySource{Name: lv.Name, Version: lv.Version, Code: lv.Code}
+	libs[lv.Name] = script.LibrarySource{Name: lv.Name, Version: lv.Version, Language: lv.Language, Code: lv.Code}
+
+	isJS := script.NormalizeLanguage(lv.Language) == script.LangJS
 
 	eng := script.NewEngine(script.EngineOptions{
 		SandboxMode: opts.SandboxMode,
@@ -78,15 +80,46 @@ func RunLibraryTestsWithOptions(ctx context.Context, store *Store, name, version
 				}
 			}
 		},
+		ExtraJSInstaller: func(setGlobal func(name string, val any)) {
+			setGlobal("assert", script.JSFunc(func(args ...any) (any, error) {
+				var cond any
+				if len(args) > 0 {
+					cond = args[0]
+				}
+				if !isJSTruthy(cond) {
+					msg := "assertion failed"
+					if len(args) > 1 && args[1] != nil {
+						msg = fmt.Sprint(args[1])
+					}
+					return nil, fmt.Errorf("%s", msg)
+				}
+				return cond, nil
+			}))
+			if mocks == nil {
+				return
+			}
+			setGlobal("mocks", mocks)
+			for k, v := range mocks {
+				if tbl, ok := v.(map[string]any); ok {
+					setGlobal(k, tbl)
+				}
+			}
+		},
 	})
 	defer func() { _ = eng.Close() }()
 
 	wrappedCode := fmt.Sprintf("function transform(msg, ctx)\n%s\nreturn msg\nend\n", lv.TestCode)
+	srcLang := script.LangLua
+	if isJS {
+		wrappedCode = fmt.Sprintf("function transform(msg, ctx) {\n%s\nreturn msg;\n}\n", lv.TestCode)
+		srcLang = script.LangJS
+	}
 	comp, err := eng.Compile(ctx, script.Source{
 		ID:        "libtest:" + lv.Name,
 		Name:      lv.Name + "_test",
 		Version:   lv.Version,
 		Kind:      script.KindTransformer,
+		Language:  srcLang,
 		Code:      wrappedCode,
 		Libraries: libs,
 	})
@@ -121,6 +154,25 @@ func RunLibraryTestsWithOptions(ctx context.Context, store *Store, name, version
 		Passed:     true,
 		DurationMs: durMs,
 	}, nil
+}
+
+func isJSTruthy(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case int:
+		return x != 0
+	case int64:
+		return x != 0
+	case float64:
+		return x != 0 && x == x
+	case string:
+		return x != ""
+	default:
+		return true
+	}
 }
 
 func anyToLua(L *lua.LState, v any) lua.LValue {

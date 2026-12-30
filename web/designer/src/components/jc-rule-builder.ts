@@ -2,7 +2,9 @@
 
 import { css, html, LitElement, nothing } from "lit";
 import {
+  compileFilterRulesToJS,
   compileFilterRulesToLua,
+  compileTransformRulesToJS,
   compileTransformRulesToLua,
   type FilterOp,
   type FilterRule,
@@ -41,6 +43,7 @@ const CASE_OPS = [
 export class JcRuleBuilder extends LitElement {
   static override properties = {
     mode: { type: String },
+    language: { type: String },
     metadataColumns: { attribute: false },
     transformRules: { attribute: false },
     filterRules: { attribute: false },
@@ -48,6 +51,7 @@ export class JcRuleBuilder extends LitElement {
   };
 
   declare mode: "transformer" | "filter";
+  declare language: "lua" | "js";
   declare metadataColumns: string[];
   declare transformRules: TransformRule[];
   declare filterRules: FilterRule[];
@@ -109,6 +113,7 @@ export class JcRuleBuilder extends LitElement {
   constructor() {
     super();
     this.mode = "transformer";
+    this.language = "lua";
     this.metadataColumns = [];
     this.transformRules = [
       { kind: "map", srcPath: "PID.5.1", dstPath: "PID.5.1", defaultValue: "" },
@@ -120,6 +125,12 @@ export class JcRuleBuilder extends LitElement {
   }
 
   private compile(): RuleCompileResult {
+    if (this.language === "js") {
+      if (this.mode === "filter") {
+        return compileFilterRulesToJS(this.filterRules, this.combinator);
+      }
+      return compileTransformRulesToJS(this.transformRules, this.metadataColumns);
+    }
     if (this.mode === "filter") {
       return compileFilterRulesToLua(this.filterRules, this.combinator);
     }
@@ -163,7 +174,7 @@ export class JcRuleBuilder extends LitElement {
     }
     this.dispatchEvent(
       new CustomEvent("jc-apply-lua", {
-        detail: { code: compiled.code, kind: this.mode },
+        detail: { code: compiled.code, kind: this.mode, language: this.language },
         bubbles: true,
         composed: true,
       }),
@@ -363,7 +374,7 @@ export class JcRuleBuilder extends LitElement {
           </div>`
         : nothing}
 
-      <pre class="preview" aria-label="Compiled Lua preview">${compiled.code}</pre>
+      <pre class="preview" aria-label=${`Compiled ${this.language === "js" ? "JavaScript" : "Lua"} preview`}>${compiled.code}</pre>
     `;
   }
 }

@@ -25,7 +25,13 @@ export function nextEdgeStepId(kind: EdgeStepKind): string {
   return `${kind}-${Date.now().toString(36)}-${stepSeq}`;
 }
 
-export function defaultEdgeStepStub(kind: EdgeStepKind): string {
+export function defaultEdgeStepStub(kind: EdgeStepKind, language: "lua" | "js" = "lua"): string {
+  if (language === "js") {
+    if (kind === "filter") {
+      return `function filter(msg, ctx) {\n  return true;\n}`;
+    }
+    return `function transform(msg, ctx) {\n  ctx.log.info("transforming message");\n  return msg;\n}`;
+  }
   if (kind === "filter") {
     return `function filter(msg, ctx)\n  return true\nend`;
   }
@@ -44,7 +50,7 @@ export function extractEdgeSteps(
         name: s.name ?? "",
         enabled: s.enabled !== false,
         operator: (s.operator ?? "").toUpperCase() === "OR" ? "OR" : "AND",
-        language: s.language || "lua",
+        language: s.language ?? "",
         script: s.script ?? "",
       }));
     }
@@ -56,7 +62,7 @@ export function extractEdgeSteps(
           name: "",
           enabled: true,
           operator: "AND",
-          language: legacy.language || "lua",
+          language: legacy.language ?? "",
           script: legacy.script,
         },
       ];
@@ -70,7 +76,7 @@ export function extractEdgeSteps(
       name: s.name ?? "",
       enabled: s.enabled !== false,
       operator: "AND",
-      language: s.language || "lua",
+      language: s.language ?? "",
       script: s.script ?? "",
     }));
   }
@@ -82,7 +88,7 @@ export function extractEdgeSteps(
         name: "",
         enabled: true,
         operator: "AND",
-        language: legacy.language || "lua",
+        language: legacy.language ?? "",
         script: legacy.script,
       },
     ];
@@ -105,8 +111,10 @@ export function serializeEdgeSteps(
       only.name.trim() === "" &&
       (kind === "transformer" || only.operator === "AND");
     if (isSimple) {
+      const single: ScriptSpec = { script: only.script };
+      if (only.language) single.language = only.language;
       return {
-        single: { language: only.language || "lua", script: only.script },
+        single,
         list: undefined,
       };
     }
@@ -115,9 +123,9 @@ export function serializeEdgeSteps(
     single: undefined,
     list: nonEmpty.map((s, idx) => {
       const out: EdgeScriptStep = {
-        language: s.language || "lua",
         script: s.script,
       };
+      if (s.language) out.language = s.language;
       if (s.id) out.id = s.id;
       const trimmedName = s.name.trim();
       if (trimmedName) out.name = trimmedName;
@@ -133,15 +141,22 @@ export function serializeEdgeSteps(
 export function addEdgeStep(
   steps: readonly EditableEdgeStep[],
   kind: EdgeStepKind,
-  script = defaultEdgeStepStub(kind),
+  script?: string,
+  language = "",
+  effectiveLanguage: "lua" | "js" = "lua",
 ): { steps: EditableEdgeStep[]; selectedIdx: number } {
+  const stubLang: "lua" | "js" = language
+    ? language === "js" || language === "javascript"
+      ? "js"
+      : "lua"
+    : effectiveLanguage;
   const next: EditableEdgeStep = {
     id: nextEdgeStepId(kind),
     name: "",
     enabled: true,
     operator: "AND",
-    language: "lua",
-    script,
+    language,
+    script: script ?? defaultEdgeStepStub(kind, stubLang),
   };
   const updated = [...steps, next];
   return { steps: updated, selectedIdx: updated.length - 1 };

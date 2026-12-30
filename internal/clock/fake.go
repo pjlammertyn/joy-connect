@@ -71,21 +71,23 @@ func (f *Fake) Set(t time.Time) {
 }
 
 func (f *Fake) NewTimer(d time.Duration) Timer {
+	t := f.cw.NewTimer(d)
 	if d > 0 {
 		f.waiters.Add(1)
 	}
 	return &fakeTimer{
 		parent: f,
-		t:      f.cw.NewTimer(d),
+		t:      t,
 		active: d > 0,
 	}
 }
 
 func (f *Fake) NewTicker(d time.Duration) Ticker {
+	t := f.cw.NewTicker(d)
 	f.waiters.Add(1)
 	return &fakeTicker{
 		parent: f,
-		t:      f.cw.NewTicker(d),
+		t:      t,
 		active: true,
 	}
 }

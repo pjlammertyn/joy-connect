@@ -19,13 +19,15 @@ type SendOutcome struct {
 	Response string `json:"response,omitempty"`
 }
 
-// Destination executes `function send(msg, ctx)` custom Lua destination scripts.
+// Destination executes `function send(msg, ctx)` custom Lua or JavaScript destination scripts.
 type Destination struct {
 	flowID      string
 	registry    *modules.Registry
 	sandboxMode string
 	maxMemoryMB int
 	limits      script.Limits
+	language    string
+	libraries   map[string]script.LibrarySource
 }
 
 // NewDestination creates a script Destination connector.
@@ -40,9 +42,20 @@ func (d *Destination) SetSandboxOptions(mode string, maxMemoryMB int, limits scr
 	d.limits = limits
 }
 
+// SetLanguage configures the script language ("lua" or "js") for this destination connector.
+func (d *Destination) SetLanguage(lang string) {
+	d.language = lang
+}
+
+// SetLibraries attaches published libraries for `require(...)`.
+func (d *Destination) SetLibraries(libs map[string]script.LibrarySource) {
+	d.libraries = libs
+}
+
 // Send runs code's `send(msg, ctx)` with full connector budgets and returns SendOutcome.
 func (d *Destination) Send(ctx context.Context, code string, payload []byte, sourceMap map[string]any) (SendOutcome, error) {
 	var outcomeStatus, outcomeMsg, outcomeResp string
+	isJS := script.NormalizeLanguage(d.language) == script.LangJS
 
 	eng := script.NewEngine(script.EngineOptions{
 		SandboxMode: d.sandboxMode,
@@ -79,15 +92,50 @@ func (d *Destination) Send(ctx context.Context, code string, payload []byte, sou
 				return 0
 			}))
 		},
+		ExtraJSInstaller: func(setGlobal func(name string, val any)) {
+			setGlobal("_set_send_result", script.JSFunc(func(args ...any) (any, error) {
+				if len(args) < 1 || args[0] == nil {
+					return nil, nil
+				}
+				switch v := args[0].(type) {
+				case map[string]any:
+					if sv, ok := v["status"].(string); ok {
+						outcomeStatus = strings.ToUpper(sv)
+					}
+					if mv, ok := v["message"].(string); ok {
+						outcomeMsg = mv
+					}
+					if rv, ok := v["response"].(string); ok {
+						outcomeResp = rv
+					} else if av, ok := v["ack"].(string); ok {
+						outcomeResp = av
+					}
+				case string:
+					outcomeStatus = strings.ToUpper(v)
+				case bool:
+					if v {
+						outcomeStatus = "SENT"
+					}
+				}
+				return nil, nil
+			}))
+		},
 	})
 	defer func() { _ = eng.Close() }()
 
+	srcLang := script.LangLua
 	wrapped := code + "\nfunction transform(msg, ctx)\n  if type(send) ~= 'function' then error('send(msg, ctx) function not defined') end\n  local res = send(msg, ctx)\n  _set_send_result(res)\n  return msg\nend\n"
+	if isJS {
+		srcLang = script.LangJS
+		wrapped = code + "\nfunction transform(msg, ctx) {\n  if (typeof send !== 'function') { throw new Error('send(msg, ctx) function not defined'); }\n  var res = send(msg, ctx);\n  _set_send_result(res);\n  return msg;\n}\n"
+	}
 	comp, err := eng.Compile(ctx, script.Source{
-		ID:   "script-dest:" + d.flowID,
-		Name: "script_dest",
-		Kind: script.KindTransformer,
-		Code: wrapped,
+		ID:        "script-dest:" + d.flowID,
+		Name:      "script_dest",
+		Kind:      script.KindTransformer,
+		Language:  srcLang,
+		Code:      wrapped,
+		Libraries: d.libraries,
 	})
 	if err != nil {
 		return SendOutcome{Status: "ERROR", Message: err.Error()}, err

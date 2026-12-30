@@ -166,6 +166,42 @@ func TestPlatformEngineDatatypesAndConnectors(t *testing.T) {
 		t.Fatalf("SubmitMessage script-dest = (%+v, %v)", r4, err)
 	}
 
+	// JS flow with edge filter + transformer + script-dest alongside built-in Lua std.* packs
+	jsDestProps, _ := json.Marshal(map[string]any{
+		"code": `function send(msg, ctx) { return { status: "SENT", response: "JS_ACK" }; }`,
+	})
+	flJS, err := flStore.Create(ctx, flows.CreateInput{
+		Name:    "JS Pipeline",
+		Enabled: true,
+		Definition: flows.Definition{
+			ScriptLanguage: "js",
+			Nodes: []flows.Node{
+				{ID: "in", Kind: flows.NodeInput, Type: "memory", InboundType: datatype.TypeHL7v2},
+				{ID: "sd", Kind: flows.NodeOutput, Type: "script-dest", OutboundType: datatype.TypeHL7v2, Properties: jsDestProps, Queue: &flows.QueueConfig{Mode: "never"}},
+			},
+			Edges: []flows.Edge{{
+				From: "in",
+				To:   "sd",
+				Filter: &flows.ScriptSpec{
+					Script: `function filter(msg, ctx) { return msg.get("MSH.9.1") === "ADT"; }`,
+				},
+				Transformer: &flows.ScriptSpec{
+					Script: `function transform(msg, ctx) { msg.set("PID.5.1", (msg.get("PID.5.1") || "").toUpperCase()); return msg; }`,
+				},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create JS flow: %v", err)
+	}
+	if _, err := mgr.StartFlow(ctx, flJS.ID); err != nil {
+		t.Fatalf("StartFlow JS flow: %v", err)
+	}
+	rJS, err := mgr.SubmitMessage(ctx, flJS.ID, "in", []byte("MSH|^~\\&|A|B|C|D|2026||ADT^A01|1|P|2.5\rPID|1||P1||doe^jane\r"), nil)
+	if err != nil || rJS.Status != livestore.StatusSent {
+		t.Fatalf("SubmitMessage JS flow = (%+v, %v)", rJS, err)
+	}
+
 	// DICOM Part10 parsePayload + DICOM sender dispatch over pipe
 	dDoc := dicomdt.NewDocument(dicomnet.TSExplicitVRLE)
 	_ = dDoc.Set("SOPClassUID", dicomnet.SOPCTImageStorage)

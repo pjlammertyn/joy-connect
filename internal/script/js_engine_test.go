@@ -63,7 +63,7 @@ func TestJSParityAndModules(t *testing.T) {
 		Kind:     KindTransformer,
 		Language: LangJS,
 		Libraries: map[string]LibrarySource{
-			"lib.tag": {Name: "lib.tag", Version: "1", Code: `exports.tag = function(s) { return "JS_" + s; };`},
+			"lib.tag": {Name: "lib.tag", Version: "1", Language: LangJS, Code: `exports.tag = function(s) { return "JS_" + s; };`},
 		},
 		Code: `
 var tagger = require("lib.tag");
@@ -137,7 +137,7 @@ function transform(msg, ctx) {
 		Kind:     KindTransformer,
 		Language: LangJS,
 		Libraries: map[string]LibrarySource{
-			"lib.ret": {Name: "lib.ret", Version: "1", Code: `return { upper: function(s) { return s.toUpperCase(); } };`},
+			"lib.ret": {Name: "lib.ret", Version: "1", Language: LangJS, Code: `return { upper: function(s) { return s.toUpperCase(); } };`},
 		},
 		Code: `
 var lib = require("lib.ret");
@@ -290,7 +290,7 @@ func TestJSWasmAndSubprocessParity(t *testing.T) {
 				Kind:     KindTransformer,
 				Language: LangJS,
 				Libraries: map[string]LibrarySource{
-					"lib.helper": {Name: "lib.helper", Version: "1", Code: `exports.suffix = function(v){ return v + "_SB"; };`},
+					"lib.helper": {Name: "lib.helper", Version: "1", Language: LangJS, Code: `exports.suffix = function(v){ return v + "_SB"; };`},
 				},
 				Code: `
 var h = require("lib.helper");
@@ -433,5 +433,133 @@ func TestJSDebugInProcessAndWASM(t *testing.T) {
 				t.Fatalf("unexpected debugged output (%s): %q", mode, string(res.out.RawOutput))
 			}
 		})
+	}
+}
+
+func TestMixedLanguageLibraryFilteringAndExtraJSInstaller(t *testing.T) {
+	eng := NewEngine(EngineOptions{
+		ExtraJSInstaller: func(setGlobal func(name string, val any)) {
+			setGlobal("host_math", map[string]any{
+				"double": JSFunc(func(args ...any) (any, error) {
+					n, ok := args[0].(int64)
+					if !ok {
+						if f, fok := args[0].(float64); fok {
+							n = int64(f)
+						} else {
+							return nil, errors.New("expected number")
+						}
+					}
+					return n * 2, nil
+				}),
+			})
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	libs := map[string]LibrarySource{
+		"std.hl7util": {Name: "std.hl7util", Version: "1.0.0", Language: "lua", Code: "local M = {} return M"},
+		"legacy.lua":  {Name: "legacy.lua", Version: "1.0.0", Code: "local M = {} return M"},
+		"acme.jsutil": {Name: "acme.jsutil", Version: "1.0.0", Language: "js", Code: "exports.add = function(a, b) {\n  return a + b;\n};"},
+	}
+
+	ctx := context.Background()
+	jsComp, err := eng.Compile(ctx, Source{
+		Name:      "mixed.js",
+		Kind:      KindTransformer,
+		Language:  LangJS,
+		Libraries: libs,
+		Code: `function transform(msg, ctx) {
+  const u = require("acme.jsutil");
+  const total = host_math.double(u.add(3, 4));
+  msg.set("PID.5.1", "T" + total);
+  return msg;
+}`,
+	})
+	if err != nil {
+		t.Fatalf("Compile JS with mixed libraries failed: %v", err)
+	}
+	defer jsComp.Close()
+
+	msg, _ := hl7v2.Parse([]byte("MSH|^~\\&|A|B|C|D|2026||ADT^A01|1|P|2.5.1\rPID|1||P1||SMITH\r"), hl7v2.ParseOptions{})
+	out, err := eng.Run(ctx, jsComp, Input{InboundType: "hl7v2", OutboundType: "hl7v2", Document: msg.AsDocument()})
+	if err != nil {
+		t.Fatalf("Run JS with mixed libraries failed: %v", err)
+	}
+	if !strings.Contains(string(out.RawOutput), "T14") {
+		t.Fatalf("expected T14 in JS output, got %q", string(out.RawOutput))
+	}
+
+	// Lua compilation ignores JS libraries
+	luaComp, err := eng.Compile(ctx, Source{
+		Name:      "mixed.lua",
+		Kind:      KindTransformer,
+		Language:  LangLua,
+		Libraries: libs,
+		Code: `function transform(msg, ctx)
+  return msg
+end`,
+	})
+	if err != nil {
+		t.Fatalf("Compile Lua with mixed libraries failed: %v", err)
+	}
+	defer luaComp.Close()
+
+	// ExtraJSInstaller error propagates as JS exception
+	badComp, err := eng.Compile(ctx, Source{
+		Name:     "bad_host.js",
+		Kind:     KindTransformer,
+		Language: LangJS,
+		Code: `function transform(msg, ctx) {
+  host_math.double("not-a-number");
+  return msg;
+}`,
+	})
+	if err != nil {
+		t.Fatalf("Compile bad_host.js: %v", err)
+	}
+	defer badComp.Close()
+	if _, err := eng.Run(ctx, badComp, Input{InboundType: "hl7v2", OutboundType: "hl7v2", Document: msg.AsDocument()}); err == nil {
+		t.Fatal("expected error from host_math.double('not-a-number')")
+	}
+
+	// RunDebug with JS script + mixed Lua/JS libraries hits breakpoint inside JS library
+	bp := BreakpointTarget{Scope: "library", Role: "acme.jsutil", Line: 2, Enabled: true}
+	pauseCh := make(chan DebugPauseSnapshot, 4)
+	ctrl := NewDebugController([]BreakpointTarget{bp}, false, func(snap DebugPauseSnapshot) {
+		pauseCh <- snap
+	})
+	doneCh := make(chan error, 1)
+	go func() {
+		_, dErr := eng.RunDebug(ctx, DebugRunRequest{
+			Target: BreakpointTarget{Scope: "node", NodeID: "n1", Role: "transformer", Enabled: true},
+			Source: Source{
+				Name:      "dbg_mixed.js",
+				Kind:      KindTransformer,
+				Language:  LangJS,
+				Libraries: libs,
+				Code: `function transform(msg, ctx) {
+  const u = require("acme.jsutil");
+  msg.set("PID.5.1", "V" + u.add(10, 5));
+  return msg;
+}`,
+			},
+			Input:      Input{InboundType: "hl7v2", OutboundType: "hl7v2", Document: msg.AsDocument()},
+			Controller: ctrl,
+		})
+		doneCh <- dErr
+	}()
+	select {
+	case snap := <-pauseCh:
+		if snap.Target.Scope != "library" || snap.Target.Role != "acme.jsutil" || snap.Target.Line != 2 {
+			t.Fatalf("unexpected pause snapshot: %+v", snap)
+		}
+		_ = ctrl.SendCommand(CmdContinue)
+	case dErr := <-doneCh:
+		t.Fatalf("RunDebug ended before library breakpoint: %v", dErr)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for JS library breakpoint")
+	}
+	if dErr := <-doneCh; dErr != nil {
+		t.Fatalf("RunDebug failed: %v", dErr)
 	}
 }

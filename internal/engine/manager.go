@@ -213,6 +213,10 @@ type deployedFlow struct {
 
 	waitMu  sync.Mutex
 	waiters map[int64]chan completionNotice
+
+	hasOrderingKeys bool
+	t2ChainMu       sync.Mutex
+	t2Tail          chan struct{}
 }
 
 type nodeCompiledScripts struct {
@@ -423,7 +427,7 @@ func (m *Manager) ReloadLookups(ctx context.Context) error {
 func (m *Manager) publishedLibraries(ctx context.Context) (map[string]script.LibrarySource, error) {
 	libs := make(map[string]script.LibrarySource)
 	for _, p := range library.StdPacks() {
-		libs[p.Name] = script.LibrarySource{Name: p.Name, Version: p.Version, Code: p.Code}
+		libs[p.Name] = script.LibrarySource{Name: p.Name, Version: p.Version, Language: "lua", Code: p.Code}
 	}
 	if m.live != nil {
 		if legacy, err := m.live.PublishedLibrarySources(ctx); err == nil {
@@ -444,9 +448,10 @@ func (m *Manager) publishedLibraries(ctx context.Context) (map[string]script.Lib
 			}
 			seen[item.Name] = true
 			libs[item.Name] = script.LibrarySource{
-				Name:    item.Name,
-				Version: item.Version,
-				Code:    item.Code,
+				Name:     item.Name,
+				Version:  item.Version,
+				Language: item.Language,
+				Code:     item.Code,
 			}
 		}
 	}
@@ -1189,6 +1194,9 @@ func (m *Manager) compileFlow(ctx context.Context, fl *flows.Flow, libs map[stri
 		case flows.NodeOutput:
 			df.outputs = append(df.outputs, n)
 			df.wakeCh[n.ID] = make(chan struct{}, 16)
+			if n.Queue != nil && (strings.TrimSpace(n.Queue.OrderingKeyColumn) != "" || strings.TrimSpace(n.Queue.OrderingKeyExpr) != "") {
+				df.hasOrderingKeys = true
+			}
 		}
 		ns := &nodeCompiledScripts{}
 		if ns.filter, err = compileOne(n.ID+".filter", script.KindFilter, n.Filter); err != nil {
@@ -1728,6 +1736,7 @@ func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flo
 	case "script", "script-source":
 		var props struct {
 			IntervalMs        int    `json:"interval_ms"`
+			Language          string `json:"language"`
 			Code              string `json:"code"`
 			WaitForCompletion *bool  `json:"wait_for_completion"`
 		}
@@ -1748,6 +1757,10 @@ func (m *Manager) startInputNode(runCtx context.Context, df *deployedFlow, n flo
 			waitForCompletion = *props.WaitForCompletion
 		}
 		src := scriptconn.NewSource(df.flow.ID, n.ID, m.scriptCheckpoints, m.modReg)
+		src.SetLanguage(effectiveScriptLang(df.def.ScriptLanguage, props.Language))
+		if libs, err := m.publishedLibraries(runCtx); err == nil {
+			src.SetLibraries(libs)
+		}
 		df.wg.Add(1)
 		go func() {
 			defer df.wg.Done()

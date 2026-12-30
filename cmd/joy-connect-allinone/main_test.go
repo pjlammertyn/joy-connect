@@ -7,11 +7,13 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -20,14 +22,48 @@ import (
 	"github.com/pjlammertyn/joy-connect/internal/config"
 )
 
-func TestHelperProcess(t *testing.T) {
-	if os.Getenv("JOY_CONNECT_ALLINONE_TEST_HELPER") != "1" {
+func TestMain(m *testing.M) {
+	switch os.Getenv("JOY_CONNECT_ALLINONE_TEST_HELPER") {
+	case "exit0":
+		os.Exit(0)
+	case "exit1":
+		os.Exit(1)
+	case "1":
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		<-sigCh
+		os.Exit(0)
+	default:
+		os.Exit(m.Run())
+	}
+}
+
+func installFakeEngine(t *testing.T, binDir, src string) {
+	t.Helper()
+	name := "joy-connect-engine"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	dst := filepath.Join(binDir, name)
+	if err := os.Symlink(src, dst); err == nil {
 		return
 	}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
-	os.Exit(0)
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatalf("open %s: %v", src, err)
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		t.Fatalf("create %s: %v", dst, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		t.Fatalf("copy %s -> %s: %v", src, dst, err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("close %s: %v", dst, err)
+	}
 }
 
 func TestVersionHelpAndInvalidArgs(t *testing.T) {
@@ -76,7 +112,7 @@ func TestLoadSettingsValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadSettings valid: %v", err)
 	}
-	if !cfg.exposeEngine || !cfg.installDemos || cfg.scriptSandbox != "inprocess" || len(cfg.extraTLSHosts) != 2 || cfg.binDir != "/opt/bin" {
+	if !cfg.exposeEngine || !cfg.installDemos || cfg.scriptSandbox != "inprocess" || len(cfg.extraTLSHosts) != 2 || cfg.binDir != filepath.FromSlash("/opt/bin") {
 		t.Fatalf("unexpected settings: %+v", cfg)
 	}
 
@@ -308,19 +344,27 @@ func TestSuperviseMaybeInstallDemosAndExtraBranches(t *testing.T) {
 		t.Fatal("expected error for corrupt CA PEM")
 	}
 
-	// maybeInstallDemos: disabled, external cfg, success (using /bin/true), marker skip, warning on failure (/bin/false).
-	maybeInstallDemos(context.Background(), settings{installDemos: false}, "/bin/true", paths.engineCfg, &stdout, &stderr)
-	maybeInstallDemos(context.Background(), settings{installDemos: true, useExternalCfgs: true}, "/bin/true", paths.engineCfg, &stdout, &stderr)
-	maybeInstallDemos(context.Background(), cfg, "/bin/false", paths.engineCfg, &stdout, &stderr)
+	// maybeInstallDemos: disabled, external cfg, success (exit0), marker skip, warning on failure (exit1).
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("JOY_CONNECT_ALLINONE_TEST_HELPER", "exit0")
+	maybeInstallDemos(context.Background(), settings{installDemos: false}, self, paths.engineCfg, &stdout, &stderr)
+	maybeInstallDemos(context.Background(), settings{installDemos: true, useExternalCfgs: true}, self, paths.engineCfg, &stdout, &stderr)
+	t.Setenv("JOY_CONNECT_ALLINONE_TEST_HELPER", "exit1")
+	maybeInstallDemos(context.Background(), cfg, self, paths.engineCfg, &stdout, &stderr)
 	if fileExists(filepath.Join(cfg.dataDir, ".demos-installed")) {
 		t.Fatal("marker must not be created when install-demos fails")
 	}
-	maybeInstallDemos(context.Background(), cfg, "/bin/true", paths.engineCfg, &stdout, &stderr)
+	t.Setenv("JOY_CONNECT_ALLINONE_TEST_HELPER", "exit0")
+	maybeInstallDemos(context.Background(), cfg, self, paths.engineCfg, &stdout, &stderr)
 	if !fileExists(filepath.Join(cfg.dataDir, ".demos-installed")) {
 		t.Fatal("marker should be created when install-demos succeeds")
 	}
 	stdout.Reset()
-	maybeInstallDemos(context.Background(), cfg, "/bin/false", paths.engineCfg, &stdout, &stderr)
+	t.Setenv("JOY_CONNECT_ALLINONE_TEST_HELPER", "exit1")
+	maybeInstallDemos(context.Background(), cfg, self, paths.engineCfg, &stdout, &stderr)
 	if strings.Contains(stdout.String(), "Installing") {
 		t.Fatal("second maybeInstallDemos should skip when marker exists")
 	}
@@ -330,7 +374,8 @@ func TestSuperviseMaybeInstallDemosAndExtraBranches(t *testing.T) {
 		t.Fatal("expected error when engine binary missing")
 	}
 	binDir := t.TempDir()
-	_ = os.Symlink("/bin/false", filepath.Join(binDir, "joy-connect-engine"))
+	t.Setenv("JOY_CONNECT_ALLINONE_TEST_HELPER", "exit1")
+	installFakeEngine(t, binDir, self)
 	cfgEarly := cfg
 	cfgEarly.binDir = binDir
 	cfgEarly.readyTimeout = 2 * time.Second
@@ -341,8 +386,7 @@ func TestSuperviseMaybeInstallDemosAndExtraBranches(t *testing.T) {
 	// supervise: cancelled context stops engine cleanly.
 	binDir2 := t.TempDir()
 	t.Setenv("JOY_CONNECT_ALLINONE_TEST_HELPER", "1")
-	self, _ := os.Executable()
-	_ = os.Symlink(self, filepath.Join(binDir2, "joy-connect-engine"))
+	installFakeEngine(t, binDir2, self)
 	cfgCancel := cfg
 	cfgCancel.binDir = binDir2
 	cfgCancel.readyTimeout = 5 * time.Second
@@ -353,6 +397,7 @@ func TestSuperviseMaybeInstallDemosAndExtraBranches(t *testing.T) {
 	}
 
 	// run() end-to-end failure path when sibling engine binary is missing, plus extra bool/env branches.
+	t.Setenv("JOY_CONNECT_ALLINONE_TEST_HELPER", "")
 	t.Setenv("JOY_CONNECT_ALLINONE_DIR", t.TempDir())
 	t.Setenv("JOY_CONNECT_BIN_DIR", t.TempDir())
 	t.Setenv("JOY_CONNECT_MASTER_KEY", "")

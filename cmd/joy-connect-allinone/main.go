@@ -792,7 +792,11 @@ func stopProc(p *managedProc, timeout time.Duration) {
 	if p == nil || p.cmd == nil || p.cmd.Process == nil {
 		return
 	}
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = p.cmd.Process.Kill()
+		<-p.done
+		return
+	}
 	select {
 	case <-p.done:
 		return

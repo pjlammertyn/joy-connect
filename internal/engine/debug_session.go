@@ -480,13 +480,14 @@ func (m *Manager) runDebugDAG(
 	rawBytes := []byte(req.Payload)
 	if (inputNode.Type == "script" || inputNode.Type == "script-source") && rawBytes == nil {
 		var props struct {
-			Code string `json:"code"`
+			Language string `json:"language"`
+			Code     string `json:"code"`
 		}
 		_ = json.Unmarshal(inputNode.Properties, &props)
 		if strings.TrimSpace(props.Code) != "" && req.Payload == "" {
 			_, err := m.script.RunDebug(ctx, script.DebugRunRequest{
 				Target: script.BreakpointTarget{Scope: "node", NodeID: inputNode.ID, Role: "source", Enabled: true},
-				Source: script.Source{Name: inputNode.ID + ".source", Kind: script.KindScriptSource, Language: def.ScriptLanguage, Code: props.Code, Libraries: libs},
+				Source: script.Source{Name: inputNode.ID + ".source", Kind: script.KindScriptSource, Language: effectiveScriptLang(def.ScriptLanguage, props.Language), Code: props.Code, Libraries: libs},
 				Input: script.Input{
 					MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: inputNode.ID, ReceivedAt: now,
 					SourceMap: srcAnyMap, FlowMap: flowMap, GlobalFlowMap: ephGlobalFlow, GlobalMap: ephGlobal, DisableGlobalMap: disableGM, DryRun: true,
@@ -806,13 +807,14 @@ func (m *Manager) runDebugDAG(
 		// Script output connector `send(msg, ctx)` (dry-run inside debugger)
 		if node.Type == "script" || node.Type == "script-dest" {
 			var props struct {
-				Code string `json:"code"`
+				Language string `json:"language"`
+				Code     string `json:"code"`
 			}
 			_ = json.Unmarshal(node.Properties, &props)
 			if strings.TrimSpace(props.Code) != "" {
 				out, err := m.script.RunDebug(ctx, script.DebugRunRequest{
 					Target: script.BreakpointTarget{Scope: "node", NodeID: node.ID, Role: "dest", Enabled: true},
-					Source: script.Source{Name: node.ID + ".dest", Kind: script.KindScriptDest, Language: def.ScriptLanguage, Code: props.Code, Libraries: libs},
+					Source: script.Source{Name: node.ID + ".dest", Kind: script.KindScriptDest, Language: effectiveScriptLang(def.ScriptLanguage, props.Language), Code: props.Code, Libraries: libs},
 					Input: script.Input{
 						MessageID: 0, FlowID: flowID, FlowName: flowName, ConnectorName: node.ID, ReceivedAt: now,
 						InboundType: outDT, OutboundType: outDT, Document: cur.doc, RawString: string(encoded),
@@ -883,10 +885,11 @@ func (m *Manager) runDebugDAG(
 	sess.setTerminal("completed", "", finalOutputs)
 }
 
-// StartLibraryDebugSessionRequest configures an interactive Lua library simulation & debug session.
+// StartLibraryDebugSessionRequest configures an interactive Lua or JavaScript library simulation & debug session.
 type StartLibraryDebugSessionRequest struct {
 	Name        string                    `json:"name"`
 	Version     string                    `json:"version,omitempty"`
+	Language    string                    `json:"language,omitempty"`
 	Code        string                    `json:"code,omitempty"`
 	HarnessCode string                    `json:"harness_code"`
 	Breakpoints []script.BreakpointTarget `json:"breakpoints,omitempty"`
@@ -894,7 +897,7 @@ type StartLibraryDebugSessionRequest struct {
 	OwnerID     string                    `json:"-"`
 }
 
-// StartLibraryDebugSession starts an isolated simulation & interactive Lua debug session for a library module.
+// StartLibraryDebugSession starts an isolated simulation & interactive Lua or JavaScript debug session for a library module.
 func (m *Manager) StartLibraryDebugSession(ctx context.Context, req StartLibraryDebugSessionRequest) (DebugSessionView, error) {
 	if err := library.ValidateName(strings.TrimSpace(req.Name), false); err != nil {
 		return DebugSessionView{}, err
@@ -905,23 +908,35 @@ func (m *Manager) StartLibraryDebugSession(ctx context.Context, req StartLibrary
 	}
 
 	libs, _ := m.publishedLibraries(ctx)
+	lang := strings.TrimSpace(req.Language)
 	if strings.TrimSpace(req.Code) != "" {
+		if lang == "" && m.libraries != nil {
+			if lv, err := m.libraries.Get(ctx, req.Name, req.Version); err == nil {
+				lang = lv.Language
+			}
+		}
 		libs[req.Name] = script.LibrarySource{
-			Name:    req.Name,
-			Version: req.Version,
-			Code:    req.Code,
+			Name:     req.Name,
+			Version:  req.Version,
+			Language: lang,
+			Code:     req.Code,
 		}
 	} else if m.libraries != nil {
 		lv, err := m.libraries.Get(ctx, req.Name, req.Version)
 		if err != nil {
 			return DebugSessionView{}, err
 		}
+		if lang == "" {
+			lang = lv.Language
+		}
 		libs[req.Name] = script.LibrarySource{
-			Name:    lv.Name,
-			Version: lv.Version,
-			Code:    lv.Code,
+			Name:     lv.Name,
+			Version:  lv.Version,
+			Language: lv.Language,
+			Code:     lv.Code,
 		}
 	}
+	req.Language = lang
 
 	m.debugMu.Lock()
 	if m.countActiveDebugSessionsLocked() >= m.debugMaxSessions {
@@ -978,13 +993,19 @@ func (m *Manager) runDebugLibrary(
 	req StartLibraryDebugSessionRequest,
 	libs map[string]script.LibrarySource,
 ) {
-	// Prefix on the same line so line 1 in harness_code stays line 1 in Lua stack/breakpoints.
+	// Prefix on the same line so line 1 in harness_code stays line 1 in stack/breakpoints.
+	srcLang := script.LangLua
 	wrapped := "function send(msg, ctx) " + req.HarnessCode + "\nend"
+	if script.NormalizeLanguage(req.Language) == script.LangJS {
+		srcLang = script.LangJS
+		wrapped = "function send(msg, ctx) { " + req.HarnessCode + "\n}"
+	}
 	out, err := m.script.RunDebug(ctx, script.DebugRunRequest{
 		Target: script.BreakpointTarget{Scope: "node", NodeID: "harness", Role: "dest", Enabled: true},
 		Source: script.Source{
 			Name:      "harness",
 			Kind:      script.KindScriptDest,
+			Language:  srcLang,
 			Code:      wrapped,
 			Libraries: libs,
 		},

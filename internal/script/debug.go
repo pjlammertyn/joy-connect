@@ -539,8 +539,9 @@ func (e *Engine) RunDebug(ctx context.Context, req DebugRunRequest) (Output, err
 	if err != nil {
 		return Output{}, err
 	}
-	libProtos := make(map[string]*lua.FunctionProto, len(req.Source.Libraries))
-	for libName, libSrc := range req.Source.Libraries {
+	luaLibs := filterLibrariesForLanguage(req.Source.Libraries, LangLua)
+	libProtos := make(map[string]*lua.FunctionProto, len(luaLibs))
+	for libName, libSrc := range luaLibs {
 		libKey := BreakpointTarget{Scope: "library", Role: libName}.ChunkKey()
 		lp, lErr := instrumentDebugProto(libKey, libKey, libSrc.Code)
 		if lErr != nil {

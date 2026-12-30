@@ -5,6 +5,7 @@ import type { Definition, LibraryRecord } from "../../../packages/core/src/index
 import {
   applyTargetCodeToDefinition,
   defaultLuaStub,
+  defaultScriptStub,
   flattenBreakpoints,
   listDagScriptTargets,
   parseTargetKey,
@@ -296,5 +297,61 @@ describe("dag-debug-helper", () => {
       "edge:idle_in->idle_out:transformer",
     );
     expect(pickDefaultScriptTargetForInput(bareSpec, [], "idle_in")).toBeUndefined();
+  });
+
+  it("supports JavaScript default stubs, flow language inheritance, and preserving language overrides", () => {
+    expect(defaultScriptStub("filter", "js")).toContain("function filter(msg, ctx) {");
+    expect(defaultScriptStub("response_transformer", "js")).toContain("function transform_response(resp, ctx) {");
+    expect(defaultScriptStub("preprocess", "js")).toContain("function preprocess(raw, ctx) {");
+    expect(defaultScriptStub("postprocess", "js")).toContain("function postprocess(ctx) {");
+    expect(defaultScriptStub("on_deploy", "js")).toContain("function on_deploy(ctx) {");
+    expect(defaultScriptStub("on_undeploy", "js")).toContain("function on_undeploy(ctx) {");
+    expect(defaultScriptStub("source", "js")).toContain("function poll(ctx) {");
+    expect(defaultScriptStub("dest", "js")).toContain("function send(msg, ctx) {");
+    expect(defaultScriptStub("transformer", "js")).toContain("function transform(msg, ctx) {");
+
+    const jsSpec: Definition = {
+      script_language: "js",
+      storage: {},
+      nodes: [
+        { id: "in1", kind: "input", type: "script-source", properties: { code: "function poll(ctx) {}" } },
+        { id: "out1", kind: "output", type: "script-dest", properties: { language: "lua", code: "function send() end" } },
+      ],
+      edges: [
+        {
+          from: "in1",
+          to: "out1",
+          filters: [{ id: "f1", script: "return true;" }],
+          transformers: [{ id: "t1", language: "lua", script: "return msg" }],
+        },
+      ],
+      scripts: {
+        preprocess: { script: "return raw;" },
+      },
+    };
+    const targets = listDagScriptTargets(jsSpec, [
+      { id: "l1", name: "acme.jslib", language: "js", code: "exports.x = 1;", draft_version: 0, published_version: 1, updated_at_ns: 0 },
+    ]);
+    expect(targets.find((t) => t.key === "node:in1:source")?.language).toBe("js");
+    expect(targets.find((t) => t.key === "node:out1:dest")?.language).toBe("lua");
+    expect(targets.find((t) => t.key === "edge:in1->out1:filter:0")?.language).toBe("js");
+    expect(targets.find((t) => t.key === "edge:in1->out1:transformer:0")?.language).toBe("lua");
+    expect(targets.find((t) => t.key === "flow:preprocess")?.language).toBe("js");
+    expect(targets.find((t) => t.key === "library:acme.jslib")?.language).toBe("js");
+
+    // Preserve inherited/explicit language when applying edits
+    const editedPre = applyTargetCodeToDefinition(jsSpec, "flow:preprocess", "return raw.trim();");
+    expect(editedPre.scripts?.preprocess).toEqual({ script: "return raw.trim();" });
+    const forcedLua = applyTargetCodeToDefinition(jsSpec, "flow:preprocess", "return raw", "lua");
+    expect(forcedLua.scripts?.preprocess).toEqual({ language: "lua", script: "return raw" });
+    const forcedInherit = applyTargetCodeToDefinition(jsSpec, "flow:preprocess", "return raw", "");
+    expect(forcedInherit.scripts?.preprocess).toEqual({ script: "return raw" });
+
+    const editedStep = applyTargetCodeToDefinition(jsSpec, "edge:in1->out1:filter:0", "return false;", "lua");
+    expect(editedStep.edges?.[0].filters?.[0].language).toBe("lua");
+    const editedXform = applyTargetCodeToDefinition(jsSpec, "edge:in1->out1:transformer:0", "return msg;", "");
+    expect(editedXform.edges?.[0].transformers?.[0].language).toBeUndefined();
+    const editedDest = applyTargetCodeToDefinition(jsSpec, "node:out1:dest", "function send() { return 'SENT'; }", "js");
+    expect((editedDest.nodes?.[1].properties as Record<string, unknown>).language).toBe("js");
   });
 });

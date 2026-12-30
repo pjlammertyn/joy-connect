@@ -4,8 +4,11 @@ import { expect, test } from "vitest";
 import type { LibraryVersionRecord } from "../../../packages/core/src/index.js";
 import {
   buildSimulateHarness,
+  extractExportedFunctions,
+  extractJSExportedFunctions,
   extractLuaExportedFunctions,
   groupLibraries,
+  normalizeLibraryLanguage,
   starterLibraryCode,
   starterLibraryTests,
   suggestNextVersion,
@@ -91,4 +94,32 @@ test("starter templates reference library name and export greet", () => {
   const tests = starterLibraryTests("acme.demo");
   expect(extractLuaExportedFunctions(code)[0]?.name).toBe("greet");
   expect(tests).toContain('require("acme.demo")');
+
+  const jsCode = starterLibraryCode("acme.jsdemo", "js");
+  const jsTests = starterLibraryTests("acme.jsdemo", "js");
+  expect(extractJSExportedFunctions(jsCode)[0]?.name).toBe("greet");
+  expect(jsTests).toContain('require("acme.jsdemo")');
+});
+
+test("JS helper extracts exports, arrow functions, declarations, and builds JS harness", () => {
+  expect(normalizeLibraryLanguage("javascript")).toBe("js");
+  expect(normalizeLibraryLanguage("js")).toBe("js");
+  expect(normalizeLibraryLanguage("")).toBe("lua");
+
+  const code = `
+exports.add = function(a, b) { return a + b; };
+module.exports.format = (items, enabled) => String(items);
+function helper(name) { return name; }
+`;
+  const fns = extractExportedFunctions(code, "js");
+  expect(fns.map((f) => f.name)).toEqual(["add", "format", "helper"]);
+  expect(buildSimulateHarness("acme.jsmath", fns[0], "js")).toBe(
+    'const mod = require("acme.jsmath");\nreturn mod.add(1, 1);',
+  );
+  expect(buildSimulateHarness("acme.jsmath", fns[1], "js")).toBe(
+    'const mod = require("acme.jsmath");\nreturn mod.format([], true);',
+  );
+  expect(buildSimulateHarness("acme.jsmath", undefined, "js")).toBe(
+    'const mod = require("acme.jsmath");\nreturn mod;',
+  );
 });

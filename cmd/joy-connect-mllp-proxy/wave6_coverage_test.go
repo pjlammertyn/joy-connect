@@ -9,8 +9,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pjlammertyn/joy-connect/internal/config"
 	"github.com/pjlammertyn/joy-connect/internal/mllpproxy"
@@ -99,21 +101,25 @@ pin_sha256 = ["` + pin + `"]
 		t.Fatalf("runServeContext listen error = %d, want 1", code)
 	}
 
-	// World-readable key triggers warning in runCheck and failure in runServeContext.
-	if err := os.Chmod(files.ClientKeyFile, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	errBuf.Reset()
-	out.Reset()
-	if code := runCheck([]string{"--config", cfgPath}, &out, &errBuf, mllpproxy.Options{}); code != 0 {
-		t.Fatalf("runCheck permissive key = %d, want 0 (err=%s)", code, errBuf.String())
-	}
-	if !strings.Contains(errBuf.String(), "warning:") {
-		t.Fatalf("expected permission warning in stderr, got %q", errBuf.String())
-	}
+	// World-readable key triggers warning in runCheck and failure in runServeContext (POSIX mode bits).
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(files.ClientKeyFile, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		errBuf.Reset()
+		out.Reset()
+		if code := runCheck([]string{"--config", cfgPath}, &out, &errBuf, mllpproxy.Options{}); code != 0 {
+			t.Fatalf("runCheck permissive key = %d, want 0 (err=%s)", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "warning:") {
+			t.Fatalf("expected permission warning in stderr, got %q", errBuf.String())
+		}
 
-	errBuf.Reset()
-	if code := runServeContext(context.Background(), []string{"--config", cfgPath}, &errBuf, mllpproxy.Options{}); code != 1 {
-		t.Fatalf("runServeContext permissive key = %d, want 1", code)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		errBuf.Reset()
+		if code := runServeContext(ctx, []string{"--config", cfgPath}, &errBuf, mllpproxy.Options{}); code != 1 {
+			t.Fatalf("runServeContext permissive key = %d, want 1", code)
+		}
 	}
 }

@@ -44,8 +44,12 @@ import "../components/jc-rule-builder.js";
 import { computeFlowRuntimeControls } from "./flow-runtime-controls.js";
 import {
   INITIAL_STATE_OPTIONS,
+  SCRIPT_LANGUAGE_OPTIONS,
+  STEP_SCRIPT_LANGUAGE_OPTIONS,
   STORAGE_PRESET_OPTIONS,
   getStoragePresetSummary,
+  normalizeScriptLanguage,
+  resolveScriptLanguage,
 } from "./flow-settings-options.js";
 import {
   isDefaultPayloadTemplate,
@@ -54,7 +58,7 @@ import {
 } from "./connector-dialog-tabs.js";
 import {
   applyTargetCodeToDefinition,
-  defaultLuaStub,
+  defaultScriptStub,
   flattenBreakpoints,
   listDagScriptTargets,
   parseTargetKey,
@@ -1774,6 +1778,22 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
     this.dirty = true;
   }
 
+  private onHookLanguageChanged(nextLang: string) {
+    const role = this.selectedHookRole as keyof NonNullable<Definition["scripts"]>;
+    const prevScripts = { ...(this.spec.scripts ?? {}) };
+    const prev = prevScripts[role];
+    if (!nextLang && !(prev?.script ?? "").trim()) {
+      delete prevScripts[role];
+    } else {
+      prevScripts[role] = {
+        ...(prev ?? { script: "" }),
+        language: nextLang || undefined,
+      };
+    }
+    this.spec = { ...this.spec, scripts: prevScripts };
+    this.dirty = true;
+  }
+
   private handleBreakpointsChangedForHook(lines: number[]) {
     const key = targetKey("flow", "", this.selectedHookRole);
     const existing = new Map((this.breakpointsByTarget[key] ?? []).map((b) => [b.line, b]));
@@ -1800,7 +1820,11 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
     const target = this.activeHookTarget;
     if (!s || !target) return;
     try {
-      this.lintResult = await s.api.lintScript({ kind: target.scriptKind, code: target.code });
+      this.lintResult = await s.api.lintScript({
+        kind: target.scriptKind,
+        language: target.language,
+        code: target.code,
+      });
       s.toasts.push(
         this.lintResult.valid ? "Hook lint passed." : "Hook lint reported findings.",
         this.lintResult.valid ? "ok" : "warn",
@@ -2343,10 +2367,14 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
         : editingNode?.type === "script-dest"
           ? "script_dest"
           : "any";
+    const props = (editingNode?.properties ?? {}) as Record<string, unknown>;
+    const propLang = typeof props.language === "string" ? props.language : "";
+    const nodeLang = resolveScriptLanguage(this.spec.script_language, propLang);
     return html`
       <jc-code-editor
         fill
         .label=${field.required ? `${field.label} *` : field.label}
+        .language=${nodeLang}
         .value=${value}
         .scriptContext=${scriptContext}
         ?readonly=${readonly}
@@ -2620,12 +2648,13 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
   }
 
   private handleAddEdgeStep(kind: EdgeStepKind) {
+    const effectiveLang = normalizeScriptLanguage(this.spec.script_language);
     if (kind === "filter") {
-      const res = addEdgeStep(this.edgeFilters, "filter");
+      const res = addEdgeStep(this.edgeFilters, "filter", undefined, "", effectiveLang);
       this.edgeFilters = res.steps;
       this.selectedEdgeFilterIdx = res.selectedIdx;
     } else {
-      const res = addEdgeStep(this.edgeTransformers, "transformer");
+      const res = addEdgeStep(this.edgeTransformers, "transformer", undefined, "", effectiveLang);
       this.edgeTransformers = res.steps;
       this.selectedEdgeTransformerIdx = res.selectedIdx;
     }
@@ -3356,6 +3385,10 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
               const hookTargets = this.flowHookTargets;
               const hookTarget = this.activeHookTarget;
               const hookCode = hookTarget?.code ?? "";
+              const hookOverrideLang =
+                this.spec.scripts?.[this.selectedHookRole as keyof NonNullable<Definition["scripts"]>]?.language ?? "";
+              const hookLang = resolveScriptLanguage(this.spec.script_language, hookOverrideLang);
+              const hookLangLabel = hookLang === "js" ? "JavaScript" : "Lua";
               return html`
                 <section class="hooks-pane">
                   <div class="hooks-toolbar">
@@ -3375,6 +3408,16 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                           this.selectedHookRole = e.detail.value;
                         }}
                       ></jc-select>
+                      <jc-select
+                        compact
+                        label="Language"
+                        .value=${hookOverrideLang}
+                        .options=${STEP_SCRIPT_LANGUAGE_OPTIONS}
+                        ?disabled=${!canWrite}
+                        @jc-change=${(e: CustomEvent<{ value: string }>) => {
+                          this.onHookLanguageChanged(e.detail.value);
+                        }}
+                      ></jc-select>
                     </div>
                     <div class="row">
                       <jc-button size="sm" variant="secondary" @click=${() => void this.runHookLint()}>
@@ -3390,7 +3433,7 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                   "template",
                                   `${this.selectedHookRole} hook`,
                                   hookCode,
-                                  () => this.onHookCodeEdited(defaultLuaStub(this.selectedHookRole)),
+                                  () => this.onHookCodeEdited(defaultScriptStub(this.selectedHookRole, hookLang)),
                                 )}
                             >
                               Insert Template
@@ -3415,7 +3458,8 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                   </div>
                   <jc-code-editor
                     fill
-                    label="Lua Hook Source"
+                    label=${`${hookLangLabel} Hook Source`}
+                    .language=${hookLang}
                     .value=${hookCode}
                     .scriptContext=${this.selectedHookRole}
                     ?readonly=${!canWrite}
@@ -3942,7 +3986,7 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                     <jc-code-editor
                                       fill
                                       readonly
-                                      language="lua"
+                                      .language=${activeTarget.language}
                                       label=""
                                       .showReference=${false}
                                       .value=${activeTarget.code}
@@ -4005,7 +4049,9 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                               type="text"
                                               class="debug-watch-input"
                                               aria-label="Watch expression"
-                                              placeholder='Watch expression (e.g. msg:get("PID.3.1"))'
+                                              placeholder=${activeTarget?.language === "js"
+                                                ? 'Watch expression (e.g. msg.get("PID.3.1"))'
+                                                : 'Watch expression (e.g. msg:get("PID.3.1"))'}
                                               .value=${this.debugWatchExpr}
                                               @input=${(e: Event) => {
                                                 this.debugWatchExpr = (e.target as HTMLInputElement).value;
@@ -4470,7 +4516,11 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                   `
                                 : nothing}
                               ${sel.kind === "output"
-                                ? html`
+                                ? (() => {
+                                    const respOverrideLang = sel.response_transformer?.language ?? "";
+                                    const respLang = resolveScriptLanguage(this.spec.script_language, respOverrideLang);
+                                    const respLangLabel = respLang === "js" ? "JavaScript" : "Lua";
+                                    return html`
                                     <div class="connector-section-box connector-section-fill">
                                       <div class="detail-header">
                                         <div class="row">
@@ -4482,6 +4532,32 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                         ${canWrite
                                           ? html`
                                               <div class="row">
+                                                <jc-select
+                                                  compact
+                                                  aria-label="Response transformer language"
+                                                  .value=${respOverrideLang}
+                                                  .options=${STEP_SCRIPT_LANGUAGE_OPTIONS}
+                                                  @jc-change=${(ev: CustomEvent<{ value: string }>) => {
+                                                    const langVal = ev.detail.value;
+                                                    this.updateNodeById(
+                                                      sel.id,
+                                                      (n) => {
+                                                        const prevScript = n.response_transformer?.script ?? "";
+                                                        if (!langVal && !prevScript.trim()) {
+                                                          return { ...n, response_transformer: undefined };
+                                                        }
+                                                        return {
+                                                          ...n,
+                                                          response_transformer: {
+                                                            ...(langVal ? { language: langVal } : {}),
+                                                            script: prevScript,
+                                                          },
+                                                        };
+                                                      },
+                                                      `Change ${sel.id} response transformer language`,
+                                                    );
+                                                  }}
+                                                ></jc-select>
                                                 <jc-button
                                                   size="sm"
                                                   variant="ghost"
@@ -4496,8 +4572,10 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                                           (n) => ({
                                                             ...n,
                                                             response_transformer: {
-                                                              language: n.response_transformer?.language || "lua",
-                                                              script: defaultLuaStub("response_transformer"),
+                                                              ...(n.response_transformer?.language
+                                                                ? { language: n.response_transformer.language }
+                                                                : {}),
+                                                              script: defaultScriptStub("response_transformer", respLang),
                                                             },
                                                           }),
                                                           `Insert ${sel.id} response transformer template`,
@@ -4534,7 +4612,8 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                       </span>
                                       <jc-code-editor
                                         fill
-                                        label="Response Transformer Lua Script"
+                                        label=${`Response Transformer ${respLangLabel} Script`}
+                                        .language=${respLang}
                                         script-context="response_transformer"
                                         .value=${sel.response_transformer?.script ?? ""}
                                         ?readonly=${!canWrite}
@@ -4542,19 +4621,25 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                           const val = ev.detail.value;
                                           this.updateNodeById(
                                             sel.id,
-                                            (n) => ({
-                                              ...n,
-                                              response_transformer: val.trim()
-                                                ? { language: n.response_transformer?.language || "lua", script: val }
-                                                : undefined,
-                                            }),
+                                            (n) => {
+                                              const langVal = n.response_transformer?.language;
+                                              return {
+                                                ...n,
+                                                response_transformer: val.trim()
+                                                  ? { ...(langVal ? { language: langVal } : {}), script: val }
+                                                  : langVal
+                                                    ? { language: langVal, script: "" }
+                                                    : undefined,
+                                              };
+                                            },
                                             `Edit ${sel.id} response transformer`,
                                             `resp:${sel.id}`,
                                           );
                                         }}
                                       ></jc-code-editor>
                                     </div>
-                                  `
+                                  `;
+                                  })()
                                 : nothing}
                             </div>
                           `
@@ -5067,7 +5152,10 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                         : nothing}
                                     </div>
                                   `
-                                : html`
+                                : (() => {
+                                    const stepLang = resolveScriptLanguage(this.spec.script_language, selectedStep.language);
+                                    const stepLangLabel = stepLang === "js" ? "JavaScript" : "Lua";
+                                    return html`
                                     <div class="edge-step-toolbar">
                                       <div class="edge-step-meta">
                                         <input
@@ -5082,6 +5170,15 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                               name: (ev.target as HTMLInputElement).value,
                                             })}
                                         />
+                                        <jc-select
+                                          compact
+                                          aria-label="Step script language"
+                                          .value=${selectedStep.language}
+                                          .options=${STEP_SCRIPT_LANGUAGE_OPTIONS}
+                                          ?disabled=${!canWrite}
+                                          @jc-change=${(ev: CustomEvent<{ value: string }>) =>
+                                            this.updateEdgeStep(activeKind, selectedIdx, { language: ev.detail.value })}
+                                        ></jc-select>
                                         ${isFilter && selectedIdx > 0
                                           ? html`
                                               <div class="edge-seg" role="group" aria-label="Combine with previous step">
@@ -5130,7 +5227,7 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                                       selectedStep.script,
                                                       () =>
                                                         this.updateEdgeStep(activeKind, selectedIdx, {
-                                                          script: defaultEdgeStepStub(activeKind),
+                                                          script: defaultEdgeStepStub(activeKind, stepLang),
                                                         }),
                                                     )}
                                                 >
@@ -5177,7 +5274,8 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                       ? html`
                                           <jc-code-editor
                                             fill
-                                            label=${`${selectedStep.name.trim() || `${stepTitle} #${selectedIdx + 1}`} Lua Script`}
+                                            label=${`${selectedStep.name.trim() || `${stepTitle} #${selectedIdx + 1}`} ${stepLangLabel} Script`}
+                                            .language=${stepLang}
                                             .scriptContext=${isFilter ? "filter" : "transformer"}
                                             .value=${selectedStep.script}
                                             ?readonly=${!canWrite}
@@ -5189,6 +5287,7 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                           <div class="edge-tab-scroll">
                                             <jc-rule-builder
                                               .mode=${isFilter ? "filter" : "transformer"}
+                                              .language=${stepLang}
                                               @jc-apply-lua=${(ev: CustomEvent<{ code: string }>) => {
                                                 this.updateEdgeStep(activeKind, selectedIdx, { script: ev.detail.code });
                                                 this.edgeEditorMode = "code";
@@ -5197,7 +5296,8 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
                                             ></jc-rule-builder>
                                           </div>
                                         `}
-                                  `}
+                                  `;
+                                  })()}
                             </section>
                           </div>
                         `}
@@ -5519,6 +5619,17 @@ export class JcFlowEditorView extends SignalWatcher(LitElement) {
             @jc-change=${(e: CustomEvent<{ value: string }>) => {
               const val = e.detail.value === "stopped" ? "stopped" : "started";
               this.setSpec({ ...this.spec, initial_state: val }, "Change initial state");
+            }}
+          ></jc-select>
+          <jc-select
+            label="Default Script Language"
+            hint="Default language for scripts in this flow that do not specify an override."
+            .value=${normalizeScriptLanguage(this.spec.script_language)}
+            .options=${SCRIPT_LANGUAGE_OPTIONS}
+            ?disabled=${!canWrite}
+            @jc-change=${(e: CustomEvent<{ value: string }>) => {
+              const val = e.detail.value === "js" ? "js" : "lua";
+              this.setSpec({ ...this.spec, script_language: val }, "Change default script language");
             }}
           ></jc-select>
         </div>

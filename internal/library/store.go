@@ -38,6 +38,7 @@ type LibraryVersion struct {
 	LibraryID   string `json:"library_id"`
 	Name        string `json:"name"`
 	Kind        string `json:"kind"`
+	Language    string `json:"language"`
 	Version     string `json:"version"`
 	Code        string `json:"code"`
 	TestCode    string `json:"test_code,omitempty"`
@@ -61,7 +62,21 @@ type Manifest struct {
 	Name        string `yaml:"name"`
 	Version     string `yaml:"version"`
 	Kind        string `yaml:"kind"`
+	Language    string `yaml:"language,omitempty"`
 	Description string `yaml:"description,omitempty"`
+}
+
+// NormalizeLanguage validates and normalizes a library language identifier to "lua" or "js".
+func NormalizeLanguage(lang string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "", "lua":
+		return "lua", nil
+	case "js", "javascript":
+		return "js", nil
+	default:
+		return "", errs.New(errs.KindValidation, "lib.invalid_language",
+			fmt.Sprintf("invalid library language %q (want lua or js)", lang))
+	}
 }
 
 // StoreOptions configures a library Store.
@@ -122,6 +137,10 @@ func (s *Store) SaveDraft(ctx context.Context, lv LibraryVersion) (LibraryVersio
 	if kind == "" {
 		kind = "module"
 	}
+	lang, err := NormalizeLanguage(lv.Language)
+	if err != nil {
+		return LibraryVersion{}, err
+	}
 	if lv.LibraryID == "" {
 		lv.LibraryID = lv.Name
 	}
@@ -150,6 +169,7 @@ func (s *Store) SaveDraft(ctx context.Context, lv LibraryVersion) (LibraryVersio
 					LibraryID:   lv.LibraryID,
 					Name:        lv.Name,
 					Kind:        kind,
+					Language:    lang,
 					Version:     lv.Version,
 					Code:        lv.Code,
 					TestCode:    lv.TestCode,
@@ -160,9 +180,9 @@ func (s *Store) SaveDraft(ctx context.Context, lv LibraryVersion) (LibraryVersio
 					CreatedBy:   lv.CreatedBy,
 				}
 				_, err := tx.ExecContext(ctx,
-					`INSERT INTO library_versions(id, library_id, name, kind, version, code, test_code, doc, published, sha256, created_at_ns, created_by)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-					stored.ID, stored.LibraryID, stored.Name, stored.Kind, stored.Version,
+					`INSERT INTO library_versions(id, library_id, name, kind, language, version, code, test_code, doc, published, sha256, created_at_ns, created_by)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+					stored.ID, stored.LibraryID, stored.Name, stored.Kind, stored.Language, stored.Version,
 					stored.Code, stored.TestCode, stored.Doc, stored.SHA256, stored.CreatedAtNs, stored.CreatedBy,
 				)
 				return err
@@ -179,6 +199,7 @@ func (s *Store) SaveDraft(ctx context.Context, lv LibraryVersion) (LibraryVersio
 				LibraryID:   lv.LibraryID,
 				Name:        lv.Name,
 				Kind:        kind,
+				Language:    lang,
 				Version:     lv.Version,
 				Code:        lv.Code,
 				TestCode:    lv.TestCode,
@@ -190,9 +211,9 @@ func (s *Store) SaveDraft(ctx context.Context, lv LibraryVersion) (LibraryVersio
 			}
 			_, err := tx.ExecContext(ctx,
 				`UPDATE library_versions
-				    SET kind = ?, code = ?, test_code = ?, doc = ?, sha256 = ?, created_at_ns = ?, created_by = ?
+				    SET kind = ?, language = ?, code = ?, test_code = ?, doc = ?, sha256 = ?, created_at_ns = ?, created_by = ?
 				  WHERE id = ?`,
-				stored.Kind, stored.Code, stored.TestCode, stored.Doc, stored.SHA256, stored.CreatedAtNs, stored.CreatedBy, existingID,
+				stored.Kind, stored.Language, stored.Code, stored.TestCode, stored.Doc, stored.SHA256, stored.CreatedAtNs, stored.CreatedBy, existingID,
 			)
 			return err
 		},
@@ -256,7 +277,7 @@ func (s *Store) Get(ctx context.Context, name, version string) (LibraryVersion, 
 	if p, ok := FindStdPack(name); ok {
 		return packToVersion(p), nil
 	}
-	query := `SELECT id, library_id, name, kind, version, code, test_code, doc, published, sha256, created_at_ns, created_by
+	query := `SELECT id, library_id, name, kind, language, version, code, test_code, doc, published, sha256, created_at_ns, created_by
 	            FROM library_versions WHERE name = ?`
 	args := []any{name}
 	if version != "" {
@@ -270,7 +291,7 @@ func (s *Store) Get(ctx context.Context, name, version string) (LibraryVersion, 
 		pub int
 	)
 	err := s.db.Reader().QueryRowContext(ctx, query, args...).Scan(
-		&out.ID, &out.LibraryID, &out.Name, &out.Kind, &out.Version,
+		&out.ID, &out.LibraryID, &out.Name, &out.Kind, &out.Language, &out.Version,
 		&out.Code, &out.TestCode, &out.Doc, &pub, &out.SHA256, &out.CreatedAtNs, &out.CreatedBy,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -278,6 +299,9 @@ func (s *Store) Get(ctx context.Context, name, version string) (LibraryVersion, 
 	}
 	if err != nil {
 		return LibraryVersion{}, errs.Wrap(errs.KindInternal, "lib.get_failed", "load library version", err)
+	}
+	if out.Language == "" {
+		out.Language = "lua"
 	}
 	out.Published = pub != 0
 	return out, nil
@@ -304,7 +328,7 @@ func (s *Store) List(ctx context.Context, prefix string, includeDrafts bool) ([]
 		}
 	}
 
-	query := `SELECT id, library_id, name, kind, version, code, test_code, doc, published, sha256, created_at_ns, created_by
+	query := `SELECT id, library_id, name, kind, language, version, code, test_code, doc, published, sha256, created_at_ns, created_by
 	            FROM library_versions WHERE 1=1`
 	var args []any
 	if prefix != "" {
@@ -328,10 +352,13 @@ func (s *Store) List(ctx context.Context, prefix string, includeDrafts bool) ([]
 			pub int
 		)
 		if err := rows.Scan(
-			&lv.ID, &lv.LibraryID, &lv.Name, &lv.Kind, &lv.Version,
+			&lv.ID, &lv.LibraryID, &lv.Name, &lv.Kind, &lv.Language, &lv.Version,
 			&lv.Code, &lv.TestCode, &lv.Doc, &pub, &lv.SHA256, &lv.CreatedAtNs, &lv.CreatedBy,
 		); err != nil {
 			return nil, err
+		}
+		if lv.Language == "" {
+			lv.Language = "lua"
 		}
 		lv.Published = pub != 0
 		out = append(out, lv)
@@ -451,10 +478,19 @@ func (s *Store) ExportDir(ctx context.Context, dir string) (int, error) {
 		if err := os.MkdirAll(filepath.Join(libDir, "modules"), 0o700); err != nil {
 			return exported, err
 		}
+		lang, lErr := NormalizeLanguage(lv.Language)
+		if lErr != nil {
+			lang = "lua"
+		}
+		ext := "lua"
+		if lang == "js" {
+			ext = "js"
+		}
 		manBytes, err := yaml.Marshal(Manifest{
 			Name:        lv.Name,
 			Version:     lv.Version,
 			Kind:        lv.Kind,
+			Language:    lang,
 			Description: lv.Doc,
 		})
 		if err != nil {
@@ -463,14 +499,14 @@ func (s *Store) ExportDir(ctx context.Context, dir string) (int, error) {
 		if err := os.WriteFile(filepath.Join(libDir, "library.yaml"), manBytes, 0o600); err != nil {
 			return exported, err
 		}
-		if err := os.WriteFile(filepath.Join(libDir, "modules", "init.lua"), []byte(lv.Code), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(libDir, "modules", "init."+ext), []byte(lv.Code), 0o600); err != nil {
 			return exported, err
 		}
 		if lv.TestCode != "" {
 			if err := os.MkdirAll(filepath.Join(libDir, "tests"), 0o700); err != nil {
 				return exported, err
 			}
-			if err := os.WriteFile(filepath.Join(libDir, "tests", "lib_test.lua"), []byte(lv.TestCode), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(libDir, "tests", "lib_test."+ext), []byte(lv.TestCode), 0o600); err != nil {
 				return exported, err
 			}
 		}
@@ -525,14 +561,24 @@ func (s *Store) ImportDir(ctx context.Context, dir, author string) (int, error) 
 		if err := yaml.Unmarshal(manRaw, &man); err != nil {
 			return imported, errs.Wrap(errs.KindValidation, "lib.invalid_manifest", "parse library.yaml", err)
 		}
-		codeRaw, err := readLimited(filepath.Join(name, "modules", "init.lua"))
-		if err != nil {
-			return imported, errs.Wrap(errs.KindValidation, "lib.missing_module", "read modules/init.lua", err)
+		lang, lErr := NormalizeLanguage(man.Language)
+		if lErr != nil {
+			return imported, lErr
 		}
-		testRaw, _ := readLimited(filepath.Join(name, "tests", "lib_test.lua"))
+		ext := "lua"
+		if lang == "js" {
+			ext = "js"
+		}
+		codePath := filepath.Join(name, "modules", "init."+ext)
+		codeRaw, err := readLimited(codePath)
+		if err != nil {
+			return imported, errs.Wrap(errs.KindValidation, "lib.missing_module", "read modules/init."+ext, err)
+		}
+		testRaw, _ := readLimited(filepath.Join(name, "tests", "lib_test."+ext))
 		if _, err := s.SaveDraft(ctx, LibraryVersion{
 			Name:      man.Name,
 			Kind:      man.Kind,
+			Language:  lang,
 			Version:   man.Version,
 			Code:      string(codeRaw),
 			TestCode:  string(testRaw),
@@ -552,6 +598,7 @@ func packToVersion(p StdPack) LibraryVersion {
 		LibraryID: p.Name,
 		Name:      p.Name,
 		Kind:      "module",
+		Language:  "lua",
 		Version:   p.Version,
 		Code:      p.Code,
 		TestCode:  p.TestCode,

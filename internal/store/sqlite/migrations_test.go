@@ -85,6 +85,13 @@ func TestControlPlaneMigrationsAndIdempotency(t *testing.T) {
 		}
 	}
 
+	// Verify 0015_library_language column exists on library_versions.
+	var langCol string
+	if err := st.Reader().QueryRowContext(ctx,
+		"SELECT name FROM pragma_table_info('library_versions') WHERE name='language'").Scan(&langCol); err != nil {
+		t.Fatalf("expected library_versions.language column: %v", err)
+	}
+
 	// Re-running migrations is idempotent (0 applied).
 	cpFS, err := ControlPlaneMigrationsFS()
 	if err != nil {
@@ -98,22 +105,22 @@ func TestControlPlaneMigrationsAndIdempotency(t *testing.T) {
 		t.Fatalf("replay applied = %d, want 0", applied)
 	}
 
-	// Applying v16 succeeds; attempting out-of-order v15 behind v16 is rejected by goose.
-	fs16, err := MigrationsFS([]Migration{
-		{Version: 16, Name: "sixteen", SQL: "CREATE TABLE t16(x INT);"},
+	// Applying v17 succeeds; attempting out-of-order v16 behind v17 is rejected by goose.
+	fs17, err := MigrationsFS([]Migration{
+		{Version: 17, Name: "seventeen", SQL: "CREATE TABLE t17(x INT);"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := MigrateFS(ctx, st.writerDB, fs16); err != nil || n != 1 {
-		t.Fatalf("apply v16 = (%d, %v), want (1, nil)", n, err)
+	if n, err := MigrateFS(ctx, st.writerDB, fs17); err != nil || n != 1 {
+		t.Fatalf("apply v17 = (%d, %v), want (1, nil)", n, err)
 	}
 
 	fsOutOfOrder := fstest.MapFS{
-		"0015_fifteen.sql": {Data: []byte("-- +goose Up\nCREATE TABLE t15(x INT);\n")},
+		"0016_sixteen.sql": {Data: []byte("-- +goose Up\nCREATE TABLE t16(x INT);\n")},
 	}
 	if _, err := MigrateFS(ctx, st.writerDB, fsOutOfOrder); !errs.HasKind(err, errs.KindConflict) {
-		t.Fatalf("expected conflict for out-of-order v15 behind v16, got %v", err)
+		t.Fatalf("expected conflict for out-of-order v16 behind v17, got %v", err)
 	}
 }
 

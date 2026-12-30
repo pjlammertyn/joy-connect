@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -797,7 +798,7 @@ func extractProxyIP(addr net.Addr) string {
 
 // CheckFilePermissions returns a warning message if keyPath is group/world readable on POSIX platforms.
 func CheckFilePermissions(keyPath string) string {
-	if keyPath == "" {
+	if runtime.GOOS == "windows" || keyPath == "" {
 		return ""
 	}
 	st, err := os.Stat(keyPath)

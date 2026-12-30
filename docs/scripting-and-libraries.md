@@ -26,7 +26,7 @@ Joy Connect executes scripts inside three selectable sandbox modes (see [archite
 
 ## 2. Script Types & Entry Points
 
-Each script is a Lua chunk defining a well-known entry point:
+Each script is a Lua 5.1 chunk or JavaScript module defining a well-known entry point. `spec.script_language` sets the flow default (`"lua"` or `"js"`, default `"lua"`), with optional per-step, per-hook, per-response-transformer, and per-script-connector overrides:
 
 | Script role | Entry point | Return value |
 | --- | --- | --- |
@@ -39,7 +39,7 @@ Each script is a Lua chunk defining a well-known entry point:
 | **Source ACK builder** | `function build_ack(msg, ctx, status, err)` | ACK string |
 | **Script connector** | `function poll(ctx)` / `function send(msg, ctx)` | See [connectors-and-datatypes.md](connectors-and-datatypes.md) §8 |
 
-Simple GUI rule lists (conditions and field mappings) compile to inspectable Lua ("convert to script").
+Simple GUI rule lists (conditions and field mappings) compile to inspectable Lua or JavaScript matching the selected step language ("convert to script").
 
 ---
 
@@ -213,7 +213,8 @@ Every native function ships LuaLS doc annotations (`---@param`, `---@return`, et
 
 ## 7. Custom Libraries (`internal/library`)
 
-- Named Lua modules (`require("lib.name")`) stored in `library_versions` with immutable **published** versions and mutable **draft** versions (409 on attempting to overwrite a published version).
+- Named Lua or JavaScript modules (`require("lib.name")`) stored in `library_versions` with a `language` column (`"lua"` or `"js"`, default `"lua"`, added in migration `0015_library_language.sql`), immutable **published** versions, and mutable **draft** versions (409 on attempting to overwrite a published version).
+- JavaScript libraries support CommonJS (`exports.*` / `module.exports`) or `return { ... }` exports; offline unit tests expose `assert` and `mocks`, and GitOps export/import uses `modules/init.lua` / `tests/lib_test.lua` for Lua and `modules/init.js` / `tests/lib_test.js` for JavaScript.
 - Loaded once per VM with allowed globals (no `msg`/`ctx`); must not hold per-message state.
 - **API endpoints:**
   - `GET/POST /api/v1/library-versions` (list `std.*` + custom; save draft)
@@ -222,7 +223,7 @@ Every native function ships LuaLS doc annotations (`---@param`, `---@return`, et
   - `GET /api/v1/library-versions/{name}/where-used`
   - `DELETE /api/v1/library-versions/{name}[/{version}]` (forbids `std.*`)
   - `POST /api/v1/debug/library-sessions` (Designer BFF only — live simulation & module debugger)
-- Deployed flows, dry-runs, and interactive debuggers resolve `require(...)` from embedded `std.*` packs and published `library_versions` (newest published wins).
+- Deployed flows, dry-runs, and interactive debuggers resolve `require(...)` from embedded `std.*` packs and published `library_versions` (newest published wins), automatically filtering attached libraries to match the script's language so Lua `std.*` packs remain isolated from JavaScript runtimes and vice versa.
 
 ---
 
@@ -230,8 +231,8 @@ Every native function ships LuaLS doc annotations (`---@param`, `---@return`, et
 
 Available exclusively through `joy-connect-designer` (blocked in Viewer BFF):
 
-- **Zero production overhead:** pooled production VMs never install a debug hook. Debugging spins up an isolated, non-pooled `gopher-lua` `LState` with dry-run mocks.
-- **Breakpoint targeting (`BreakpointTarget`):** `Scope` (`"flow" | "node" | "library"`), `NodeID`, `Role` (`filter`, `transformer`, `response_transformer`, `preprocess`, `postprocess`, `build_ack`, `source`, `dest`, or library name), 1-based `Line`, optional Lua `Condition`, and `Enabled`. Mutate live via `PUT /api/v1/debug/sessions/{sid}/breakpoints`.
+- **Zero production overhead:** pooled production VMs never install a debug hook. Debugging spins up an isolated, non-pooled `gopher-lua` `LState` or `goja` JavaScript runtime (in-process or WASM) with dry-run mocks.
+- **Breakpoint targeting (`BreakpointTarget`):** `Scope` (`"flow" | "node" | "library"`), `NodeID`, `Role` (`filter`, `transformer`, `response_transformer`, `preprocess`, `postprocess`, `build_ack`, `source`, `dest`, or library name), 1-based `Line`, optional `Condition` (in the target's language, Lua or JavaScript), and `Enabled`. Mutate live via `PUT /api/v1/debug/sessions/{sid}/breakpoints`.
 - **Stepping commands:** `continue`, `step_over`, `step_into` (steps into helpers and `require("lib.*")`), `step_out`, `stop`.
 - **Inspection & caps:** captures active target, traversed DAG path, call stack frames, locals + upvalues (max depth `6`, max `256` values), `ctx.flowMap`, `ctx.nodeMap`, `ctx.metadata`, logs, and `msg` snapshot.
 - **Watch evaluation** (`POST /api/v1/debug/sessions/{sid}/eval`) runs in a read-only proxy with a `100ms` timeout. Sessions auto-expire after `5m` idle and are capped at `4` concurrent debug sessions per engine (configurable).

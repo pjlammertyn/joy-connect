@@ -2,9 +2,11 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  JS_REFERENCE_SNIPPETS,
   LUA_REFERENCE_SNIPPETS,
   LUA_SNIPPET_CATEGORIES,
   filterLuaSnippets,
+  filterSnippets,
   variablesForContext,
 } from "./lua-reference-snippets.js";
 
@@ -49,5 +51,22 @@ describe("lua-reference-snippets", () => {
 
     const libVars = variablesForContext("library");
     expect(libVars).toEqual([]);
+  });
+
+  it("exposes JavaScript reference snippets and dot-syntax variables", () => {
+    expect(JS_REFERENCE_SNIPPETS.length).toBeGreaterThan(20);
+    const ids = new Set(JS_REFERENCE_SNIPPETS.map((s) => s.id));
+    expect(ids.size).toBe(JS_REFERENCE_SNIPPETS.length);
+
+    const jsMsg = filterSnippets("Message & HL7 v2", "msg.get", "js");
+    expect(jsMsg.some((s) => s.id === "js-msg-get")).toBe(true);
+    expect(filterSnippets("Database", "hl7_to_xml", "js")).toEqual([]);
+
+    const jsVars = variablesForContext("transformer", "js").map((v) => v.label);
+    expect(jsVars).toContain("msg.to_string()");
+    expect(jsVars).toContain("ctx.log");
+    const jsSrcVars = variablesForContext("script_source", "js").map((v) => v.insert);
+    expect(jsSrcVars.some((ins) => ins.includes('source: "js"'))).toBe(true);
+    expect(variablesForContext("library", "js")).toEqual([]);
   });
 });

@@ -9,6 +9,7 @@ import {
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { bracketMatching, defaultHighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { javascript } from "@codemirror/legacy-modes/mode/javascript";
 import { lua } from "@codemirror/legacy-modes/mode/lua";
 import { yaml } from "@codemirror/legacy-modes/mode/yaml";
 import { lintGutter, linter, setDiagnostics, type Diagnostic } from "@codemirror/lint";
@@ -110,15 +111,99 @@ export const JOY_CONNECT_COMPLETIONS: readonly Completion[] = [
   { label: "file.write", type: "function", info: "Write file relative to granted file profile" },
 ];
 
-function joyConnectCompletionSource(context: CompletionContext): CompletionResult | null {
-  const word = context.matchBefore(/[\w.:]+/);
-  if (!word || (word.from === word.to && !context.explicit)) {
-    return null;
-  }
-  return {
-    from: word.from,
-    options: [...JOY_CONNECT_COMPLETIONS],
+export const JOY_CONNECT_JS_COMPLETIONS: readonly Completion[] = [
+  { label: "msg.get", type: "method", info: 'Read segment/field/component by canonical path, e.g. msg.get("PID.5.1")' },
+  { label: "msg.set", type: "method", info: 'Set segment/field/component value, e.g. msg.set("PID.5.1", "SMITH")' },
+  { label: "msg.get_all", type: "method", info: "Read all repeated occurrences at path as an array" },
+  { label: "msg.delete", type: "method", info: "Delete field or segment at path" },
+  { label: "msg.exists", type: "method", info: "Check whether path exists and is non-empty" },
+  { label: "msg.count", type: "method", info: "Count repeated segments or fields at path" },
+  { label: "msg.each", type: "method", info: "Iterate segments matching prefix" },
+  { label: "msg.clone", type: "method", info: "Clone current message instance" },
+  { label: "msg.to_string", type: "method", info: "Serialize message to wire format" },
+  { label: "msg.add_segment", type: "method", info: 'Append a new segment, e.g. msg.add_segment("NTE")' },
+  { label: "msg.remove_segment", type: "method", info: "Remove segment by name/index" },
+  { label: "msg.ack", type: "method", info: 'Build HL7 v2 ACK document, e.g. msg.ack("AA", "Accepted")' },
+  { label: "msg.to_object", type: "method", info: "Convert JSON document to plain JavaScript object" },
+  { label: "msg.from_object", type: "method", info: "Replace JSON document content from plain JavaScript object" },
+  { label: "ctx.message_id", type: "property", info: "Current message identifier" },
+  { label: "ctx.flow_id", type: "property", info: "Current flow identifier" },
+  { label: "ctx.flow_name", type: "property", info: "Current flow display name" },
+  { label: "ctx.connector_name", type: "property", info: "Current connector/node identifier" },
+  { label: "ctx.source_map.get", type: "method", info: "Read immutable source map entry" },
+  { label: "ctx.flow_map.get", type: "method", info: "Read flow-scoped map entry" },
+  { label: "ctx.flow_map.set", type: "method", info: "Write flow-scoped map entry" },
+  { label: "ctx.connector_map.get", type: "method", info: "Read connector-scoped map entry" },
+  { label: "ctx.connector_map.set", type: "method", info: "Write connector-scoped map entry" },
+  { label: "ctx.global_flow_map.get", type: "method", info: "Read shared in-memory flow map entry" },
+  { label: "ctx.global_flow_map.set", type: "method", info: "Write shared in-memory flow map entry" },
+  { label: "ctx.metadata.set", type: "method", info: "Set declared indexed metadata column value" },
+  { label: "ctx.log.debug", type: "method", info: "Emit structured debug log message" },
+  { label: "ctx.log.info", type: "method", info: "Emit structured info log message" },
+  { label: "ctx.log.warn", type: "method", info: "Emit structured warning log message" },
+  { label: "ctx.log.error", type: "method", info: "Emit structured error log message" },
+  { label: "ctx.cursor", type: "property", info: "Persistent script-source checkpoint cursor object" },
+  { label: "ctx.emit", type: "method", info: "Emit a message from script-source poll(ctx)" },
+  { label: "ctx.commit", type: "method", info: "Persist checkpoint cursor object from script-source poll(ctx)" },
+  { label: "ctx.set_interval_ms", type: "method", info: "Override next script-source poll interval in ms (10..3600000)" },
+  { label: "lookup.get", type: "function", info: "Query read-only lookup table row" },
+  { label: "lookup.has", type: "function", info: "Check whether lookup table contains key" },
+  { label: "json.decode", type: "function", info: "Decode JSON string to JS value" },
+  { label: "json.encode", type: "function", info: "Encode JS value to JSON string" },
+  { label: "xml.parse", type: "function", info: "Parse XML document" },
+  { label: "xml.serialize", type: "function", info: "Serialize XML document" },
+  { label: "xml.xpath", type: "function", info: "Evaluate XPath expression on parsed XML" },
+  { label: "hl7.parse", type: "function", info: "Parse raw HL7 v2 string into a document" },
+  { label: "hl7.new", type: "function", info: "Create a new empty HL7 v2 document" },
+  { label: "hl7.ack", type: "function", info: 'Build HL7 v2 ACK/NACK document: hl7.ack(doc, "AA"|"AE"|"AR", text)' },
+  { label: "hl7.now", type: "function", info: "Current UTC timestamp as HL7 TS object" },
+  { label: "hl7.format", type: "function", info: "Format datetime or unix timestamp as HL7 TS string" },
+  { label: "hl7.datetime", type: "function", info: "Format/parse HL7 TS timestamp" },
+  { label: "convert.hl7_to_xml", type: "function", info: "Convert HL7 v2 message into XML" },
+  { label: "convert.xml_to_hl7", type: "function", info: "Convert XML document into HL7 v2" },
+  { label: "convert.hl7_to_json", type: "function", info: "Convert HL7 v2 message into JSON" },
+  { label: "convert.xml_to_json", type: "function", info: "Convert XML document into JSON" },
+  { label: "convert.json_to_xml", type: "function", info: "Convert JSON document into XML" },
+  { label: "regexp.match", type: "function", info: "Match RE2 regular expression and return capture object" },
+  { label: "regexp.find_all", type: "function", info: "Find all RE2 regular expression matches" },
+  { label: "regexp.gsub", type: "function", info: "Replace RE2 regular expression matches" },
+  { label: "regexp.test", type: "function", info: "Test whether RE2 regular expression matches" },
+  { label: "time.now", type: "function", info: "Current UTC timestamp from deterministic clock" },
+  { label: "time.parse", type: "function", info: "Parse timestamp string with layout" },
+  { label: "time.zone", type: "function", info: "Load IANA timezone location" },
+  { label: "utf8.len", type: "function", info: "UTF-8 rune length" },
+  { label: "utf8.upper", type: "function", info: "Unicode uppercase transform" },
+  { label: "utf8.lower", type: "function", info: "Unicode lowercase transform" },
+  { label: "base64.encode", type: "function", info: "Base64 encode string" },
+  { label: "base64.decode", type: "function", info: "Base64 decode string" },
+  { label: "hex.encode", type: "function", info: "Hex encode string" },
+  { label: "hex.decode", type: "function", info: "Hex decode string" },
+  { label: "hash.sha256", type: "function", info: "Compute SHA-256 hex digest" },
+  { label: "hash.hmac_sha256", type: "function", info: "Compute HMAC-SHA256 hex digest" },
+  { label: "uuid.v4", type: "function", info: "Generate random UUID v4" },
+  { label: "uuid.v7", type: "function", info: "Generate time-ordered UUID v7" },
+  { label: "template.render", type: "function", info: "Render ${key|default} template with object" },
+  { label: "require", type: "function", info: "Import published JavaScript library module" },
+];
+
+function makeCompletionSource(lang: "lua" | "js") {
+  const options = lang === "js" ? JOY_CONNECT_JS_COMPLETIONS : JOY_CONNECT_COMPLETIONS;
+  return (context: CompletionContext): CompletionResult | null => {
+    const word = context.matchBefore(/[\w.:]+/);
+    if (!word || (word.from === word.to && !context.explicit)) {
+      return null;
+    }
+    return {
+      from: word.from,
+      options: [...options],
+    };
   };
+}
+
+function modeForLanguage(lang: "lua" | "js" | "yaml") {
+  if (lang === "yaml") return yaml;
+  if (lang === "js") return javascript;
+  return lua;
 }
 
 class BreakpointMarker extends GutterMarker {
@@ -287,7 +372,7 @@ export interface LuaEditorOptions {
   parent: HTMLElement;
   root?: ShadowRoot | Document;
   value: string;
-  language?: "lua" | "yaml";
+  language?: "lua" | "js" | "yaml";
   readonly?: boolean;
   ariaLabel?: string;
   breakpoints?: readonly number[];
@@ -299,6 +384,7 @@ export interface LuaEditorOptions {
 
 export interface LuaEditorHandle {
   updateDoc(value: string): void;
+  setLanguage(language: "lua" | "js" | "yaml"): void;
   setReadOnly(readonly: boolean): void;
   setBreakpoints(lines: readonly number[]): void;
   setActiveLine(line: number | null): void;
@@ -330,8 +416,11 @@ function mapFindingsToDiagnostics(state: EditorState, findings: readonly LintScr
 }
 
 export function mountLuaEditor(options: LuaEditorOptions): LuaEditorHandle {
-  const isYaml = options.language === "yaml";
+  const initialLang: "lua" | "js" | "yaml" = options.language ?? "lua";
+  const isYaml = initialLang === "yaml";
   const readOnlyCompartment = new Compartment();
+  const languageCompartment = new Compartment();
+  const completionCompartment = new Compartment();
   let syncingExternal = false;
 
   const extensions = [
@@ -372,19 +461,23 @@ export function mountLuaEditor(options: LuaEditorOptions): LuaEditorHandle {
     highlightActiveLineGutter(),
     highlightActiveLine(),
     bracketMatching(),
-    StreamLanguage.define(isYaml ? yaml : lua),
+    languageCompartment.of(StreamLanguage.define(modeForLanguage(initialLang))),
     syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
     ...(isYaml
       ? []
       : [
           history(),
-          autocompletion({ override: [joyConnectCompletionSource] }),
+          completionCompartment.of(
+            autocompletion({ override: [makeCompletionSource(initialLang === "js" ? "js" : "lua")] }),
+          ),
           linter(null),
           lintGutter(),
           keymap.of([...defaultKeymap, ...historyKeymap, ...completionKeymap]),
         ]),
     EditorView.contentAttributes.of({
-      "aria-label": options.ariaLabel ?? (isYaml ? "YAML configuration" : "Lua script editor"),
+      "aria-label":
+        options.ariaLabel ??
+        (isYaml ? "YAML configuration" : initialLang === "js" ? "JavaScript script editor" : "Lua script editor"),
     }),
     ...(isYaml
       ? []
@@ -477,6 +570,17 @@ export function mountLuaEditor(options: LuaEditorOptions): LuaEditorHandle {
       } finally {
         syncingExternal = false;
       }
+    },
+    setLanguage(language: "lua" | "js" | "yaml") {
+      const effects = [languageCompartment.reconfigure(StreamLanguage.define(modeForLanguage(language)))];
+      if (!isYaml && language !== "yaml") {
+        effects.push(
+          completionCompartment.reconfigure(
+            autocompletion({ override: [makeCompletionSource(language === "js" ? "js" : "lua")] }),
+          ),
+        );
+      }
+      view.dispatch({ effects });
     },
     setReadOnly(readonly: boolean) {
       view.dispatch({

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+export type ScriptEditorLanguage = "lua" | "js";
+
 export type LuaScriptContext =
   | "filter"
   | "transformer"
@@ -690,10 +692,379 @@ export const LUA_AVAILABLE_VARIABLES: readonly LuaVariableRef[] = [
   },
 ];
 
-export function filterLuaSnippets(category: string, query: string): readonly LuaSnippet[] {
+export const JS_REFERENCE_SNIPPETS: readonly LuaSnippet[] = [
+  // Message & HL7 v2
+  {
+    id: "js-msg-get",
+    title: "Read Field (msg.get)",
+    category: "Message & HL7 v2",
+    description: "Read a field or component value by canonical path.",
+    code: 'const val = msg.get("PID.5.1") || "";\n',
+  },
+  {
+    id: "js-msg-set",
+    title: "Set Field (msg.set)",
+    category: "Message & HL7 v2",
+    description: "Set a field or component value on the parsed message.",
+    code: 'msg.set("PID.5.1", "DOE");\n',
+  },
+  {
+    id: "js-msg-exists",
+    title: "Check Field Exists",
+    category: "Message & HL7 v2",
+    description: "Check whether a path exists and is non-empty.",
+    code: 'if (msg.exists("PID.3.1")) {\n  const mrn = msg.get("PID.3.1");\n}\n',
+  },
+  {
+    id: "js-msg-get-all",
+    title: "Read Repeating Fields",
+    category: "Message & HL7 v2",
+    description: "Read all repeated occurrences at a path as an array.",
+    code: 'const items = msg.get_all("OBX.5");\nitems.forEach((v, i) => ctx.log.info(`OBX[${i + 1}]=${v}`));\n',
+  },
+  {
+    id: "js-msg-each",
+    title: "Iterate Segments (msg.each)",
+    category: "Message & HL7 v2",
+    description: "Iterate over repeating segments matching a prefix.",
+    code: 'msg.each("OBX", (seg) => {\n  ctx.log.info(seg.path(), seg.get("5") || "");\n});\n',
+  },
+  {
+    id: "js-msg-add-seg",
+    title: "Add HL7 Segment",
+    category: "Message & HL7 v2",
+    description: "Append a new HL7 v2 segment to the message.",
+    code: 'msg.add_segment("NTE|1||Added by Joy Connect");\n',
+  },
+  {
+    id: "js-msg-to-string",
+    title: "Serialize Message to String",
+    category: "Message & HL7 v2",
+    description: "Serialize the parsed document to its wire-format string.",
+    code: "const rawOut = msg.to_string();\n",
+  },
+  {
+    id: "js-hl7-ack",
+    title: "Build HL7 v2 ACK (AA)",
+    category: "Message & HL7 v2",
+    description: "Generate a positive HL7 v2 application accept ACK.",
+    code: 'const ack = hl7.ack(msg, "AA", "Accepted");\nconst ackStr = ack.to_string();\n',
+  },
+  {
+    id: "js-hl7-parse",
+    title: "Parse HL7 v2 String",
+    category: "Message & HL7 v2",
+    description: "Parse a raw HL7 v2 string into a document object.",
+    code: "const doc = hl7.parse(rawHl7);\n",
+  },
+  // Conversions
+  {
+    id: "js-conv-hl7-xml",
+    title: "Convert HL7 v2 to XML",
+    category: "Conversions",
+    description: "Convert an HL7 v2 document into an XML document.",
+    code: "const xmlDoc = convert.hl7_to_xml(msg);\n",
+  },
+  {
+    id: "js-conv-hl7-json",
+    title: "Convert HL7 v2 to JSON",
+    category: "Conversions",
+    description: "Convert an HL7 v2 document into a JSON document.",
+    code: "const jsonDoc = convert.hl7_to_json(msg);\n",
+  },
+  {
+    id: "js-json-decode",
+    title: "Decode JSON String",
+    category: "Conversions",
+    description: "Decode a JSON string into a JavaScript value.",
+    code: "const obj = json.decode(rawJson);\n",
+  },
+  {
+    id: "js-json-encode",
+    title: "Encode Object to JSON",
+    category: "Conversions",
+    description: "Encode a JavaScript object into a JSON string.",
+    code: "const out = json.encode({ id: ctx.message_id, ok: true });\n",
+  },
+  {
+    id: "js-xml-xpath",
+    title: "Parse XML & Query XPath",
+    category: "Conversions",
+    description: "Parse XML text and evaluate an XPath expression.",
+    code: 'const doc = xml.parse(rawXml);\nconst matches = xml.xpath(doc, "//Patient/Name");\n',
+  },
+  // Logging & Alerts
+  {
+    id: "js-log-info",
+    title: "Log an Info Statement",
+    category: "Logging & Alerts",
+    description: "Emit a structured info log entry.",
+    code: 'ctx.log.info("Processed message " + ctx.message_id);\n',
+  },
+  {
+    id: "js-log-warn",
+    title: "Log a Warning Statement",
+    category: "Logging & Alerts",
+    description: "Emit a structured warning log entry.",
+    code: 'ctx.log.warn("Unexpected value encountered");\n',
+  },
+  {
+    id: "js-log-error",
+    title: "Log an Error Statement",
+    category: "Logging & Alerts",
+    description: "Emit a structured error log entry.",
+    code: 'ctx.log.error("Processing failed: " + err);\n',
+  },
+  // Maps, State & Lookups
+  {
+    id: "js-map-flow",
+    title: "Flow Map Get / Set",
+    category: "Maps, State & Lookups",
+    description: "Read and write per-message flow map variables.",
+    code: 'const val = ctx.flow_map.get("key", "");\nctx.flow_map.set("key", val);\n',
+  },
+  {
+    id: "js-map-source",
+    title: "Read Source Map",
+    category: "Maps, State & Lookups",
+    description: "Read an immutable entry from the inbound source map.",
+    code: 'const src = ctx.source_map.get("remote_addr", "");\n',
+  },
+  {
+    id: "js-map-connector",
+    title: "Connector Map Get / Set",
+    category: "Maps, State & Lookups",
+    description: "Read and write connector-scoped map variables.",
+    code: 'const val = ctx.connector_map.get("key", "");\nctx.connector_map.set("key", val);\n',
+  },
+  {
+    id: "js-map-global-flow",
+    title: "Global Flow Map Get / Set",
+    category: "Maps, State & Lookups",
+    description: "Share in-memory state across messages in this flow.",
+    code: 'const count = ctx.global_flow_map.get("count", 0);\nctx.global_flow_map.set("count", count + 1);\n',
+  },
+  {
+    id: "js-metadata-set",
+    title: "Set Metadata Column",
+    category: "Maps, State & Lookups",
+    description: "Populate a declared indexed metadata column for search.",
+    code: 'ctx.metadata.set("patient_id", msg.get("PID.3.1") || "");\n',
+  },
+  {
+    id: "js-lookup-get",
+    title: "Lookup Table Value",
+    category: "Maps, State & Lookups",
+    description: "Query a read-only code mapping lookup table.",
+    code: 'const mapped = lookup.get("codes", key, "UNKNOWN");\n',
+  },
+  // Date/Time, Text & Crypto
+  {
+    id: "js-time-now",
+    title: "Current UTC ISO Time",
+    category: "Date/Time, Text & Crypto",
+    description: "Get the current UTC timestamp formatted as ISO 8601.",
+    code: 'const ts = time.now().format("%Y-%m-%dT%H:%M:%SZ");\n',
+  },
+  {
+    id: "js-uuid-v4",
+    title: "Generate UUID v4",
+    category: "Date/Time, Text & Crypto",
+    description: "Generate a random RFC 4122 UUID v4.",
+    code: "const id = uuid.v4();\n",
+  },
+  {
+    id: "js-regexp-test",
+    title: "RegExp Test (RE2)",
+    category: "Date/Time, Text & Crypto",
+    description: "Test a safe linear-time RE2 regular expression.",
+    code: 'if (regexp.test("^(A01|A04)$", val)) {\n  return true;\n}\n',
+  },
+  {
+    id: "js-regexp-gsub",
+    title: "RegExp Replace (RE2)",
+    category: "Date/Time, Text & Crypto",
+    description: "Replace matches of an RE2 regular expression.",
+    code: 'const cleaned = regexp.gsub("\\\\s+", val, " ");\n',
+  },
+  {
+    id: "js-base64-codec",
+    title: "Base64 Encode / Decode",
+    category: "Date/Time, Text & Crypto",
+    description: "Encode or decode Base64 strings.",
+    code: "const encoded = base64.encode(val);\nconst decoded = base64.decode(encoded);\n",
+  },
+  {
+    id: "js-hash-sha256",
+    title: "SHA-256 Digest",
+    category: "Date/Time, Text & Crypto",
+    description: "Compute a lowercase hex SHA-256 digest.",
+    code: "const digest = hash.sha256(val);\n",
+  },
+  {
+    id: "js-template-render",
+    title: "Render String Template",
+    category: "Date/Time, Text & Crypto",
+    description: "Substitute ${key|default} placeholders using an object.",
+    code: 'const s = template.render("Hello ${name|world}", { name: "Alice" });\n',
+  },
+  {
+    id: "js-source-emit-interval",
+    title: "Emit Message & Set Poll Interval",
+    category: "Date/Time, Text & Crypto",
+    description: "Emit an inbound message and dynamically adjust script-source polling delay.",
+    code: 'ctx.emit(payload, { source: "js" });\nctx.set_interval_ms(1000);\n',
+    contexts: ["script_source"],
+  },
+];
+
+export const JS_AVAILABLE_VARIABLES: readonly LuaVariableRef[] = [
+  { id: "js-msg", label: "msg", insert: "msg", description: "Parsed message document object", contexts: MSG_CONTEXTS },
+  {
+    id: "js-msg-to-string",
+    label: "msg.to_string()",
+    insert: "msg.to_string()",
+    description: "Serialized message string",
+    contexts: [...MSG_CONTEXTS, "response_transformer"],
+  },
+  {
+    id: "js-resp-status",
+    label: "resp.status",
+    insert: "resp.status",
+    description: "Response status code/text",
+    contexts: ["response_transformer"],
+  },
+  {
+    id: "js-resp-text",
+    label: "resp.text",
+    insert: "resp.text",
+    description: "Raw response body text",
+    contexts: ["response_transformer"],
+  },
+  {
+    id: "js-raw",
+    label: "raw",
+    insert: "raw",
+    description: "Raw inbound payload string before parsing",
+    contexts: ["preprocess"],
+  },
+  {
+    id: "js-ctx-message-id",
+    label: "ctx.message_id",
+    insert: "ctx.message_id",
+    description: "Unique message identifier",
+    contexts: ["filter", "transformer", "response_transformer", "preprocess", "postprocess", "script_dest", "any"],
+  },
+  {
+    id: "js-ctx-flow-id",
+    label: "ctx.flow_id",
+    insert: "ctx.flow_id",
+    description: "Current flow identifier",
+    contexts: ALL_CTX_CONTEXTS,
+  },
+  {
+    id: "js-ctx-flow-name",
+    label: "ctx.flow_name",
+    insert: "ctx.flow_name",
+    description: "Current flow display name",
+    contexts: ALL_CTX_CONTEXTS,
+  },
+  {
+    id: "js-ctx-connector-name",
+    label: "ctx.connector_name",
+    insert: "ctx.connector_name",
+    description: "Current connector/node identifier",
+    contexts: ALL_CTX_CONTEXTS,
+  },
+  {
+    id: "js-ctx-source-map",
+    label: "ctx.source_map",
+    insert: 'ctx.source_map.get("key", "")',
+    description: "Read-only inbound transport metadata map",
+    contexts: [
+      "filter",
+      "transformer",
+      "response_transformer",
+      "preprocess",
+      "postprocess",
+      "script_dest",
+      "any",
+    ],
+  },
+  {
+    id: "js-ctx-flow-map",
+    label: "ctx.flow_map",
+    insert: 'ctx.flow_map.get("key", "")',
+    description: "Per-message flow-scoped map",
+    contexts: ["filter", "transformer", "response_transformer", "postprocess", "script_dest", "any"],
+  },
+  {
+    id: "js-ctx-connector-map",
+    label: "ctx.connector_map",
+    insert: 'ctx.connector_map.get("key", "")',
+    description: "Connector-scoped map",
+    contexts: ["filter", "transformer", "response_transformer", "script_dest", "any"],
+  },
+  {
+    id: "js-ctx-global-flow-map",
+    label: "ctx.global_flow_map",
+    insert: 'ctx.global_flow_map.get("key", "")',
+    description: "Shared in-memory map scoped to this flow",
+    contexts: ALL_CTX_CONTEXTS,
+  },
+  {
+    id: "js-ctx-metadata",
+    label: "ctx.metadata",
+    insert: 'ctx.metadata.set("col", val)',
+    description: "Declared indexed metadata columns",
+    contexts: ["filter", "transformer", "response_transformer", "any"],
+  },
+  {
+    id: "js-ctx-log",
+    label: "ctx.log",
+    insert: 'ctx.log.info("")',
+    description: "Structured logger (debug, info, warn, error)",
+    contexts: ALL_CTX_CONTEXTS,
+  },
+  {
+    id: "js-ctx-cursor",
+    label: "ctx.cursor",
+    insert: "ctx.cursor",
+    description: "Persistent checkpoint cursor object",
+    contexts: ["script_source"],
+  },
+  {
+    id: "js-ctx-emit",
+    label: "ctx.emit()",
+    insert: 'ctx.emit(payload, { source: "js" })',
+    description: "Emit a message from poll(ctx)",
+    contexts: ["script_source"],
+  },
+  {
+    id: "js-ctx-commit",
+    label: "ctx.commit()",
+    insert: "ctx.commit(ctx.cursor)",
+    description: "Persist checkpoint cursor object",
+    contexts: ["script_source"],
+  },
+  {
+    id: "js-ctx-set-interval",
+    label: "ctx.set_interval_ms()",
+    insert: "ctx.set_interval_ms(1000)",
+    description: "Override next poll delay in ms (10..3600000)",
+    contexts: ["script_source"],
+  },
+];
+
+export function filterSnippets(
+  category: string,
+  query: string,
+  language: ScriptEditorLanguage = "lua",
+): readonly LuaSnippet[] {
+  const source = language === "js" ? JS_REFERENCE_SNIPPETS : LUA_REFERENCE_SNIPPETS;
   const cat = category.trim();
   const q = query.trim().toLowerCase();
-  return LUA_REFERENCE_SNIPPETS.filter((s) => {
+  return source.filter((s) => {
     if (cat && cat !== "All" && s.category !== cat) return false;
     if (!q) return true;
     return (
@@ -705,10 +1076,18 @@ export function filterLuaSnippets(category: string, query: string): readonly Lua
   });
 }
 
-export function variablesForContext(ctx: LuaScriptContext | string): readonly LuaVariableRef[] {
+export function filterLuaSnippets(category: string, query: string): readonly LuaSnippet[] {
+  return filterSnippets(category, query, "lua");
+}
+
+export function variablesForContext(
+  ctx: LuaScriptContext | string,
+  language: ScriptEditorLanguage = "lua",
+): readonly LuaVariableRef[] {
+  const source = language === "js" ? JS_AVAILABLE_VARIABLES : LUA_AVAILABLE_VARIABLES;
   const normalized = (ctx || "any").trim() as LuaScriptContext;
   if (normalized === "any") {
-    return LUA_AVAILABLE_VARIABLES.filter((v) => v.contexts.includes("any"));
+    return source.filter((v) => v.contexts.includes("any"));
   }
-  return LUA_AVAILABLE_VARIABLES.filter((v) => v.contexts.includes(normalized));
+  return source.filter((v) => v.contexts.includes(normalized));
 }

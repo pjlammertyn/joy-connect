@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -120,11 +121,13 @@ func TestValidationAndHelperBranches(t *testing.T) {
 	if w := CheckFilePermissions(kf); w != "" {
 		t.Fatalf("0600 key warning = %q", w)
 	}
-	if err := os.Chmod(kf, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if w := CheckFilePermissions(kf); !strings.Contains(w, "overly permissive") {
-		t.Fatalf("0644 key warning = %q", w)
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(kf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if w := CheckFilePermissions(kf); !strings.Contains(w, "overly permissive") {
+			t.Fatalf("0644 key warning = %q", w)
+		}
 	}
 }
 

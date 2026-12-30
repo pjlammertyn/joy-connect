@@ -21,13 +21,15 @@ import {
 } from "./diff-helper.js";
 import {
   buildSimulateHarness,
-  extractLuaExportedFunctions,
+  extractExportedFunctions,
   groupLibraries,
+  normalizeLibraryLanguage,
   starterLibraryCode,
   starterLibraryTests,
   suggestNextVersion,
   validateLibraryName,
   type LibraryGroup,
+  type LibraryLanguage,
 } from "./library-helper.js";
 
 type EditorTab = "code" | "tests" | "simulate" | "versions";
@@ -74,6 +76,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
     draftCode: { state: true },
     draftTests: { state: true },
     draftDoc: { state: true },
+    draftLanguage: { state: true },
     savedSnapshot: { state: true },
     activeTab: { state: true },
     busy: { state: true },
@@ -83,6 +86,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
     newLibOpen: { state: true },
     newLibName: { state: true },
     newLibVersion: { state: true },
+    newLibLanguage: { state: true },
     newLibDoc: { state: true },
     newLibError: { state: true },
     // New Version dialog
@@ -118,6 +122,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
   declare draftCode: string;
   declare draftTests: string;
   declare draftDoc: string;
+  declare draftLanguage: LibraryLanguage;
   declare savedSnapshot: string;
   declare activeTab: EditorTab;
   declare busy: boolean;
@@ -127,6 +132,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
   declare newLibOpen: boolean;
   declare newLibName: string;
   declare newLibVersion: string;
+  declare newLibLanguage: LibraryLanguage;
   declare newLibDoc: string;
   declare newLibError: string;
 
@@ -841,6 +847,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
     this.draftCode = "";
     this.draftTests = "";
     this.draftDoc = "";
+    this.draftLanguage = "lua";
     this.savedSnapshot = "";
     this.activeTab = "code";
     this.busy = false;
@@ -850,6 +857,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
     this.newLibOpen = false;
     this.newLibName = "";
     this.newLibVersion = "1.0.0";
+    this.newLibLanguage = "lua";
     this.newLibDoc = "";
     this.newLibError = "";
 
@@ -932,7 +940,12 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
   }
 
   private snapshotDraft(): string {
-    return JSON.stringify({ code: this.draftCode, tests: this.draftTests, doc: this.draftDoc });
+    return JSON.stringify({
+      code: this.draftCode,
+      tests: this.draftTests,
+      doc: this.draftDoc,
+      language: this.draftLanguage,
+    });
   }
 
   private toast(msg: string, tone: "info" | "ok" | "warn" | "err" = "info") {
@@ -1020,13 +1033,14 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
     this.draftCode = rec.code ?? "";
     this.draftTests = rec.test_code ?? "";
     this.draftDoc = rec.doc ?? "";
+    this.draftLanguage = normalizeLibraryLanguage(rec.language);
     this.savedSnapshot = this.snapshotDraft();
     this.testResult = null;
     if (resetDebugHarness) {
-      const fns = extractLuaExportedFunctions(this.draftCode);
+      const fns = extractExportedFunctions(this.draftCode, this.draftLanguage);
       const first = fns[0];
       this.selectedFnName = first?.name ?? "";
-      this.harnessCode = buildSimulateHarness(rec.name, first);
+      this.harnessCode = buildSimulateHarness(rec.name, first, this.draftLanguage);
     }
   }
 
@@ -1059,6 +1073,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
   private openNewLibraryDialog() {
     this.newLibName = "";
     this.newLibVersion = "1.0.0";
+    this.newLibLanguage = "lua";
     this.newLibDoc = "";
     this.newLibError = "";
     this.newLibOpen = true;
@@ -1082,9 +1097,10 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
       await this.services.api.saveLibraryVersion({
         name,
         version,
+        language: this.newLibLanguage,
         doc: this.newLibDoc.trim(),
-        code: starterLibraryCode(name),
-        test_code: starterLibraryTests(name),
+        code: starterLibraryCode(name, this.newLibLanguage),
+        test_code: starterLibraryTests(name, this.newLibLanguage),
       });
       this.newLibOpen = false;
       this.activeTab = "code";
@@ -1124,6 +1140,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
       await this.services.api.saveLibraryVersion({
         name: g.name,
         version,
+        language: this.draftLanguage,
         doc: this.newVerDoc.trim(),
         code: this.draftCode,
         test_code: this.draftTests,
@@ -1147,6 +1164,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
       await this.services.api.saveLibraryVersion({
         name: rec.name,
         version: rec.version,
+        language: this.draftLanguage,
         doc: this.draftDoc,
         code: this.draftCode,
         test_code: this.draftTests,
@@ -1251,6 +1269,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
         this.draftCode = ver.code ?? "";
         this.draftTests = ver.test_code ?? "";
         this.draftDoc = ver.doc ?? this.draftDoc;
+        this.draftLanguage = normalizeLibraryLanguage(ver.language);
         this.toast(`Loaded v${ver.version} into draft (unsaved)`, "info");
       },
     };
@@ -1316,6 +1335,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
       const view = await this.services.api.startLibraryDebugSession({
         name: rec.name,
         version: rec.version,
+        language: this.draftLanguage,
         code: this.draftCode,
         harness_code: this.harnessCode,
         breakpoints: this.buildBreakpointTargets(),
@@ -1543,6 +1563,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
             <span class="lib-item-name" title=${g.name}>${g.name}</span>
             <span class="lib-item-meta">
               <span>v${g.latest.version}</span>
+              <jc-badge tone="info">${normalizeLibraryLanguage(g.latest.language) === "js" ? "JS" : "Lua"}</jc-badge>
               ${g.readOnly
                 ? html`<jc-badge tone="info">std</jc-badge>`
                 : g.hasDraft
@@ -1627,7 +1648,9 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
   }
 
   private renderSimulateTab(rec: LibraryVersionRecord) {
-    const fns = extractLuaExportedFunctions(this.draftCode);
+    const lang = this.draftLanguage;
+    const langLabel = lang === "js" ? "JavaScript" : "Lua";
+    const fns = extractExportedFunctions(this.draftCode, lang);
     const sess = this.debugSession;
     const isActive = Boolean(sess && (sess.state === "running" || sess.state === "paused"));
     const isPaused = sess?.state === "paused";
@@ -1663,7 +1686,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
                 const name = (e.target as HTMLSelectElement).value;
                 this.selectedFnName = name;
                 const found = fns.find((f) => f.name === name);
-                this.harnessCode = buildSimulateHarness(rec.name, found);
+                this.harnessCode = buildSimulateHarness(rec.name, found, lang);
               }}
             >
               ${fns.length === 0
@@ -1752,8 +1775,8 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
             <div class="sim-editor-box">
               <jc-code-editor
                 fill
-                label="Call Harness (Lua — click gutter for breakpoints)"
-                language="lua"
+                label=${`Call Harness (${langLabel} — click gutter for breakpoints)`}
+                .language=${lang}
                 script-context="library"
                 .value=${this.harnessCode}
                 .breakpoints=${this.harnessBreakpoints}
@@ -1771,7 +1794,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
               <jc-code-editor
                 fill
                 label=${`Module: ${rec.name}@${rec.version} (click gutter for breakpoints)`}
-                language="lua"
+                .language=${lang}
                 script-context="library"
                 ?readonly=${!this.isEditable}
                 .value=${this.draftCode}
@@ -1858,7 +1881,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
                     <form class="watch-form" @submit=${(e: Event) => void this.evalWatch(e)}>
                       <jc-input
                         compact
-                        placeholder="e.g. sum or tostring(x)"
+                        placeholder=${lang === "js" ? "e.g. sum" : "e.g. sum or tostring(x)"}
                         .value=${this.watchExpr}
                         @jc-input=${(e: CustomEvent<{ value: string }>) => {
                           this.watchExpr = e.detail.value;
@@ -1947,11 +1970,14 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
               >
                 <div class="ver-card-top">
                   <strong class="mono">v${v.version}</strong>
-                  ${v.read_only
-                    ? html`<jc-badge tone="info">std</jc-badge>`
-                    : v.published
-                      ? html`<jc-badge tone="ok">Published</jc-badge>`
-                      : html`<jc-badge tone="warn">Draft</jc-badge>`}
+                  <div class="row">
+                    <jc-badge tone="info">${normalizeLibraryLanguage(v.language) === "js" ? "JS" : "Lua"}</jc-badge>
+                    ${v.read_only
+                      ? html`<jc-badge tone="info">std</jc-badge>`
+                      : v.published
+                        ? html`<jc-badge tone="ok">Published</jc-badge>`
+                        : html`<jc-badge tone="warn">Draft</jc-badge>`}
+                  </div>
                 </div>
                 <div class="muted">
                   ${formatTs(v.created_at_ns)}${v.created_by ? ` · ${v.created_by}` : ""}
@@ -2019,7 +2045,7 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
           <div class="workspace-empty">
             <strong>Select a library or create a new one</strong>
             <span class="muted">
-              Custom Lua libraries can be imported from any flow via <code>require("namespace.name")</code> once published.
+              Custom Lua or JavaScript libraries can be imported from any flow via <code>require("namespace.name")</code> once published.
             </span>
             <jc-button variant="primary" @click=${() => this.openNewLibraryDialog()}>
               <jc-icon class="btn-icon" name="plus" .size=${14}></jc-icon>New Library
@@ -2054,6 +2080,21 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
                 (v) => html`<option value=${v.version}>v${v.version}${v.published ? "" : " (draft)"}</option>`,
               )}
             </select>
+            ${this.isEditable
+              ? html`
+                  <select
+                    class="compact-select"
+                    aria-label="Library language"
+                    .value=${this.draftLanguage}
+                    @change=${(e: Event) => {
+                      this.draftLanguage = normalizeLibraryLanguage((e.target as HTMLSelectElement).value);
+                    }}
+                  >
+                    <option value="lua">Lua</option>
+                    <option value="js">JavaScript</option>
+                  </select>
+                `
+              : html`<jc-badge tone="info">${this.draftLanguage === "js" ? "JS" : "Lua"}</jc-badge>`}
             ${rec.read_only
               ? html`<jc-badge tone="info">Read-only</jc-badge>`
               : rec.published
@@ -2139,8 +2180,8 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
                 <div class="tab-fill">
                   <jc-code-editor
                     fill
-                    label="Lua Module Code"
-                    language="lua"
+                    label=${`${this.draftLanguage === "js" ? "JavaScript" : "Lua"} Module Code`}
+                    .language=${this.draftLanguage}
                     script-context="library"
                     show-reference
                     ?readonly=${!this.isEditable}
@@ -2172,12 +2213,12 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
                           ${this.testResult.passed ? "PASS" : this.testResult.error || "FAIL"}
                           (${this.testResult.duration_ms} ms)
                         </div>`
-                      : html`<span class="muted">Offline assertions run in an isolated Lua sandbox.</span>`}
+                      : html`<span class="muted">Offline assertions run in an isolated ${this.draftLanguage === "js" ? "JavaScript" : "Lua"} sandbox.</span>`}
                   </div>
                   <jc-code-editor
                     fill
-                    label="Lua Unit Tests"
-                    language="lua"
+                    label=${`${this.draftLanguage === "js" ? "JavaScript" : "Lua"} Unit Tests`}
+                    .language=${this.draftLanguage}
                     script-context="library"
                     ?readonly=${!this.isEditable}
                     .value=${this.draftTests}
@@ -2224,6 +2265,17 @@ export class JcLibrariesView extends SignalWatcher(LitElement) {
               this.newLibVersion = e.detail.value;
             }}
           ></jc-input>
+          <jc-select
+            label="Language"
+            .value=${this.newLibLanguage}
+            .options=${[
+              { value: "lua", label: "Lua" },
+              { value: "js", label: "JavaScript" },
+            ]}
+            @jc-change=${(e: CustomEvent<{ value: string }>) => {
+              this.newLibLanguage = normalizeLibraryLanguage(e.detail.value);
+            }}
+          ></jc-select>
           <jc-input
             label="Description (optional)"
             placeholder="Shared formatting and validation helpers"

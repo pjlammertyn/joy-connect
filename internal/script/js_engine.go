@@ -105,8 +105,9 @@ func (e *Engine) compileJS(src Source, entry, hash string) (*Compiled, error) {
 	if err != nil {
 		return nil, err
 	}
-	libProgs := make(map[string]*goja.Program, len(src.Libraries))
-	for libName, libSrc := range src.Libraries {
+	jsLibs := filterLibrariesForLanguage(src.Libraries, LangJS)
+	libProgs := make(map[string]*goja.Program, len(jsLibs))
+	for libName, libSrc := range jsLibs {
 		lp, lErr := compileJSProgram(libName, wrapJSLibSource(libSrc.Code))
 		if lErr != nil {
 			return nil, lErr
@@ -353,7 +354,56 @@ func (e *Engine) newJSRuntime(comp *Compiled, lim Limits, st *runState, allowEva
 	// Suppress stdout/process globals
 	_ = vm.Set("require", e.makeJSRequire(vm, comp))
 	e.installJSModules(vm, lim)
+	if e.opts.ExtraJSInstaller != nil {
+		e.opts.ExtraJSInstaller(func(name string, val any) {
+			_ = vm.Set(name, toJSValue(vm, val))
+		})
+	}
 	return vm
+}
+
+func toJSValue(vm *goja.Runtime, v any) goja.Value {
+	switch x := v.(type) {
+	case nil:
+		return goja.Null()
+	case JSFunc:
+		fn := x
+		return vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			goArgs := make([]any, len(call.Arguments))
+			for i, arg := range call.Arguments {
+				if arg == nil || goja.IsUndefined(arg) || goja.IsNull(arg) {
+					goArgs[i] = nil
+				} else {
+					goArgs[i] = arg.Export()
+				}
+			}
+			res, err := fn(goArgs...)
+			if err != nil {
+				jsThrow(vm, "%v", err)
+			}
+			return toJSValue(vm, res)
+		})
+	case map[string]any:
+		obj := vm.NewObject()
+		for k, val := range x {
+			_ = obj.Set(k, toJSValue(vm, val))
+		}
+		return obj
+	case map[string]string:
+		obj := vm.NewObject()
+		for k, val := range x {
+			_ = obj.Set(k, vm.ToValue(val))
+		}
+		return obj
+	case []any:
+		items := make([]any, len(x))
+		for i, item := range x {
+			items[i] = toJSValue(vm, item)
+		}
+		return vm.NewArray(items...)
+	default:
+		return vm.ToValue(v)
+	}
 }
 
 func (e *Engine) makeJSRequire(vm *goja.Runtime, comp *Compiled) func(goja.FunctionCall) goja.Value {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/pjlammertyn/joy-connect/internal/clock"
 	"github.com/pjlammertyn/joy-connect/internal/errs"
+	"github.com/pjlammertyn/joy-connect/internal/script"
 	"github.com/pjlammertyn/joy-connect/internal/script/modules"
 	"github.com/pjlammertyn/joy-connect/internal/store/sqlite"
 )
@@ -181,5 +182,76 @@ function send(msg, ctx)
 end`, []byte("hello"), nil)
 	if err != nil || nackOut.Status != "ERROR" || nackOut.Response != "MSH|...|ACK\rMSA|AE|1|boom" {
 		t.Fatalf("dest ERROR response = (%+v, %v)", nackOut, err)
+	}
+}
+
+func TestJSScriptSourceAndDestConnectors(t *testing.T) {
+	ctx := context.Background()
+	db := openScriptDB(t)
+	cp, err := NewCheckpointStore(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := modules.NewRegistry(modules.Dependencies{DB: db, Clock: clock.Real()})
+	libs := map[string]script.LibrarySource{
+		"std.hl7util": {Name: "std.hl7util", Version: "1.0.0", Language: "lua", Code: "local M = {} return M"},
+		"acme.prefix": {Name: "acme.prefix", Version: "1.0.0", Language: "js", Code: `exports.wrap = function(s) { return "JS:" + s; };`},
+	}
+
+	src := NewSource("f-src", "src-js", cp, reg)
+	src.SetLanguage("js")
+	src.SetLibraries(libs)
+	pollCode := `
+function poll(ctx) {
+  const p = require("acme.prefix");
+  const since = ctx.cursor.seq || 0;
+  ctx.emit(p.wrap(String(since + 1)), { origin: "js-poll" });
+  ctx.commit({ seq: since + 1 });
+  return { interval_ms: 300 };
+}
+`
+	var payloads []string
+	res1, err := src.PollOnceWithMeta(ctx, pollCode, func(_ context.Context, m EmittedMessage) error {
+		payloads = append(payloads, string(m.Payload))
+		return nil
+	})
+	if err != nil || res1.Emitted != 1 || payloads[0] != "JS:1" || res1.NextInterval != 300*1e6 {
+		t.Fatalf("JS PollOnce 1 = (%+v, %v, %v)", res1, payloads, err)
+	}
+	res2, err := src.PollOnceWithMeta(ctx, pollCode, func(_ context.Context, m EmittedMessage) error {
+		payloads = append(payloads, string(m.Payload))
+		return nil
+	})
+	if err != nil || res2.Emitted != 1 || payloads[1] != "JS:2" {
+		t.Fatalf("JS PollOnce 2 = (%+v, %v, %v)", res2, payloads, err)
+	}
+
+	// Destination send (JS object, string, missing send(), syntax error)
+	dest := NewDestination("f-src", reg)
+	dest.SetLanguage("js")
+	dest.SetLibraries(libs)
+	out, err := dest.Send(ctx, `
+function send(msg, ctx) {
+  const p = require("acme.prefix");
+  return { status: "SENT", message: p.wrap("ok"), response: "ACK_JS" };
+}
+`, []byte("hello"), nil)
+	if err != nil || out.Status != "SENT" || out.Message != "JS:ok" || out.Response != "ACK_JS" {
+		t.Fatalf("JS Dest SENT = (%+v, %v)", out, err)
+	}
+
+	outStr, err := dest.Send(ctx, `function send(msg, ctx) { return "queued"; }`, []byte("hi"), nil)
+	if err != nil || outStr.Status != "QUEUED" {
+		t.Fatalf("JS Dest string status = (%+v, %v)", outStr, err)
+	}
+
+	outErr, runErr := dest.Send(ctx, `function not_send() {}`, []byte("hi"), nil)
+	if runErr == nil || outErr.Status != "ERROR" {
+		t.Fatalf("expected missing JS send() error, got (%+v, %v)", outErr, runErr)
+	}
+
+	outSyn, synErr := dest.Send(ctx, `function (broken`, []byte("hi"), nil)
+	if synErr == nil || outSyn.Status != "ERROR" {
+		t.Fatalf("expected JS dest syntax error, got (%+v, %v)", outSyn, synErr)
 	}
 }

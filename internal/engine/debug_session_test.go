@@ -395,4 +395,57 @@ return M`,
 	if dbg.State != "completed" || strings.TrimSpace(dbg.FinalOutputs["result"]) != "17" {
 		t.Fatalf("expected completed draft result 17, got state=%q finals=%+v err=%q", dbg.State, dbg.FinalOutputs, dbg.Error)
 	}
+
+	// 4. JS library simulation + interactive debug with breakpoint inside JS library
+	if _, err := libStore.SaveDraft(ctx, library.LibraryVersion{
+		Name:     "acme.jsmath",
+		Language: "js",
+		Version:  "1.0.0",
+		Code: `exports.add = function(a, b) {
+  const sum = a + b;
+  return sum;
+};`,
+	}); err != nil {
+		t.Fatalf("SaveDraft jsmath: %v", err)
+	}
+	if _, err := libStore.Publish(ctx, "acme.jsmath", "1.0.0", "alice"); err != nil {
+		t.Fatalf("Publish jsmath: %v", err)
+	}
+
+	jsSim, err := mgr.StartLibraryDebugSession(ctx, StartLibraryDebugSessionRequest{
+		Name:        "acme.jsmath",
+		Version:     "1.0.0",
+		OwnerID:     "u-1",
+		HarnessCode: "const m = require('acme.jsmath');\nreturn m.add(3, 8);",
+	})
+	if err != nil {
+		t.Fatalf("StartLibraryDebugSession JS simulate: %v", err)
+	}
+	if jsSim.State != "completed" || strings.TrimSpace(jsSim.FinalOutputs["result"]) != "11" {
+		t.Fatalf("expected JS completed result 11, got state=%q finals=%+v err=%q", jsSim.State, jsSim.FinalOutputs, jsSim.Error)
+	}
+
+	jsDbg, err := mgr.StartLibraryDebugSession(ctx, StartLibraryDebugSessionRequest{
+		Name:        "acme.jsmath",
+		Version:     "1.0.0",
+		Language:    "js",
+		OwnerID:     "u-1",
+		HarnessCode: "const m = require('acme.jsmath');\nreturn m.add(3, 8);",
+		Breakpoints: []script.BreakpointTarget{
+			{Scope: "library", Role: "acme.jsmath", Line: 2, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartLibraryDebugSession JS debug: %v", err)
+	}
+	if jsDbg.State != "paused" || jsDbg.Paused == nil || jsDbg.Paused.Target.Scope != "library" || jsDbg.Paused.Target.Role != "acme.jsmath" || jsDbg.Paused.Target.Line != 2 {
+		t.Fatalf("expected pause at JS library acme.jsmath line 2, got %+v", jsDbg)
+	}
+	jsDbg, err = mgr.SendDebugCommand(jsDbg.ID, script.CmdContinue)
+	if err != nil {
+		t.Fatalf("JS continue: %v", err)
+	}
+	if jsDbg.State != "completed" || strings.TrimSpace(jsDbg.FinalOutputs["result"]) != "11" {
+		t.Fatalf("expected JS debug completed result 11, got state=%q finals=%+v err=%q", jsDbg.State, jsDbg.FinalOutputs, jsDbg.Error)
+	}
 }

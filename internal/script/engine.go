@@ -100,11 +100,29 @@ type Source struct {
 	Libraries map[string]LibrarySource
 }
 
-// LibrarySource holds an attached Lua library chunk exposed via `require("lib.name")`.
+// LibrarySource holds an attached Lua or JavaScript library chunk exposed via `require("lib.name")`.
 type LibrarySource struct {
-	Name    string
-	Version string
-	Code    string
+	Name     string
+	Version  string
+	Language string `json:"language,omitempty"`
+	Code     string
+}
+
+// JSFunc is a build-tag-free host function callable from JS runtimes.
+type JSFunc func(args ...any) (any, error)
+
+func filterLibrariesForLanguage(libs map[string]LibrarySource, lang string) map[string]LibrarySource {
+	if len(libs) == 0 {
+		return nil
+	}
+	want := NormalizeLanguage(lang)
+	out := make(map[string]LibrarySource, len(libs))
+	for name, lib := range libs {
+		if NormalizeLanguage(lib.Language) == want {
+			out[name] = lib
+		}
+	}
+	return out
 }
 
 // Limits enforces per-invocation safety caps (docs/spec/script.md §8).
@@ -502,6 +520,7 @@ type EngineOptions struct {
 	WorkerBinary             string // subprocess worker binary path (defaults to current executable)
 	ExtraBaseInstaller       func(L *lua.LState, base *lua.LTable)
 	ExtraInvocationInstaller func(L *lua.LState, env *lua.LTable, in Input)
+	ExtraJSInstaller         func(setGlobal func(name string, val any))
 }
 
 type scriptSandbox interface {
@@ -621,15 +640,17 @@ func entryPointName(kind Kind) (string, error) {
 
 func computeSourceHash(src Source) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s:%s:%s:%s:%s\n", NormalizeLanguage(src.Language), src.Kind, src.Name, src.Version, src.Code)
-	names := make([]string, 0, len(src.Libraries))
-	for k := range src.Libraries {
+	lang := NormalizeLanguage(src.Language)
+	fmt.Fprintf(h, "%s:%s:%s:%s:%s\n", lang, src.Kind, src.Name, src.Version, src.Code)
+	libs := filterLibrariesForLanguage(src.Libraries, lang)
+	names := make([]string, 0, len(libs))
+	for k := range libs {
 		names = append(names, k)
 	}
 	sort.Strings(names)
 	for _, k := range names {
-		lib := src.Libraries[k]
-		fmt.Fprintf(h, "lib:%s:%s:%s\n", lib.Name, lib.Version, lib.Code)
+		lib := libs[k]
+		fmt.Fprintf(h, "lib:%s:%s:%s:%s\n", NormalizeLanguage(lib.Language), lib.Name, lib.Version, lib.Code)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -679,8 +700,9 @@ func (e *Engine) Compile(_ context.Context, src Source) (*Compiled, error) {
 		if err != nil {
 			return nil, err
 		}
-		libProtos := make(map[string]*lua.FunctionProto, len(src.Libraries))
-		for libName, libSrc := range src.Libraries {
+		luaLibs := filterLibrariesForLanguage(src.Libraries, LangLua)
+		libProtos := make(map[string]*lua.FunctionProto, len(luaLibs))
+		for libName, libSrc := range luaLibs {
 			lp, err := compileProto(libName, libSrc.Code)
 			if err != nil {
 				return nil, err

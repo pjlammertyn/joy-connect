@@ -739,18 +739,23 @@ var builtInConnectors = []ConnectorDescriptor{
 	},
 	{
 		Type: "script-source", Kind: "input", Label: "Script Poller", Category: "Scripting",
-		Description:        "Custom Lua poll(ctx) source with durable SQLite checkpoints.",
+		Description:        "Custom Lua or JavaScript poll(ctx) source with durable SQLite checkpoints.",
 		DefaultInboundType: "raw",
-		Defaults:           map[string]any{"interval_ms": 60000, "wait_for_completion": true},
+		Defaults:           map[string]any{"interval_ms": 60000, "wait_for_completion": true, "language": ""},
 		Fields: []ConnectorFieldSchema{
-			{Name: "interval_ms", Type: "integer", Label: "Interval (ms)", Default: 60000, Help: "Default poll delay; Lua scripts can override dynamically via ctx.set_interval_ms(ms)."},
+			{Name: "interval_ms", Type: "integer", Label: "Interval (ms)", Default: 60000, Help: "Default poll delay; scripts can override dynamically via ctx.set_interval_ms(ms)."},
 			{Name: "wait_for_completion", Type: "boolean", Label: "Wait for ACK / Completion Before Next Emit", Default: true, Help: "Stop-and-wait backpressure: only emit the next message after the previous one completes (or returns its ACK/NACK)."},
-			{Name: "code", Type: "code", Label: "Lua poll(ctx) Script"},
+			{Name: "language", Type: "enum", Label: "Script Language", Default: "", Options: []ConnectorFieldOption{
+				{Value: "", Label: "Inherit flow default"},
+				{Value: "lua", Label: "Lua"},
+				{Value: "js", Label: "JavaScript"},
+			}},
+			{Name: "code", Type: "code", Label: "poll(ctx) Script"},
 		},
 	},
 	{
-		Type: "script", Kind: "internal", Label: "Lua Transform / Filter", Category: "Transform",
-		Description: "Sandboxed Lua 5.1 filter and transformation stage with std.* libraries.",
+		Type: "script", Kind: "internal", Label: "Transform / Filter", Category: "Transform",
+		Description: "Sandboxed Lua 5.1 or JavaScript filter and transformation stage with std.* libraries.",
 		Defaults:    map[string]any{},
 		Fields:      []ConnectorFieldSchema{},
 	},
@@ -1177,10 +1182,15 @@ var builtInConnectors = []ConnectorDescriptor{
 	},
 	{
 		Type: "script-dest", Kind: "output", Label: "Script Destination", Category: "Scripting",
-		Description: "Custom Lua send(msg, ctx) destination connector.",
-		Defaults:    map[string]any{},
+		Description: "Custom Lua or JavaScript send(msg, ctx) destination connector.",
+		Defaults:    map[string]any{"language": ""},
 		Fields: []ConnectorFieldSchema{
-			{Name: "code", Type: "code", Label: "Lua send(msg, ctx) Script", Required: true},
+			{Name: "language", Type: "enum", Label: "Script Language", Default: "", Options: []ConnectorFieldOption{
+				{Value: "", Label: "Inherit flow default"},
+				{Value: "lua", Label: "Lua"},
+				{Value: "js", Label: "JavaScript"},
+			}},
+			{Name: "code", Type: "code", Label: "send(msg, ctx) Script", Required: true},
 		},
 	},
 }

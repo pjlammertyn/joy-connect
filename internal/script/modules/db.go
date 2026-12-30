@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -377,12 +378,12 @@ func sqliteReadOnlyDSN(database string) string {
 			return u.String()
 		}
 	}
-	u := &url.URL{Scheme: "file", Path: database}
-	q := u.Query()
+	q := url.Values{}
 	q.Set("mode", "ro")
 	q.Add("_pragma", "query_only(ON)")
-	u.RawQuery = q.Encode()
-	return u.String()
+	slash := filepath.ToSlash(database)
+	slash = strings.ReplaceAll(strings.ReplaceAll(slash, "?", "%3F"), "#", "%23")
+	return "file:" + slash + "?" + q.Encode()
 }
 
 var forbiddenSQLKeywords = map[string]struct{}{

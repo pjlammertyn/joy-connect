@@ -40,3 +40,27 @@ export const INITIAL_STATE_OPTIONS: SelectOption[] = [
   { value: "started", label: "Started" },
   { value: "stopped", label: "Stopped" },
 ];
+
+export const SCRIPT_LANGUAGE_OPTIONS: SelectOption[] = [
+  { value: "lua", label: "Lua (Default)" },
+  { value: "js", label: "JavaScript" },
+];
+
+export const STEP_SCRIPT_LANGUAGE_OPTIONS: SelectOption[] = [
+  { value: "", label: "Inherit flow default" },
+  { value: "lua", label: "Lua" },
+  { value: "js", label: "JavaScript" },
+];
+
+export function normalizeScriptLanguage(lang?: string): "lua" | "js" {
+  const norm = (lang ?? "").trim().toLowerCase();
+  if (norm === "js" || norm === "javascript") return "js";
+  return "lua";
+}
+
+export function resolveScriptLanguage(flowLang?: string, overrideLang?: string): "lua" | "js" {
+  if ((overrideLang ?? "").trim()) {
+    return normalizeScriptLanguage(overrideLang);
+  }
+  return normalizeScriptLanguage(flowLang);
+}
