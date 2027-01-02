@@ -50,7 +50,7 @@ services:
       retries: 12
 
   mariadb:
-    image: docker.io/library/mariadb:11.4.5
+    image: docker.io/library/mariadb:13.1.2
     environment:
       MARIADB_DATABASE: "joytest"
       MARIADB_USER: "joytest"
