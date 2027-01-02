@@ -17,7 +17,7 @@ require (
 	github.com/jonboulle/clockwork v0.5.0
 	github.com/microsoft/go-mssqldb v1.12.0
 	github.com/oklog/ulid/v2 v2.1.2
-	github.com/parquet-go/parquet-go v0.34.1
+	github.com/parquet-go/parquet-go v0.34.2
 	github.com/pkg/sftp v1.13.13
 	github.com/pquerna/otp v1.5.0
 	github.com/pressly/goose/v3 v3.30.2
